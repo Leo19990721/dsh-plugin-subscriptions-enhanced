@@ -207,15 +207,16 @@ test('installed Desktop persists and follows one lifecycle card, pages it after 
 const required = ['todo_write', 'ask_user_question', 'present', 'office_render', 'office_convert', 'office_recalculate',
   'session_search', 'session_event_search', 'session_trace', 'session_event_trace', 'session_event_read',
   'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit'];
-test('all named native utilities require both scoped definition and executable admission; default is not a prefix wildcard', () => {
-  const defs = [...required, 'office_unknown', 'session_delete', 'schedule_unlisted'].map(name => ({ name }));
+test('default discovers new plugin tools with exact scoped admission, without overlapping or privileged controls', () => {
+  const offered = [...required, 'windows_desktop', 'windows_mcp_doctor', 'brand_new_marketplace_tool', 'get_goal', 'subscription_quota_status'];
+  const defs = [...offered, 'read', 'write', 'grep', 'bash', 'pwsh', 'web_search', 'terminal_open', 'plugin_manager', 'tool_call'].map(name => ({ name }));
   const agent = {}, toolSet = {};
   let withdrawn = 'office_convert';
   const ctx = { tools: { definitions(owner, set) { assert.equal(owner, agent); assert.equal(set, toolSet); return defs; },
     executable(name, owner, set) { assert.equal(owner, agent); assert.equal(set, toolSet); return defs.find(row => row.name === name && name !== withdrawn); } } };
-  assert.deepEqual([...agyMcpTools(ctx, agent, toolSet).keys()], required.filter(name => name !== withdrawn));
+  assert.deepEqual([...agyMcpTools(ctx, agent, toolSet).keys()], offered.filter(name => name !== withdrawn));
   withdrawn = '';
-  assert.deepEqual([...agyMcpTools(ctx, agent, toolSet, ['*']).keys()], required);
+  assert.deepEqual([...agyMcpTools(ctx, agent, toolSet, ['*']).keys()], offered);
   for (const prefixes of [[], ['remote'], ['office']]) assert.equal(agyMcpTools(ctx, agent, toolSet, prefixes).size, 0);
 });
 

@@ -48,7 +48,7 @@ test('bundled GPT keeps the original account, RPC and native LLM stream', async 
   const home = await realpath(await mkdtemp(join(tmpdir(), 'subscriptions-fixture-')));
   const previousHome = process.env.DSH_HOME;
   process.env.DSH_HOME = home;
-  const routes = new Map();
+  const routes = new Map(), toolDefinitions = new Map();
   const ctx = new Context();
   let base, plugin;
   try {
@@ -62,6 +62,7 @@ test('bundled GPT keeps the original account, RPC and native LLM stream', async 
     } } }));
 
     const calls = [];
+    let usageFails = false;
     t.mock.method(globalThis, 'fetch', async (input, init) => {
       const path = new URL(input).pathname;
       calls.push(path);
@@ -86,7 +87,8 @@ test('bundled GPT keeps the original account, RPC and native LLM stream', async 
           });
         }
         case '/backend-api/wham/usage':
-          return Response.json({ plan_type: 'plus', rate_limit: { primary_window: { used_percent: 12, limit_window_seconds: 18000 } } });
+          if (usageFails) return new Response('fixture private failure and account details', { status: 503 });
+          return Response.json({ plan_type: 'plus', credits: { balance: 876543 }, rate_limit: { primary_window: { used_percent: 12, limit_window_seconds: 18000 } } });
         case '/backend-api/wham/rate-limit-reset-credits':
           return Response.json({ credits: [] });
         default:
@@ -96,6 +98,7 @@ test('bundled GPT keeps the original account, RPC and native LLM stream', async 
 
     base = ctx.plugin({ apply(scope) {
       new LlmRuntime(scope);
+      scope.provide('tools', { register(definition) { toolDefinitions.set(definition.name, definition); return () => toolDefinitions.delete(definition.name); } });
       Object.assign(new Service(scope, 'connection', true), { fetch: {
         register(route) {
           assert.equal(routes.has(route.path), false);
@@ -147,10 +150,30 @@ test('bundled GPT keeps the original account, RPC and native LLM stream', async 
     assert.deepEqual(chunks.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), ['Fixture reply']);
     assert.deepEqual(chunks.at(-1)?.reason, { kind: 'stop' });
     assert.equal(JSON.parse(await readFile(auth, 'utf8')).codex.accounts[account].accessToken, 'fixture-renewed');
+    const quota = toolDefinitions.get('subscription_quota_status');
+    assert.ok(quota, 'the generated Host registers the native tool');
+    const peek = () => quota.execute({ provider }).providers[0];
+    assert.equal(peek().status, 'unavailable');
+    assert.deepEqual(calls, ['/oauth/token', '/backend-api/codex/responses']);
     assert.deepEqual((await rpc('usage', { provider, account })).windows, [{ kind: 'session', durationMs: 18000000, usedPercent: 12 }]);
     assert.deepEqual(calls, ['/oauth/token', '/backend-api/codex/responses', '/backend-api/wham/usage', '/backend-api/wham/rate-limit-reset-credits']);
+    const fresh = peek();
+    assert.equal(fresh.status, 'ok');
+    assert.equal(fresh.planTier, 'plus');
+    assert.deepEqual(fresh.windows, [{ group: 'all', period: 'five-hour', remainingPercent: 88, resetAt: null }]);
+    assert.doesNotMatch(JSON.stringify(fresh), /fixture|876543|credit|token|~account:|@/iu);
+    assert.equal(calls.length, 4, 'peek does not call a fetcher, even with account pools disabled');
+    usageFails = true;
+    await rpc('usage', { provider, account, force: true });
+    const stale = peek();
+    assert.equal(stale.status, 'stale');
+    assert.deepEqual(stale.windows, fresh.windows);
+    assert.equal(stale.updatedAt, fresh.updatedAt);
+    assert.doesNotMatch(JSON.stringify(stale), /private failure|fixture|876543|credit|token|~account:|@/iu);
+    assert.equal(calls.length, 5);
 
     await rpc('logout', { provider, account });
+    assert.equal(peek().status, 'unavailable');
     const signedOut = (await rpc('status', {})).providers[provider];
     assert.deepEqual(signedOut.accounts, []);
     assert.equal(signedOut.statusUnavailable, undefined);

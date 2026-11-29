@@ -10,7 +10,8 @@ test('the renamed bundle retains the existing repository and dependency metadata
   for (const [id, range] of Object.entries(pkg.peerDependencies)) assert.equal(range, '*', id);
   assert.match(pkg.repository.url, /github\.com\/Leo19990721\/dsh-plugin-subscriptions-enhanced/);
   assert.ok(pkg.files.includes('NOTICE'));
-  assert.deepEqual(pkg.dependencies, { undici: '7.30.2' });
+  assert.deepEqual(Object.keys(pkg.dependencies), ['undici']);
+  assert.match(pkg.dependencies.undici, /^\^\d+\.\d+\.\d+$/u);
   assert.equal(pkg.devDependencies['dsh-plugin-subscriptions'], '*');
   assert.deepEqual(Object.keys(pkg.exports), ['.', './client', './locale/*.json', './icon', './package.json']);
   for (const file of ['README.md', 'scripts/pack.ps1', 'scripts/smoke-agy-windows.mjs']) assert.doesNotMatch(await readFile(new URL(file, root), 'utf8'), /[CE]:[\\/](?:Users|Personal|AI)/);
@@ -39,7 +40,7 @@ test('packed subscription release has no private host data or local source map p
     assert.doesNotMatch(body.toString(), /[CE]:[\\/](?:Users|Personal|AI)|01a1d0eb-00b2/);
     at += 512 + Math.ceil(size / 512) * 512;
   }
-  const runtime = ['client.js', 'index.js', 'upstream.json', 'writing-host.js', 'writing-policy.js',
+  const runtime = ['client.js', 'index.js', 'upstream.json', 'subscription-quota.js', 'writing-host.js', 'writing-policy.js',
     'agy-local-plugin.js', 'agy-local-host.js', 'agy-local-runtime.js', 'agy-local-background.js', 'agy-local-context.js', 'agy-local-progress.js', 'agy-local-tool-data.js',
     'agy-local-proxy.js', 'agy-local-mcp.js', 'agy-local-lineage.js', 'agy-local-schedule.js', 'agy-local-storage.js', 'agy-local-persona.js', 'agy-ingress.js', 'agy-identity.js',
     'agy-launch.js', 'agy-acp-client.js', 'agy-session.js', 'agy-turn-session.js', 'agy-turn-options.js'];

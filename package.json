@@ -1,6 +1,6 @@
 {
   "name": "dsh-subscriptions-enhanced",
-  "version": "0.4.17",
+  "version": "0.4.18",
   "private": true,
   "type": "module",
   "description": "Manage DSH subscriptions and work with Gemini through the local official Antigravity CLI.",
@@ -16,7 +16,7 @@
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
-  "files": ["lib/index.js", "lib/client.js", "lib/writing-*.js", "lib/agy-local-*.js", "lib/agy-ingress.js", "lib/agy-identity.js", "lib/agy-launch.js", "lib/agy-acp-client.js", "lib/agy-session.js", "lib/agy-turn-session.js", "lib/agy-turn-options.js", "lib/upstream.json", "cordis.patch.yml", "locale", "icon.svg", "README.md", "LICENSE", "LICENSE-DSH", "NOTICE"],
+  "files": ["lib/index.js", "lib/client.js", "lib/subscription-quota.js", "lib/writing-*.js", "lib/agy-local-*.js", "lib/agy-ingress.js", "lib/agy-identity.js", "lib/agy-launch.js", "lib/agy-acp-client.js", "lib/agy-session.js", "lib/agy-turn-session.js", "lib/agy-turn-options.js", "lib/upstream.json", "cordis.patch.yml", "locale", "icon.svg", "README.md", "LICENSE", "LICENSE-DSH", "NOTICE"],
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": {
@@ -31,7 +31,7 @@
     "release:pack": "pwsh -NoProfile -File scripts/pack.ps1",
     "check": "node scripts/check.mjs"
   },
-  "dependencies": { "undici": "7.30.2" },
+  "dependencies": { "undici": "^7.30.2" },
   "devDependencies": { "dsh-plugin-subscriptions": "*" },
   "peerDependencies": {
     "@deepseek-ai/cordis": "*",

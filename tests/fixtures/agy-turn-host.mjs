@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { Buffer } from 'node:buffer';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
-import { lstat, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
-import { basename, dirname, isAbsolute, join, relative, sep } from 'node:path';
+import { lstat, mkdir, mkdtemp, realpath, rm, stat } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { PassThrough, Readable, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { AgyAcpClient } from '../../src/agy-acp-client.js';
@@ -124,8 +124,8 @@ async function loadReleasedRuntime() {
 export async function createTurnHost(t, {
   root, acpPrompt, beforeFlush, afterLedgerWrite, toolStep, ordinaryPrompt, withUploads = false, apis = {}, releasedReader = false,
   mountSubscription, acpConfig: initialAcpConfig = mountSubscription ? subscriptionConfig : baseConfig, desktopRequests = false, withCompaction = false,
-  withRetry = false, withCheckpoint = false, withWorkingDirectory = false, localPermissions, localAttachments = false, localMcpMarker,
-  nativeSubagents, ordinaryStream, mountTools, withSchedule = false, automationCounts, seedBeforeMount,
+  withRetry = false, withCheckpoint = false, withWorkingDirectory = false, nativeWorkingDirectory = false, localPermissions, localAttachments = false, localMcpMarker,
+  nativeSubagents, ordinaryStream, mountTools, withSchedule = false, withGoal = false, withJobs = false, automationCounts, seedBeforeMount,
 } = {}) {
   if (releasedReader && withUploads) throw new Error('Use the unmodified reader without fixture upload injection');
   if (mountSubscription && !releasedReader) throw new Error('Mount the ordinary subscription adapter with the unmodified runtime');
@@ -194,6 +194,15 @@ export async function createTurnHost(t, {
     const ready = Promise.withResolvers();
     await mount({ name: 'in-process transport', apply(scope) {
       scope.provide('fs', {
+        ...(nativeWorkingDirectory ? {
+          resolve: (path, options) => resolve(options?.cwd ?? cwd, path),
+          async stat(path, signal) {
+            signal?.throwIfAborted();
+            const info = await stat(path).catch(() => undefined);
+            return info?.isDirectory() ? { type: 'directory' } : undefined;
+          },
+          processPath: path => path,
+        } : {}),
         processPathFromHostPath(hostPath) {
           const from = relative(join(root, 'attachments', 'v1'), hostPath);
           return from !== '' && from !== '..' && !from.startsWith(`..${sep}`) && !isAbsolute(from) ? hostPath : undefined;
@@ -209,7 +218,7 @@ export async function createTurnHost(t, {
         currentSelection: () => selects.at(-1) ?? ORDINARY_SELECTION,
         async saveSelection(selection) { selects.push({ ...selection }); },
       });
-      if (withWorkingDirectory || nativeSubagents) {
+      if (!nativeWorkingDirectory && (withWorkingDirectory || nativeSubagents)) {
         const saved = new WeakMap();
         const get = session => saved.get(session) ?? (typeof apis.workingDirectory === 'function'
           ? apis.workingDirectory(session) : (apis.workingDirectory ?? session.header.cwd ?? cwd));
@@ -409,7 +418,12 @@ export async function createTurnHost(t, {
       const writing = await scope.agentPresets.register({ id: 'writing', plugins: [] });
       scope.effect(() => writing);
     } });
-    if (mountTools) await mountTools({ mount, ctx, cwd });
+    if (withJobs) {
+      await mount((await import('@deepseek-ai/dsh-jobs-local')).LocalJobRegistry);
+      await mount(await import('@deepseek-ai/dsh-tool-jobs'));
+    }
+    if (nativeWorkingDirectory) await mount((await import('@deepseek-ai/dsh-working-directory')).WorkingDirectoryService, { defaultDirectory: cwd });
+    if (mountTools) await mountTools({ mount, ctx, cwd, root });
     await mount(native.AgentLoop, { agents: [], maxParallelToolCalls: 1 });
     await mount(native.SessionController, { nativeOpen: false });
     await mount(workspaceController.WorkspaceController);
@@ -425,6 +439,13 @@ export async function createTurnHost(t, {
       await mount(delegate, { provider: 'spawn', toolName: 'subagent', ...nativeSubagents.spawn });
       await mount(delegate, { provider: 'fork', toolName: 'subagent_fork', ...nativeSubagents.fork });
       await mount(control, {});
+    }
+    if (withGoal) {
+      if (!hasUploads) await mount((await import('@deepseek-ai/dsh-commands')).CommandRuntime);
+      await mount((await import('@deepseek-ai/dsh-goal')).GoalService, { defaultMaxGoalRounds: 3 });
+      await mount(await import('@deepseek-ai/dsh-goal-round-driver'));
+      await mount(await import('@deepseek-ai/dsh-tool-goal'));
+      await mount(await import('@deepseek-ai/dsh-command-goal'));
     }
     if (withSchedule) {
       const { ScheduleService } = await import('@deepseek-ai/dsh-schedule');

@@ -9,7 +9,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createLifecycleFixture } from './agy-bundle-lifecycle.test.mjs';
 
 const NAME = 'dsh-subscriptions-enhanced';
-const VERSION = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8')).version;
+const { version: VERSION, dependencies: DEPENDENCIES } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
 const LEGACY = 'dsh-plugin-subscriptions-enhanced';
 const LEGACY_VERSION = '0.2.8';
 const LEGACY_SHA256 = '9cbadd96d82e69e7711d2ba713644a4f276602d8621b83833447d1db8a13bf15';
@@ -37,12 +37,12 @@ function inside(root, path) {
   return child !== '' && !isAbsolute(child) && child !== '..' && !child.startsWith(`..${sep}`);
 }
 
-async function repoDependency(name, version) {
+async function repoDependency(name) {
   const require = createRequire(new URL('../package.json', import.meta.url));
   const nodeModules = await realpath(fileURLToPath(new URL('../node_modules', import.meta.url)));
   const manifest = await realpath(require.resolve(`${name}/package.json`));
-  assert.ok(inside(nodeModules, manifest), `${name} must come from this repository's pinned dependencies`);
-  assert.deepEqual(await readJson(manifest).then(({ name, version }) => [name, version]), [name, version]);
+  assert.ok(inside(nodeModules, manifest), `${name} must come from this repository's dependencies`);
+  assert.equal((await readJson(manifest)).name, name);
   return dirname(manifest);
 }
 
@@ -52,8 +52,8 @@ async function preparePackages(f) {
   const undici = join(deps, 'undici');
   const upstream = join(deps, UPSTREAM);
   await Promise.all([
-    cp(await repoDependency('undici', '7.30.2'), undici, { recursive: true, force: false, errorOnExist: true }),
-    cp(await repoDependency(UPSTREAM, '0.9.13'), upstream, { recursive: true, force: false, errorOnExist: true }),
+    cp(await repoDependency('undici'), undici, { recursive: true, force: false, errorOnExist: true }),
+    cp(await repoDependency(UPSTREAM), upstream, { recursive: true, force: false, errorOnExist: true }),
   ]);
   const workspace = join(f.profileDir, 'pnpm-workspace.yaml');
   const before = await readFile(workspace, 'utf8');
@@ -62,7 +62,7 @@ async function preparePackages(f) {
   const local = JSON.stringify(`file:${relative(f.profileDir, undici).split(sep).join('/')}`);
   // The installed manager still runs its own pnpm, with the fixture's isolated
   // store and network guard. Its only third-party dependency is local here.
-  await writeFile(workspace, `${before.trimEnd()}\noverrides:\n  "undici@7.30.2": ${local}\n  "${UPSTREAM}>undici": ${local}\n`);
+  await writeFile(workspace, `${before.trimEnd()}\noverrides:\n  undici: ${local}\n`);
   return upstream;
 }
 
@@ -281,10 +281,10 @@ test('the release archive preserves stock Client behavior and restores the upstr
   assert.equal(release.version, VERSION);
   const packageDir = await realpath(join(f.profileDir, 'node_modules', NAME));
   assert.ok(inside(f.profileDir, packageDir));
-  assert.deepEqual((await readJson(join(packageDir, 'package.json'))).dependencies, { undici: '7.30.2' });
+  assert.deepEqual((await readJson(join(packageDir, 'package.json'))).dependencies, DEPENDENCIES);
   const installedUndici = await realpath(createRequire(join(packageDir, 'package.json')).resolve('undici/package.json'));
   assert.ok(inside(f.root, installedUndici));
-  assert.equal((await readJson(installedUndici)).version, '7.30.2');
+  assert.equal((await readJson(installedUndici)).version, (await readJson(join(await repoDependency('undici'), 'package.json'))).version);
   assert.match(await readFile(join(packageDir, 'lib', 'index.js'), 'utf8'), /from ["']\.\/agy-local-plugin\.js["']/);
   assert.ok((await stat(join(packageDir, 'lib', 'agy-local-runtime.js'))).isFile());
   const client = f.ctx.clientModules.clientPath(NAME);

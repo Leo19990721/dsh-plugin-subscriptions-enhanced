@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { patchCodexUltrafastClient, patchCodexUltrafastHost } from './codex-ultrafast-patch.mjs';
 import { patchModelsSettings } from './models-settings-patch.mjs';
 import { retireAntigravityClient, retireAntigravityHost } from './retire-antigravity.mjs';
+import { patchSubscriptionQuota } from './subscription-quota-patch.mjs';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const { name: packageName } = JSON.parse(await readFile(join(root, 'package.json'), 'utf8'));
 const require = createRequire(import.meta.url);
@@ -23,7 +24,7 @@ function replaceOnce(source, old, next) {
   return source.replace(old, () => next);
 }
 host = retireAntigravityHost(host);
-host = patchCodexUltrafastHost(host, replaceOnce);
+host = patchSubscriptionQuota(patchCodexUltrafastHost(host, replaceOnce), replaceOnce);
 host = 'import * as writing from "./writing-host.js";\nimport * as agy from "./agy-local-plugin.js";\n' + host;
 host = replaceOnce(host, 'const Config = z.object({', `const Config = z.object({
 	google: z.object({
@@ -31,8 +32,9 @@ host = replaceOnce(host, 'const Config = z.object({', `const Config = z.object({
 		proxy: z.string().default("auto").description("auto: use the enabled subscription proxy, then environment or Windows system proxy; direct or empty: no proxy; otherwise a proxy URL."),
 		dataDir: z.string().description("Optional absolute path for the persistent DSH-owned Google CLI state."),
 		agentsFile: z.string().description("Optional absolute path to global instructions; empty disables loading them."),
-		allowScheduledTasks: z.boolean().default(true).volatile().description("允许定时任务触发 Antigravity 会话。仅放行本机 DSH 定时任务，仍拦截 webhook 与 goal。"),
-		mcp: z.array(z.string().pattern(/^(?:[*]|[A-Za-z0-9_-]{1,32})$/)).default(["*"]).description("DSH MCP server allowlist (remote includes native Remote tools); * discovers enabled servers, [] disables their bridge.")
+		allowScheduledTasks: z.boolean().default(true).volatile().description("允许定时任务触发 Antigravity 会话。仅放行本机 DSH 定时任务。"),
+		allowGoalContinuation: z.boolean().default(true).volatile().description("允许目标模式（/goal）自动续跑。放行本机 DSH /goal 续跑，仍拦截 webhook。"),
+		mcp: z.array(z.string().pattern(/^(?:[*]|[A-Za-z0-9_-]{1,32})$/)).default(["*"]).description("* discovers enabled DSH tools; explicit names restrict the bridge to those MCP servers (remote includes native Remote tools), [] disables their bridge.")
 	}),`);
 host = replaceOnce(host, 'function apply(ctx, config) {', 'function apply(ctx, config) {\n\tctx.plugin(writing, { localGoogle: true });\n\tconst google = ctx.plugin(agy, { ...config.google, configOwner: ctx });\n\tctx.on("loader/volatile-update", () => google.ctx.emit("subscriptions-enhanced/schedule-config"));');
 host = replaceOnce(host, 'const name = "dsh-plugin-subscriptions";', `const name = ${JSON.stringify(packageName)};`);
@@ -70,7 +72,7 @@ client = client.replace('//# sourceMappingURL=client.js.map', '');
 await mkdir(join(root, 'lib'), { recursive: true });
 await writeFile(join(root, 'lib/index.js'), host);
 await writeFile(join(root, 'lib/client.js'), client);
-for (const name of ['writing-policy.js', 'writing-host.js', 'agy-local-plugin.js', 'agy-local-host.js', 'agy-local-runtime.js',
+for (const name of ['subscription-quota.js', 'writing-policy.js', 'writing-host.js', 'agy-local-plugin.js', 'agy-local-host.js', 'agy-local-runtime.js',
   'agy-local-background.js', 'agy-local-context.js', 'agy-local-progress.js', 'agy-local-tool-data.js', 'agy-local-proxy.js', 'agy-local-mcp.js', 'agy-local-lineage.js', 'agy-local-schedule.js', 'agy-local-storage.js', 'agy-local-persona.js',
   'agy-ingress.js', 'agy-identity.js', 'agy-launch.js', 'agy-acp-client.js', 'agy-session.js', 'agy-turn-session.js', 'agy-turn-options.js']) {
   await copyFile(join(root, 'src', name), join(root, 'lib', name));
