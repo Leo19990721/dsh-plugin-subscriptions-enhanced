@@ -207,9 +207,11 @@ test('installed Desktop persists and follows one lifecycle card, pages it after 
 const required = ['todo_write', 'ask_user_question', 'present', 'office_render', 'office_convert', 'office_recalculate',
   'session_search', 'session_event_search', 'session_trace', 'session_event_trace', 'session_event_read',
   'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit'];
-test('default discovers new plugin tools with exact scoped admission, without overlapping or privileged controls', () => {
-  const offered = [...required, 'windows_desktop', 'windows_mcp_doctor', 'brand_new_marketplace_tool', 'get_goal', 'subscription_quota_status'];
-  const defs = [...offered, 'read', 'write', 'grep', 'bash', 'pwsh', 'web_search', 'terminal_open', 'plugin_manager', 'tool_call'].map(name => ({ name }));
+test('default discovery honors native scope and bridges single-call Host tools, not PTC transport', () => {
+  const offered = [...required, 'windows_desktop', 'windows_mcp_doctor', 'brand_new_marketplace_tool', 'get_goal', 'subscription_quota_status',
+    'plugin_manager', 'cordis_inspect_list', 'cordis_inspect_query'];
+  const confined = ['read', 'write', 'grep', 'bash', 'pwsh', 'terminal_open'];
+  const defs = [...offered, ...confined, 'web_search', 'run_code', 'tool_call'].map(name => ({ name }));
   const agent = {}, toolSet = {};
   let withdrawn = 'office_convert';
   const ctx = { tools: { definitions(owner, set) { assert.equal(owner, agent); assert.equal(set, toolSet); return defs; },
@@ -217,6 +219,9 @@ test('default discovers new plugin tools with exact scoped admission, without ov
   assert.deepEqual([...agyMcpTools(ctx, agent, toolSet).keys()], offered.filter(name => name !== withdrawn));
   withdrawn = '';
   assert.deepEqual([...agyMcpTools(ctx, agent, toolSet, ['*']).keys()], offered);
+  for (const mode of ['workspace-write', 'read-only']) {
+    assert.deepEqual([...agyMcpTools(ctx, agent, toolSet, ['*'], false, mode).keys()], [...offered, ...confined]);
+  }
   for (const prefixes of [[], ['remote'], ['office']]) assert.equal(agyMcpTools(ctx, agent, toolSet, prefixes).size, 0);
 });
 
@@ -242,7 +247,7 @@ test('installed DSH ToolExecutionPipeline publishes todo and file events and kee
   const prompting = Promise.withResolvers(), asked = Promise.withResolvers(), answer = Promise.withResolvers();
   t.after(() => answer.resolve({ answers: [] }));
   const h = await createTurnHost(t, { releasedReader: true, desktopRequests: true, withWorkingDirectory: true,
-    localPermissions: { mode: 'workspace-write' }, mountSubscription: mountLocal({ restrictedSilenceMs: 170 }), acpPrompt: prompting.resolve,
+    localPermissions: { mode: 'workspace-write' }, mountSubscription: mountLocal(), acpPrompt: prompting.resolve,
     async mountTools({ mount, ctx, cwd }) {
       await writeFile(join(cwd, 'fixture.txt'), 'synthetic deliverable');
       const fs = ctx.fs;

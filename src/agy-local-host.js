@@ -4,7 +4,7 @@ import { isAgyReadOnlyRefPath, matchesAgyReadOnlyRef, withinAgyWritableRoots } f
 import { LlmAdapter, LlmError, createUserMessage, resolveRetryPolicy, isAgentLoopRequest } from '@deepseek-ai/dsh-llm';
 import { backgroundSummary, currentGoalContext, isBackgroundNotice, prepareLocalHistory, localPrompt, localSubmissions, readCurrentGoal } from './agy-local-context.js';
 import { backgroundEvent, backgroundWave, trackAgyTool } from './agy-local-background.js';
-import { agyMcpDeclarations, agyMcpTools, blocksScheduledTool, openAgyMcp } from './agy-local-mcp.js';
+import { agyMcpDeclarations, agyMcpTools, openAgyMcp } from './agy-local-mcp.js';
 import { normalizeGoogleQuota, peekGoogleQuota } from './subscription-quota.js';
 import { resolveAgyPresetPersona } from './agy-local-persona.js';
 import { agyProgress, agyUsage } from './agy-local-progress.js';
@@ -17,7 +17,6 @@ export const GOOGLE = 'antigravity';
 const NO_RETRY = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'Google subscription');
 const DSH_CONTEXT_BUDGET = 1_000_000;
 const CATALOG_RETRY_MS = 5_000;
-const RESTRICTED_SILENCE_MS = 180_000;
 const gemini = value => typeof value === 'string' && /^gemini-[a-z0-9][a-z0-9.-]*$/u.test(value)
   && !value.startsWith('gemini-pro-orchestrator');
 const WRITING_PERSONA = '你是一名中文写作助手，帮助用户起草、修改和整理文字材料。';
@@ -72,21 +71,19 @@ function asLocalError(error) {
   return new LlmError('Google Antigravity 连接未完成。请检查网络和本机代理；DSH 没有重发。', 'AGY_CONNECTION_FAILED');
 }
 
-function executionPolicy(agent, ctx, unattended = false) {
+function executionPolicy(agent, ctx) {
   const sandboxService = agent.ctx.get('sandboxPolicy') ?? ctx.get('sandboxPolicy');
   const sandbox = sandboxService?.resolve({ session: agent.session });
   const approval = agent.ctx.get('approval') ?? ctx.get('approval');
   const policy = approval?.overrideOf(agent.session) ?? approval?.config?.policy ?? 'ask';
-  // Unattended ACP never starts with unrestricted shell or a bypass flag.
-  const mode = sandbox?.mode === 'danger-full-access' ? (unattended ? 'workspace-write' : policy === 'never' ? 'full' : 'review')
+  const mode = sandbox?.mode === 'danger-full-access' ? (policy === 'never' ? 'full' : 'review')
     : sandbox?.mode === 'workspace-write' ? 'workspace-write' : 'read-only';
-  return { mode, approval, approvalPolicy: policy, workspaceRoot: sandbox?.workspaceRoot, additionalWritableRoots: unattended ? [] : sandbox?.additionalWritableRoots ?? [], cwd: (agent.ctx.get('workingDirectory')
+  return { mode, approval, approvalPolicy: policy, workspaceRoot: sandbox?.workspaceRoot, additionalWritableRoots: [...(sandbox?.additionalWritableRoots ?? [])], cwd: (agent.ctx.get('workingDirectory')
     ?? ctx.get('workingDirectory'))?.get(agent.session) ?? agent.session.header.cwd ?? sandbox?.workspaceRoot };
 }
 
-export async function agyLocalPermission(ctx, agent, params, signal, readOnlyRefs, bridge, scheduled = false, goal = false) {
-  const unattended = scheduled || goal;
-  const policy = executionPolicy(agent, ctx, unattended);
+export async function agyLocalPermission(ctx, agent, params, signal, readOnlyRefs, bridge) {
+  const policy = executionPolicy(agent, ctx);
   const { toolCall, options } = params;
   if (signal.aborted || !Array.isArray(options) || !options.length || options.length > 16) return cancelledPermission;
   const ids = options.map(option => option?.optionId);
@@ -97,14 +94,13 @@ export async function agyLocalPermission(ctx, agent, params, signal, readOnlyRef
   };
   const allow = choice('allow_once'), always = choice('allow_always'), deny = choice('reject_once');
   const selected = optionId => optionId ? { outcome: { outcome: 'selected', optionId } } : cancelledPermission;
-  if ((!allow && !always) || typeof toolCall?.toolCallId !== 'string' || !toolCall.toolCallId || !policy.approval) return selected(deny);
+  if ((!allow && !always) || typeof toolCall?.toolCallId !== 'string' || !toolCall.toolCallId) return selected(deny);
   const samePolicy = () => {
-    const current = executionPolicy(agent, ctx, unattended);
+    const current = executionPolicy(agent, ctx);
     return current.mode === policy.mode && current.cwd === policy.cwd && current.workspaceRoot === policy.workspaceRoot
-      && Boolean(current.approval) && current.approvalPolicy === policy.approvalPolicy
+      && Boolean(current.approval) === Boolean(policy.approval) && current.approvalPolicy === policy.approvalPolicy
       && JSON.stringify(current.additionalWritableRoots) === JSON.stringify(policy.additionalWritableRoots);
   };
-  if (scheduled && blocksScheduledTool(toolCall?.name)) return selected(deny);
   const restricted = policy.mode === 'read-only' || policy.mode === 'workspace-write';
   // This one-shot ACP grant only reaches our loopback bridge. The DSH
   // pipeline remains responsible for the actual native tool's permissions.
@@ -133,12 +129,12 @@ export async function agyLocalPermission(ctx, agent, params, signal, readOnlyRef
       return true;
     };
     if (!await permittedPaths()) return selected(deny);
-  } else if (!restricted && policy.mode !== 'review') return selected(deny);
+  }
   if (signal.aborted) return cancelledPermission;
   if (!samePolicy()) return selected(deny);
-  // Never grants only an already in-scope operation; it never escalates the
-  // sandbox or persists a broader ACP permission. DSH 'never' rejects asks.
-  if (restricted && policy.approvalPolicy === 'never') return selected(allow);
+  // A no-prompt session may proceed with operations already inside its policy.
+  if (policy.approvalPolicy === 'never') return selected(allow ?? deny);
+  if (!policy.approval) return selected(deny);
   const reason = String(toolCall.title ?? toolCall.kind ?? '工具操作').replace(/[\p{Cc}\p{Cf}]/gu, ' ').slice(0, 1000);
   const approvalSignal = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
   const outcome = await policy.approval.request({ agent, toolName: 'Google Antigravity', reason, signal: approvalSignal });
@@ -147,7 +143,7 @@ export async function agyLocalPermission(ctx, agent, params, signal, readOnlyRef
   if (approvalSignal.aborted || !samePolicy()) return selected(deny);
   // Current Desktop only returns allowed-once. Never promote a one-shot
   // decision to a persistent ACP grant merely because the peer offers it.
-  if (outcome === 'allowed-always') return selected(unattended ? deny : restricted ? allow : always ?? allow);
+  if (outcome === 'allowed-always') return selected(restricted ? allow ?? deny : always ?? allow);
   return selected(outcome === 'allowed-once' ? allow ?? deny : deny);
 }
 
@@ -241,7 +237,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
     return Boolean(bg && !bg.claimed && chat.agent === agent && sameOwner(chat) && bg.token === message.id && isBackgroundNotice(message));
   }
   function matchesScheduledBackground(agent, message) {
-    return matchesBackground(agent, message) && chats.get(agent.id)?.lane === true;
+    return matchesBackground(agent, message) && chats.get(agent.id)?.armedScheduled === true;
   }
   function ensureBackgroundWave(chat, epoch, event) {
     if (chat.epoch !== epoch || !chat.armed || !chat.session?.options) return;
@@ -273,6 +269,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
   async function closeChat(chat, confirm = false) {
     const { session, bridge, bg } = chat;
     chat.epoch = chat.bg = chat.policy = chat.activeTools = chat.toolCards = chat.refs = chat.armedModel = undefined;
+    chat.foregroundPermission = chat.armedScheduled = undefined;
     chat.armed = false;
     bg?.dispose();
     chat.session = chat.bridge = undefined;
@@ -303,37 +300,29 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
 
   async function checkpoint(chat, start, step, turn, signal) {
     signal.throwIfAborted();
-    const lane = chat.lane, previous = chat.binding;
+    const previous = chat.binding;
     const next = { ...previous, throughTurn: turn, throughStep: step };
     if (next.officialId && runtime.writeBinding) {
-      try { await runtime.writeBinding(chat.agent.id, next, signal, lane); }
+      try { await runtime.writeBinding(chat.agent.id, next, signal); }
       catch { if (!signal.aborted) ctx.logger.warn('Could not update the Antigravity conversation checkpoint.'); }
-      if (signal.aborted) await runtime.writeBinding(chat.agent.id, { ...previous, invalid: true }, undefined, lane);
+      if (signal.aborted) await runtime.writeBinding(chat.agent.id, { ...previous, invalid: true });
     }
     signal.throwIfAborted();
-    if (chat.provisionals.get(lane)?.turn !== turn) chat.provisionals.set(lane, { turn, previous, start: chat.completed.get(lane) });
-    chat.binding = next; chat.bindings.set(lane, next); chat.completed.set(lane, start);
+    if (chat.provisional?.turn !== turn) chat.provisional = { turn, previous, start: chat.completed };
+    chat.binding = next; chat.completed = start;
   }
 
   function confirmCheckpoint(chat, end) {
-    const rollbacks = [];
-    for (const [lane, saved] of chat.provisionals) {
-      if (saved.turn !== end.turn) continue;
-      chat.provisionals.delete(lane);
-      if (['completed', 'max-tokens'].includes(end.reason?.kind)) continue;
-      // The official session can retain the interrupted prompt. Forget that
-      // lane's ID on the next request instead of replaying rejected history.
-      chat.invalid.add(lane);
-      const invalid = { ...saved.previous, invalid: true };
-      chat.bindings.set(lane, invalid);
-      chat.completed.set(lane, saved.start);
-      if (chat.lane === lane) chat.binding = invalid;
-      if (invalid.officialId && runtime.writeBinding) rollbacks.push(
-        runtime.writeBinding(chat.agent.id, invalid, undefined, lane).catch(() => {
-          ctx.logger.warn('Could not restore the last completed Antigravity checkpoint.');
-        }));
-    }
-    if (rollbacks.length) chat.rollback = Promise.all(rollbacks);
+    const saved = chat.provisional;
+    if (saved?.turn !== end.turn) return;
+    chat.provisional = undefined;
+    if (['completed', 'max-tokens'].includes(end.reason?.kind)) return;
+    // The official session can retain an interrupted prompt; don't resume it.
+    const invalid = chat.binding = { ...saved.previous, invalid: true };
+    chat.completed = saved.start;
+    if (invalid.officialId && runtime.writeBinding) chat.rollback = runtime.writeBinding(chat.agent.id, invalid).catch(() => {
+      ctx.logger.warn('Could not restore the last completed Antigravity checkpoint.');
+    });
   }
 
   async function login(requestSignal) {
@@ -521,16 +510,15 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
       }
       const scheduled = authorize.isScheduled?.(agent) === true;
       const goal = authorize.isGoal?.(agent) === true;
-      const lane = scheduled || (goal ? 'goal' : false);
       const enabled = () => (!scheduled || config.scheduleEnabled?.() !== false) && (!goal || config.goalEnabled?.() !== false);
-      const chat = chats.get(id) ?? { agent, running: false, bindings: new Map(), provisionals: new Map(), completed: new Map(), invalid: new Set() };
+      const chat = chats.get(id) ?? { agent, running: false };
       const inputs = messages.filter(message => !match(message));
       const admittedWave = inputs.length ? undefined : chat.bg;
       if (chat.running) throw new LlmError('请等本轮 Google 回复完成。', 'AGY_BUSY');
       if (chat.retirementFailed) throw new LlmError('旧的 Google Antigravity 进程未确认退出，请另开会话。', 'AGY_CLI_STILL_RUNNING');
       if (chat.attemptedStep === step) throw new LlmError('这条消息已交给 Gemini，DSH 不会重复发送。', 'AGY_NO_RESEND');
       chat.running = true;
-      chat.runningLane = lane;
+      chat.runningScheduled = scheduled;
       chat.runningGoal = goal;
       chats.set(id, chat);
       const cancellation = new AbortController();
@@ -570,9 +558,8 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
         });
       };
       let phase = 0, progress = createProgress();
-      const stall = new AbortController();
-      const acpSignal = AbortSignal.any([turnSignal, stall.signal]);
-      let task, silenceTimer, finished = false, failure, outcome, syncing, exposedBinding;
+      const acpSignal = turnSignal;
+      let task, finished = false, failure, outcome, syncing, exposedBinding, foregroundPermission;
       // A queued owner input can win the inbox claim ahead of our notice (or
       // be claimed alongside it). Drain only wire output, retire the old writer,
       // and send the committed owner blocks once, never the synthetic notice.
@@ -597,14 +584,8 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
       });
       if (agent.inbox.nextStep.some(pendingSteer)) steer.abort();
       acpSignal.addEventListener('abort', stopWaiting, { once: true });
-      let watchSilence = false, inFlightMcp = 0;
-      const activity = () => {
-        clearTimeout(silenceTimer);
-        if (!watchSilence || acpSignal.aborted || inFlightMcp || chat.epoch?.approvals) return;
-        silenceTimer = setTimeout(() => stall.abort(), config.restrictedSilenceMs ?? RESTRICTED_SILENCE_MS).unref();
-      };
       const push = (kind, value) => {
-        if (!acpSignal.aborted) { activity(); chunks.push({ kind, value, summarized: kind === 'tool' }); pulse.resolve(); }
+        if (!acpSignal.aborted) { chunks.push({ kind, value, summarized: kind === 'tool' }); pulse.resolve(); }
       };
       async function settleSteer() {
         // A cancel acknowledgement preserves this ACP session. On failure the
@@ -629,13 +610,13 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
           if (!syncing.sealed && !current()) await retireBackground(chat);
           if (!syncing.sealed && chat.bridge) {
             const control = AbortSignal.any([acpSignal, syncing.signal]);
-            chat.bridge.setTurn({ wave: syncing, agent, scheduled, servers: allowedMcp,
+            chat.bridge.setTurn({ wave: syncing, agent, mode: executionPolicy(agent, ctx).mode, servers: allowedMcp,
               modelSelection: agent.model.current(), allowSubagents: Boolean(agent.ctx.get('subagents') ?? ctx.get('subagents')),
               signal: control, canCall: current });
           }
           if (current()) {
             const control = AbortSignal.any([acpSignal, syncing.signal]);
-            syncing.attach(params => current() ? agyLocalPermission(ctx, agent, params, control, chat.refs, chat.bridge, scheduled) : cancelledPermission);
+            syncing.attach(params => current() ? agyLocalPermission(ctx, agent, params, control, chat.refs, chat.bridge) : cancelledPermission);
           }
           while (!syncing.sealed || syncing.chunks.length) {
             signal.throwIfAborted();
@@ -660,23 +641,21 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
             : status === 'ready' ? 'model-unavailable' : 'connection-failed';
           throw asLocalError({ code });
         }
-        const { cwd, mode, approvalPolicy, workspaceRoot, additionalWritableRoots } = executionPolicy(agent, ctx, scheduled || goal);
-        watchSilence = mode !== 'full';
-        chat.permissionActivity = activity;
-        chat.readOnlyRefs = [];
+        const { cwd, mode, approvalPolicy, workspaceRoot, additionalWritableRoots } = executionPolicy(agent, ctx);
+        const readOnlyRefs = [];
         const preset = composedPreset(ctx, agent);
         const currentPersona = selectedPreset => resolveAgyPresetPersona(agent.ctx, { provider: GOOGLE, model: request.model })
           ?? (selectedPreset === WRITING_PRESET ? WRITING_PERSONA : undefined);
         const persona = currentPersona(preset);
         if (!isLocalAgyPath(cwd) || !(await stat(cwd).catch(() => undefined))?.isDirectory()) throw Object.assign(new Error('Invalid cwd'), { code: 'workspace-unavailable' });
         const samePolicy = () => {
-          const current = executionPolicy(agent, ctx, scheduled || goal);
+          const current = executionPolicy(agent, ctx);
           return enabled() && current.mode === mode && current.approvalPolicy === approvalPolicy && current.workspaceRoot === workspaceRoot
             && JSON.stringify(current.additionalWritableRoots) === JSON.stringify(additionalWritableRoots)
             && current.cwd === cwd && composedPreset(ctx, agent) === preset && currentPersona(preset) === persona;
         };
         const blocks = await localPrompt(inputs.flatMap(message => message.content), ctx.get('attachments'), turnSignal,
-          { onReadOnlyRef: ref => chat.readOnlyRefs.push(ref) });
+          { onReadOnlyRef: ref => readOnlyRefs.push(ref) });
         const toolsService = ctx.get('tools');
         // Native tools keep their own policies; sandbox mode isn't a tool allowlist.
         const subagents = agent.ctx.get('subagents') ?? ctx.get('subagents');
@@ -685,14 +664,13 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
         let tools = new Map();
         if (useMcp) {
           const toolSet = await toolsService.resolve({ agent, signal: turnSignal, modelSelection });
-          try { tools = agyMcpTools(ctx, agent, toolSet, allowedMcp, Boolean(subagents), scheduled, goal); }
+          try { tools = agyMcpTools(ctx, agent, toolSet, allowedMcp, Boolean(subagents), mode); }
           finally { toolSet.dispose(); }
         }
         let dispatched = false, wireOpen = false;
         const lease = new AbortController();
-        const mcpTurn = { agent, servers: allowedMcp, modelSelection, allowSubagents: Boolean(subagents), scheduled, goal,
+        const mcpTurn = { agent, servers: allowedMcp, modelSelection, allowSubagents: Boolean(subagents), mode,
           signal: AbortSignal.any([acpSignal, lease.signal]),
-          onMcpCount(count) { inFlightMcp = count; activity(); },
           canCall: () => wireOpen && sameOwner(chat) && samePolicy() };
         const [workspaceFingerprint, proxyFingerprint] = await Promise.all([
           runtime.workspaceFingerprint?.(cwd, turnSignal), runtime.proxyFingerprint?.(turnSignal),
@@ -704,30 +682,29 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
         const declarations = agyMcpDeclarations(tools);
         const nativeSchedules = tools.has('schedule_create') || tools.has('schedule_edit');
         const routeKey = (workspace, proxy) => JSON.stringify([mode, approvalPolicy, workspaceRoot, additionalWritableRoots,
-          preset, persona, workspace, proxy, compaction, useMcp, nativeSchedules, lane, declarations]);
+          preset, persona, workspace, proxy, compaction, useMcp, nativeSchedules, declarations]);
         const createdAt = agent.session.header.createdAt;
-        const stored = chat.bindings.get(lane) ?? await runtime.readBinding?.(id, lane);
+        const stored = chat.binding ?? await runtime.readBinding?.(id);
         const binding = stored?.createdAt === createdAt ? stored : undefined;
-        const openLaneTurn = chat.completed.get(lane) === start;
+        const openTurn = chat.completed === start;
         const lastCoveredEnd = binding?.throughStep === undefined ? undefined : agent.session.snapshotEvents(binding.throughStep)
           .find(event => event.type === 'turn/end' && event.data.turn === binding.throughTurn);
-        const fresh = chat.invalid.has(lane) || binding?.invalid === true || binding && ((binding.compaction ?? -1) !== compaction
-          || (binding.throughTurn >= turn && !openLaneTurn)
-          || (binding.throughStep !== undefined && !openLaneTurn
+        const fresh = binding?.invalid === true || binding && ((binding.compaction ?? -1) !== compaction
+          || (binding.throughTurn >= turn && !openTurn)
+          || (binding.throughStep !== undefined && !openTurn
             && (!lastCoveredEnd || !['completed', 'max-tokens'].includes(lastCoveredEnd.data.reason?.kind))));
         for (;;) {
           if (chat.bg) yield* preempt(chat.bg);
           if (chat.session && (fresh || !chat.session.options || chat.routeKey !== routeKey(workspaceFingerprint, proxyFingerprint)
             || !sameAgyPath(chat.cwd, cwd))) await closeChat(chat, true);
           if (!chat.session) {
-            chat.lane = lane;
             if (useMcp) chat.bridge = await openAgyMcp(ctx, { waitMs: config.backgroundTiming?.waitMs, declarations });
             chat.bridge?.setTurn(mcpTurn);
             const open = officialId => {
               const epoch = chat.epoch = { approvals: 0 };
               previousCards = chat.toolCards = new Map();
               const bridge = chat.bridge;
-              return runtime.open(turnSignal, { id, cwd, mode, officialId, persona, scheduled, goal: goal && !scheduled,
+              return runtime.open(turnSignal, { id, cwd, mode, officialId, persona,
                 onBackgroundUpdate(update) {
                   const event = backgroundEvent(update, bridge?.servers[0].name);
                   if (event) ensureBackgroundWave(chat, epoch, event);
@@ -737,12 +714,12 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
                 nativeSubagents: tools.has('subagent'), nativeQuestions: tools.has('ask_user_question'),
                 nativeSchedules, mcpServers: bridge?.servers,
                 async onPermission(params, control) {
-                  if (chat.epoch !== epoch || !samePolicy()) return cancelledPermission;
-                  epoch.approvals++; chat.permissionActivity?.();
-                  try { return await agyLocalPermission(ctx, agent, params, control, chat.readOnlyRefs ?? [], bridge, scheduled, goal); }
+                  if (chat.epoch !== epoch || !chat.foregroundPermission) return cancelledPermission;
+                  epoch.approvals++;
+                  try { return await chat.foregroundPermission(params, control, bridge); }
                   finally {
                     epoch.approvals--;
-                    if (chat.epoch === epoch) { chat.bg?.permissionCount(epoch.approvals); chat.permissionActivity?.(); }
+                    if (chat.epoch === epoch) chat.bg?.permissionCount(epoch.approvals);
                   }
                 },
               });
@@ -759,11 +736,9 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
             chat.resumeSteeredId = undefined;
             chat.cwd = cwd;
             chat.routeKey = routeKey(chat.session.workspaceFingerprint ?? workspaceFingerprint, chat.session.proxyFingerprint ?? proxyFingerprint);
-            chat.invalid.delete(lane);
             chat.binding = { createdAt, cwd, officialId: chat.session.id, throughTurn, compaction,
               ...(throughStep === undefined ? {} : { throughStep }), ...(persona ? { persona } : {}) };
-            chat.bindings.set(lane, chat.binding);
-            if (chat.session.id) await runtime.writeBinding?.(id, chat.binding, undefined, lane);
+            if (chat.session.id) await runtime.writeBinding?.(id, chat.binding);
           } else chat.bridge?.setTurn(mcpTurn);
           const { model, reasoningEffort } = request;
           if (reasoningEffort !== undefined && chat.session.options.model.currentValue !== model) {
@@ -779,7 +754,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
           });
           const currentBlocks = goalText ? [...blocks, { type: 'text', text: goalText }] : blocks;
           const contextText = await prepareLocalHistory(agent.session, step, chat.binding.throughTurn, {
-            prompt: currentBlocks, throughStep: chat.binding.throughStep, archivePath: runtime.historyArchivePath?.(id), signal: turnSignal, onReadOnlyRef: ref => chat.readOnlyRefs.push(ref),
+            prompt: currentBlocks, throughStep: chat.binding.throughStep, archivePath: runtime.historyArchivePath?.(id), signal: turnSignal, onReadOnlyRef: ref => readOnlyRefs.push(ref),
           });
           turnSignal.throwIfAborted();
           if (chat.bg) continue;
@@ -790,7 +765,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
           const prompt = contextText ? [...currentBlocks, { type: 'text', text: contextText }] : currentBlocks;
           // Persist uncertainty before the CLI can accept the frame. After a
           // crash or Stop, never resume that ID until DSH confirms the turn.
-          if (chat.binding.officialId) await runtime.writeBinding?.(id, { ...chat.binding, invalid: true }, turnSignal, lane);
+          if (chat.binding.officialId) await runtime.writeBinding?.(id, { ...chat.binding, invalid: true }, turnSignal);
           task = chat.session.runTurn(prompt, { signal: acpSignal, onDelta: value => push('text', value),
             beforeDispatch() {
               collision = Boolean(chat.bg);
@@ -802,10 +777,12 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
               exposedBinding = chat.binding;
               dispatched = wireOpen = true;
               chat.armed = !goal; // Only the native goal driver wakes automatic rounds.
+              chat.armedScheduled = chat.armed && scheduled;
               chat.armedModel = model;
               chat.activeTools ??= new Set();
-              chat.policy = samePolicy; chat.refs = chat.readOnlyRefs;
-              activity();
+              chat.policy = samePolicy; chat.refs = readOnlyRefs;
+              foregroundPermission = chat.foregroundPermission = (params, control, bridge) => samePolicy()
+                ? agyLocalPermission(ctx, agent, params, control, readOnlyRefs, bridge) : cancelledPermission;
             },
             onTerminal() { wireOpen = false; lease.abort(); chat.bridge?.clearTurn(mcpTurn); },
             onThought: value => push('thought', value), onTool: value => {
@@ -814,8 +791,6 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
             },
           }).then(value => { outcome = value; }, error => { failure = error; }).finally(() => {
             finished = true;
-            watchSilence = false;
-            clearTimeout(silenceTimer);
             pulse.resolve();
           });
           // A previous HTTP permission reply may have occupied the pipe. Only
@@ -824,7 +799,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
           if (collision && !dispatched) {
             await task;
             if (chat.bg) yield* preempt(chat.bg);
-            finished = false; failure = undefined; watchSilence = mode !== 'full';
+            finished = false; failure = undefined;
             continue;
           }
           break;
@@ -849,10 +824,6 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
         yield { type: 'finish', reason: { kind: outcome?.stopReason === 'max_tokens' ? 'max-tokens' : 'stop' } };
       } catch (error) {
         if (signal.aborted) throw signal.reason;
-        if (stall.signal.aborted && !steer.signal.aborted) {
-          await settleSteer();
-          throw new LlmError('Google Antigravity 长时间没有进展，本轮已取消。若任务需要 Gemini 直接执行终端命令，请切到「完全权限 + 需确认」。', 'AGY_NO_PROGRESS');
-        }
         if (!steer.signal.aborted) {
           await closeChat(chat);
           const fault = asLocalError(error);
@@ -874,25 +845,19 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
           chat.armed = false;
           if (chat.bg) await retireBackground(chat).catch(error => { retirementError = error; });
         }
-        chat.permissionActivity = undefined;
-        chat.readOnlyRefs = undefined;
-        clearTimeout(silenceTimer);
+        if (chat.foregroundPermission === foregroundPermission) chat.foregroundPermission = undefined;
         const stopped = signal.aborted;
         cancellation.abort();
         acpSignal.removeEventListener('abort', stopWaiting);
         await task;
         chat.bridge?.setTurn(undefined);
-        if (exposedBinding && (stopped || !steer.signal.aborted && (failure || stall.signal.aborted
-          || chat.bindings.get(lane) === exposedBinding))) {
-          const invalid = { ...exposedBinding, invalid: true };
-          chat.invalid.add(lane);
-          chat.bindings.set(lane, invalid);
-          chat.binding = invalid;
-          try { if (invalid.officialId) await runtime.writeBinding?.(id, invalid, undefined, lane); }
+        if (exposedBinding && (stopped || !steer.signal.aborted && (failure || chat.binding === exposedBinding))) {
+          const invalid = chat.binding = { ...exposedBinding, invalid: true };
+          try { if (invalid.officialId) await runtime.writeBinding?.(id, invalid); }
           catch { ctx.logger.warn('Could not persist the invalid Antigravity binding.'); }
           await closeChat(chat);
         } else if (failure || (!chat.session?.options && !chat.bg)) await closeChat(chat);
-        chat.running = false; chat.runningLane = undefined; chat.runningGoal = undefined;
+        chat.running = false; chat.runningScheduled = undefined; chat.runningGoal = undefined;
         chat.cancel = undefined;
         if (retirementError) throw asLocalError(retirementError);
       }
@@ -930,9 +895,11 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
       // off its MCP reply. The old lease stops accepting calls via samePolicy;
       // no detached work can wake from this process, and the next prompt reopens.
       chat.armed = false;
-    } else if (chat.armed && ['sandbox/mode', 'approval/policy', 'permission/preset', 'working-directory/change'].includes(event.type)) {
+    } else if ((chat.running || chat.armed) && ['sandbox/mode', 'approval/policy', 'permission/preset', 'working-directory/change'].includes(event.type)) {
       const epoch = chat.epoch;
-      queueMicrotask(() => { if (chat.epoch === epoch && chat.armed && !chat.policy?.()) abandon(chat); });
+      queueMicrotask(() => {
+        if (chat.epoch === epoch && (chat.running || chat.armed) && chat.policy && !chat.policy()) abandon(chat);
+      });
     } else if (event.type === 'turn/end' && chat.bg && !chat.bg.claimed
       && !chat.agent.inbox.nextTurn.some(message => message.id === chat.bg.token)) {
       // Stop/pre-step rejection can occur after the inbox claim but before stream().
@@ -950,9 +917,10 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
   return { inspect, login, logout, fetchQuota, matchesBackground, matchesScheduledBackground,
     peekQuota: now => peekGoogleQuota(quotaCache, now),
     publicRoutes: () => catalog?.map(row => row.id) ?? [],
-    stopAutomation(lane) {
-      for (const chat of chats.values()) if ((chat.running ? chat.runningLane : chat.lane) === lane
-        || lane === 'goal' && chat.running && chat.runningGoal) {
+    stopAutomation(kind) {
+      for (const chat of chats.values()) if (kind === true
+        ? (chat.running ? chat.runningScheduled : chat.armed && chat.armedScheduled)
+        : kind === 'goal' && chat.runningGoal) {
         chat.cancel?.(new LlmError('Antigravity 自动续跑已关闭。', 'AGY_CHAT_ONLY'));
         // Reap even if the CLI acknowledges cancellation.
         abandon(chat);

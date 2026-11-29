@@ -11,7 +11,7 @@ const actionable = message => ['user', 'agent-message', 'subagent-settled', 'too
 export const defaultOn = value => (typeof value?.get === 'function' ? value.get() : value) !== false;
 
 // Authority is tied to an exact live DSH Agent and a committed inbox occurrence.
-export function installAgyLineage(ctx, isLocalSubmission, matchesBackground = () => false, scheduleEnabled = () => true,
+export function installAgyLineage(ctx, matchesBackground = () => false, scheduleEnabled = () => true,
   matchesScheduledBackground = () => false, schedule, goalEnabled = () => true, appendRecord) {
   const ownerInput = new WeakMap();
   const authorizedRoots = new WeakSet();
@@ -171,8 +171,8 @@ export function installAgyLineage(ctx, isLocalSubmission, matchesBackground = ()
         run.scheduledIds.add(message.id);
         markRelay(agent, message);
       } else {
-        const saved = schedule?.markCallback(agent, message, 'goal', run.id);
-        callbacks.set(message, saved === false ? 'denied' : 'goal');
+        schedule?.markCallback(agent, message, 'goal', run.id);
+        callbacks.set(message, 'goal');
       }
     }
     if (!isCallback(message) || callbackOf(agent, message)) return;
@@ -182,8 +182,7 @@ export function installAgyLineage(ctx, isLocalSubmission, matchesBackground = ()
       && witness?.live && witness.sender === sender && witness.trusted;
     const nativeSettlement = source.kind === 'subagent-settled' && source.form === 'notice'
       && senderRun && !senderRun.ended && senderRun.parent === agent.id && !sender;
-    // Settlement follows disposal and is bound to this exact run. Scheduled
-    // authority stays the most restrictive when a run carried both origins.
+    // Settlement follows disposal and is bound to this exact run.
     const decision = nativeRelay
       ? witness.scheduled ? 'scheduled' : witness.goal ? 'goal' : 'trusted'
       : nativeSettlement && senderRun.trustedDispatch
@@ -191,8 +190,9 @@ export function installAgyLineage(ctx, isLocalSubmission, matchesBackground = ()
         : 'denied';
     // Seal before inbox admission can move to another run with the same child ID.
     const saved = schedule?.markCallback(agent, message, decision, senderRun?.id);
-    callbacks.set(message, saved === false ? 'denied' : decision);
-    if (run && saved !== false && decision !== 'denied') {
+    const accepted = saved === false && decision === 'scheduled' ? 'denied' : decision;
+    callbacks.set(message, accepted);
+    if (run && accepted !== 'denied') {
       run.trustedDispatch = true;
       if (decision === 'scheduled') run.scheduledIds.add(message.id);
       if (decision === 'goal') run.goalDispatch = true;
@@ -289,8 +289,7 @@ export function installAgyLineage(ctx, isLocalSubmission, matchesBackground = ()
     const callbackDecisions = new Map(inbound.filter(message => isCallback(message) || callbackOf(agent, message) === 'goal'
       || schedule?.isGoalRelayId(agent, message)).map(message => [message.id, callbackOf(agent, message) ?? 'denied']));
     const tamperedRelay = [...callbackDecisions.values()].includes('denied')
-      || inbound.some(message => rejectedRelays.has(message) || schedule?.isRelayId(agent, message) && !relayAuthority(agent, message))
-      || schedule?.healthy === false && inbound.some(message => ['agent-message', 'subagent-settled'].includes(message.source?.kind));
+      || inbound.some(message => rejectedRelays.has(message) || schedule?.isRelayId(agent, message) && !relayAuthority(agent, message));
     const inherited = scheduledBackground || scheduledJob || (previous?.turn === turn && previous?.scheduled)
       || [...callbackDecisions.values()].includes('scheduled') || inbound.some(message => relayAuthority(agent, message));
     const admittedIds = new Set(automated.filter(message => scheduleIds.has(message.id) && messages.includes(message)).map(message => message.id));
@@ -340,8 +339,8 @@ export function installAgyLineage(ctx, isLocalSubmission, matchesBackground = ()
       if (!initial) initialRuns.set(child, run);
       else if (scheduled) { run.scheduledIds.add(initial.id); markRelay(child, initial); }
       else {
-        const saved = schedule?.markCallback(child, initial, 'goal', run.id);
-        callbacks.set(initial, saved === false ? 'denied' : 'goal');
+        schedule?.markCallback(child, initial, 'goal', run.id);
+        callbacks.set(initial, 'goal');
       }
     }
     if (child) runs.set(child, run);
@@ -363,7 +362,7 @@ export function installAgyLineage(ctx, isLocalSubmission, matchesBackground = ()
     const root = rootOf(agent);
     if (admission?.blockedAutomation || root === agent && !admission?.trusted) return false;
     if (agent !== root && root?.status === 'running' && !admissions.get(root)?.trusted) return false;
-    if (boundary?.steer) return !admission?.scheduled && messages.every(message => carriesOwner(agent, message));
+    if (boundary?.steer) return messages.every(message => carriesOwner(agent, message));
     if (admission?.scheduled && (!scheduleEnabled() || admission.generation?.aborted) || admission?.goal && !goalEnabled()) return false;
     if (admission?.goalIds.size) {
       // After commit, the native projection must have consumed the same round.

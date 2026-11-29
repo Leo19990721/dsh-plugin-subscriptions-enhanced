@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
-import { cp, readdir, readFile, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
@@ -33,14 +33,14 @@ async function fixture(t, { enabled, bindings = new Map(), opened = [], schedule
       const sessions = new Set();
       apply(scope, { allowScheduledTasks: enabled, dataDir: root, scheduleFiles }, () => ({
         async open(signal, params = {}) {
-          opened.push({ mode: params.mode, scheduled: params.scheduled, officialId: params.officialId });
+          opened.push({ mode: params.mode, officialId: params.officialId });
           const session = makeSession({ ...params, signal });
           await session.open(params.officialId);
           sessions.add(session);
           return session;
         },
-        readBinding: (id, scheduled) => bindings.get(`${id}:${scheduled}`),
-        writeBinding: (id, row, signal, scheduled) => { signal?.throwIfAborted(); bindings.set(`${id}:${scheduled}`, row); },
+        readBinding: (id, lane = false) => bindings.get(`${id}:${lane}`),
+        writeBinding: (id, row, signal, lane = false) => { signal?.throwIfAborted(); bindings.set(`${id}:${lane}`, row); },
         async dispose() { await Promise.all([...sessions].map(session => session.close())); },
       }));
     },
@@ -79,7 +79,7 @@ test('native Scheduler delivers after a cold Host restart, streams cards and per
   assert.ok(receipt.lastDelivery?.messageId);
   const turn = await livePrompt(cold, id, ready);
   assert.match(promptText(turn), /Cold native reminder/);
-  assert.ok(opened.some(row => row.scheduled && row.mode === 'workspace-write' && row.officialId === undefined));
+  assert.deepEqual(opened.filter(row => row.mode).map(row => row.mode), ['review']);
   report(turn, 'Cold scheduler body');
   await cold.idle(id);
   assert.equal(latest(cold, id, 'turn/end').reason.kind, 'completed');
@@ -324,7 +324,7 @@ test('live configuration stops an in-flight schedule and revokes its MCP lease',
   await assert.rejects(run(turn, 'mcp__knowledge__dsh_integration_marker'), /fetch failed/);
 });
 
-for (const interruption of ['Stop', 'wire failure']) test(`${interruption} fences both ACP lanes on the same Host and after restart`, { timeout: 15_000 }, async t => {
+for (const interruption of ['Stop', 'wire failure']) test(`${interruption} fences the shared ACP binding on the same Host and after restart`, { timeout: 15_000 }, async t => {
   const bindings = new Map(), opened = [];
   let armed;
   const h = await fixture(t, { bindings, acpPrompt(turn) {
@@ -335,7 +335,8 @@ for (const interruption of ['Stop', 'wire failure']) test(`${interruption} fence
   await h.prompt(id, 'Owner baseline'); await h.idle(id);
   const baseline = await h.ctx.schedule.create(request(id, 'Scheduled baseline'));
   await h.ctx.schedule.run({ id: baseline.id }); await h.idle(id);
-  const original = [bindings.get(`${id}:false`).officialId, bindings.get(`${id}:true`).officialId];
+  const retiredIds = new Set();
+  assert.equal(bindings.size, 1);
   for (const scheduled of [false, true]) {
     armed = Promise.withResolvers();
     if (scheduled) {
@@ -348,20 +349,23 @@ for (const interruption of ['Stop', 'wire failure']) test(`${interruption} fence
       turn.reply();
     } else turn.error(-32603, 'fixture transport failure');
     await h.idle(id);
-    assert.equal(bindings.get(`${id}:${scheduled}`).invalid, true);
+    assert.equal(bindings.get(`${id}:false`).invalid, true);
+    retiredIds.add(turn.sessionId);
     if (scheduled) {
       const task = await h.ctx.schedule.create(request(id, 'Same Host fresh reminder'));
       await h.ctx.schedule.run({ id: task.id });
     } else await h.prompt(id, 'Same Host fresh owner prompt');
     await h.idle(id);
     assert.equal(latest(h, id, 'turn/end').reason.kind, 'completed');
-    assert.notEqual(bindings.get(`${id}:${scheduled}`).officialId, turn.sessionId);
+    assert.notEqual(bindings.get(`${id}:false`).officialId, turn.sessionId);
     const last = h.acpCalls.findLast(row => row.method === 'session/prompt');
     assert.doesNotMatch(JSON.stringify(last.params.prompt), /UNCOMMITTED_SECRET/);
   }
+  const resumedId = bindings.get(`${id}:false`).officialId;
   await h.dispose();
   const cold = await fixture(t, { root: h.root, opened, bindings, acpPrompt(turn) {
-    assert.ok(!original.includes(turn.sessionId));
+    assert.equal(turn.sessionId, resumedId);
+    assert.ok(!retiredIds.has(turn.sessionId));
     assert.doesNotMatch(promptText(turn), /UNCOMMITTED_SECRET/);
     report(turn, 'clean rebuild');
   } });
@@ -369,7 +373,8 @@ for (const interruption of ['Stop', 'wire failure']) test(`${interruption} fence
   const task = await cold.ctx.schedule.create(request(id, 'Fresh scheduled input'));
   await cold.ctx.schedule.run({ id: task.id }); await cold.idle(id);
   assert.equal(latest(cold, id, 'turn/end').reason.kind, 'completed');
-  assert.equal(opened.some(row => original.includes(row.officialId)), false);
+  assert.equal(opened.filter(row => row.mode && row.officialId === resumedId).length, 1);
+  assert.equal(opened.some(row => retiredIds.has(row.officialId)), false);
   assert.equal(cold.acpCalls.filter(row => row.method === 'session/prompt').length, 2);
 });
 
@@ -683,31 +688,32 @@ test('live config fences schedule; forged framing, webhook and goal stay blocked
   assert.match(JSON.stringify(latest(h, id, 'turn/end')), /AGY_CHAT_ONLY/, 'a consumed receipt cannot authorize a replay');
 });
 
-test('interactive Scheduler management and scheduled least privilege with bidirectional handoff', { timeout: 25_000 }, async t => {
-  const opened = [], permissions = [], automationCounts = new Map();
+test('owner, native reminder and follow-up share ACP and the same scoped tools and approvals', { timeout: 25_000 }, async t => {
+  const opened = [], permissions = [], automationCounts = new Map(), bindings = new Map();
   let ready = Promise.withResolvers(), answered = Promise.withResolvers();
-  const h = await fixture(t, { opened, automationCounts, acpPrompt: turn => ready.resolve(turn), apis: {
+  const h = await fixture(t, { opened, automationCounts, bindings, acpPrompt: turn => ready.resolve(turn), apis: {
     onPermissionReply: (_id, answer) => answered.resolve(answer),
-  }, localPermissions: { mode: 'danger-full-access', approval: 'ask', native: true,
-    request(input) { permissions.push(input); return 'allowed-once'; },
+  }, localPermissions: { mode: 'danger-full-access', approval: 'ask',
+    request(input) { permissions.push(input); return 'allowed-always'; },
   } });
   const id = await h.create();
   await h.select(id, model);
   await h.prompt(id, 'INTERACTIVE_MARKER');
   const interactive = await livePrompt(h, id, ready);
-  const writeNames = ['create_goal', 'update_goal', 'mcp__scheduler__schedule_run'];
+  const writeNames = ['create_goal', 'update_goal', 'mcp__scheduler__schedule_run', 'remote_send_message', 'remote_create_session', 'workflow', 'ralph'];
+  const rrule = `DTSTART:${new Date(Date.now() + 300_000).toISOString().replace(/[-:]/gu, '').replace(/\.\d{3}/u, '')}\nRRULE:FREQ=DAILY;COUNT=1`;
   for (const name of writeNames) assert.equal((await run(interactive, name)).result.content[0].text, 'counted');
-  assert.deepEqual([...automationCounts.values()], [1, 1, 1]);
-  const taskReply = await run(interactive, 'schedule_create', { title: 'Native bridge creation', prompt: 'SCHEDULED_MARKER', target: 'this_session',
-    rrule: `DTSTART:${new Date(Date.now() + 300_000).toISOString().replace(/[-:]/gu, '').replace(/\.\d{3}/u, '')}\nRRULE:FREQ=DAILY;COUNT=1` });
+  assert.deepEqual([...automationCounts.values()], writeNames.map(() => 1));
+  const taskReply = await run(interactive, 'schedule_create', { title: 'Native bridge creation', prompt: 'SCHEDULED_MARKER', target: 'this_session', rrule });
   assert.ok(taskReply.result, JSON.stringify(taskReply));
   const task = taskReply.result.structuredContent;
   assert.equal((await run(interactive, 'schedule_view', { id: task.id })).result.structuredContent.id, task.id);
   assert.ok((await run(interactive, 'schedule_list')).result.structuredContent.items.some(row => row.id === task.id));
   const edit = await run(interactive, 'schedule_edit', { id: task.id, action: 'update', active: false });
   assert.equal(edit.result.structuredContent.status, 'paused');
-  interactive.ask('owner-once', { toolCallId: 'interactive-exec', kind: 'execute', title: 'Synthetic command' });
-  assert.equal((await answered.promise).outcome.optionId, 'allow');
+  const permissionOptions = [{ kind: 'allow_once', optionId: 'allow' }, { kind: 'allow_always', optionId: 'always' }, { kind: 'reject_once', optionId: 'deny' }];
+  interactive.ask('owner-approval', { toolCallId: 'interactive-exec', kind: 'execute', title: 'Synthetic command' }, permissionOptions);
+  assert.equal((await answered.promise).outcome.optionId, 'always');
   report(interactive, 'INTERACTIVE_BODY');
   await h.idle(id);
   const follow = await h.follow(id);
@@ -716,19 +722,21 @@ test('interactive Scheduler management and scheduled least privilege with bidire
   answered = Promise.withResolvers();
   await h.ctx.schedule.run({ id: task.id });
   const scheduled = await livePrompt(h, id, ready);
-  assert.notEqual(scheduled.sessionId, interactive.sessionId);
+  assert.equal(scheduled.sessionId, interactive.sessionId);
   assert.match(scheduled.params.prompt[0].text, /SCHEDULED_MARKER/);
-  assert.match(promptText(scheduled), /INTERACTIVE_BODY/);
-  const listing = JSON.parse((await invoke(scheduled, 'tool_catalog', { search: 'schedule' })).result.content[0].text);
-  assert.deepEqual(listing.tools.map(row => row.name), ['schedule_list', 'schedule_view']);
-  for (const name of ['schedule_create', 'schedule_edit', 'schedule_run', ...writeNames]) {
-    assert.ok((await run(scheduled, name)).error, name);
+  assert.doesNotMatch(promptText(scheduled), /INTERACTIVE_BODY/, 'official ACP already has the prior reply');
+  for (const name of ['schedule_create', 'schedule_edit', ...writeNames]) {
+    assert.equal(JSON.parse((await invoke(scheduled, 'tool_catalog', { name })).result.content[0].text).name, name);
   }
-  assert.deepEqual([...automationCounts.values()], [1, 1, 1], 'blocked calls never hit the real tool execution bodies');
+  const added = (await run(scheduled, 'schedule_create', { title: 'Scheduled tool fixture', prompt: 'Do not deliver', target: 'this_session', rrule })).result.structuredContent;
+  assert.ok(added.id);
+  assert.equal((await run(scheduled, 'schedule_edit', { id: added.id, action: 'update', active: false })).result.structuredContent.status, 'paused');
+  for (const name of writeNames) assert.equal((await run(scheduled, name)).result.content[0].text, 'counted');
+  assert.deepEqual([...automationCounts.values()], writeNames.map(() => 2));
   assert.match((await run(scheduled, 'mcp__knowledge__dsh_integration_marker')).result.content[0].text, /MCP_TEST_MARKER/);
-  scheduled.ask('scheduled-no-reuse', { toolCallId: 'scheduled-exec', kind: 'execute', title: 'Synthetic command' });
-  assert.equal((await answered.promise).outcome.optionId, 'deny');
-  assert.equal(permissions.length, 1, 'the previous interactive approval never authorizes a scheduled command');
+  scheduled.ask('schedule-approval', { toolCallId: 'scheduled-exec', kind: 'execute', title: 'Synthetic command' }, permissionOptions);
+  assert.equal((await answered.promise).outcome.optionId, 'always');
+  assert.equal(permissions.length, 2);
   report(scheduled, 'SCHEDULED_BODY');
   let streamed = false;
   for (;;) {
@@ -743,15 +751,84 @@ test('interactive Scheduler management and scheduled least privilege with bidire
   await h.prompt(id, 'What was the scheduled result?');
   const resumed = await livePrompt(h, id, ready);
   assert.equal(resumed.sessionId, interactive.sessionId);
-  assert.match(promptText(resumed), /SCHEDULED_BODY/);
+  assert.doesNotMatch(promptText(resumed), /SCHEDULED_BODY/, 'the scheduled reply is already in the shared ACP history');
   const removed = await run(resumed, 'schedule_edit', { id: task.id, action: 'delete' });
   assert.equal(removed.result.structuredContent.deleted, true);
   report(resumed, 'Follow-up complete');
   await h.idle(id);
-  assert.ok(opened.some(row => row.scheduled && row.mode === 'workspace-write'));
+  assert.deepEqual(opened.filter(row => row.mode).map(row => row.mode), ['review']);
+  assert.deepEqual([...bindings.keys()], [`${id}:false`]);
 });
 
-test('resident interactive child receives a scheduled relay and its completion crosses both ACP lanes in one turn', { timeout: 18_000 }, async t => {
+for (const [sandboxMode, expectedMode, approval, expected] of [
+  ['danger-full-access', 'full', 'never', ['allow', 'allow', 'allow']],
+  ['workspace-write', 'workspace-write', 'never', ['allow', 'deny', 'deny']],
+  ['read-only', 'read-only', 'never', ['deny', 'deny', 'deny']],
+]) test(`native reminder inherits ${sandboxMode} and its writable roots`, { timeout: 12_000 }, async t => {
+  const opened = [], roots = [], ready = Promise.withResolvers();
+  let answered;
+  const h = await fixture(t, { opened, acpPrompt: ready.resolve, apis: { onPermissionReply: (_id, value) => answered.resolve(value) },
+    localPermissions: { mode: sandboxMode, approval, additionalWritableRoots: roots, request: () => assert.fail('never must not ask') },
+  });
+  roots.push(join(h.root, 'allowed-extra'));
+  await mkdir(roots[0]);
+  const id = await h.create(); await h.select(id, model);
+  const task = await h.ctx.schedule.create(request(id, 'Inherited file policy'));
+  await h.ctx.schedule.run({ id: task.id });
+  const turn = await livePrompt(h, id, ready);
+  try {
+    assert.deepEqual(opened.filter(row => row.mode).map(row => row.mode), [expectedMode]);
+    for (const [index, call] of [
+      { kind: 'edit', locations: [{ path: join(roots[0], 'allowed.txt') }] },
+      { kind: 'edit', locations: [{ path: join(h.root, 'outside.txt') }] },
+      { kind: 'execute' },
+    ].entries()) {
+      answered = Promise.withResolvers();
+      turn.ask(`permission-${index}`, { toolCallId: `call-${index}`, ...call });
+      assert.equal((await answered.promise).outcome.optionId, expected[index]);
+    }
+  } finally { report(turn); }
+  await h.idle(id); assert.equal(latest(h, id, 'turn/end').reason.kind, 'completed');
+});
+
+test('owner steer interrupts an active reminder and continues once in the same ACP session', { timeout: 12_000 }, async t => {
+  const first = Promise.withResolvers(), second = Promise.withResolvers();
+  let active;
+  const h = await fixture(t, { apis: { onCancel() { active.reply('cancelled'); } }, acpPrompt(turn) {
+    if (!active) { active = turn; first.resolve(turn); } else second.resolve(turn);
+  } });
+  const id = await h.create(); await h.select(id, model);
+  const task = await h.ctx.schedule.create(request(id, 'Steer this reminder'));
+  await h.ctx.schedule.run({ id: task.id });
+  await first.promise;
+  assert.equal((await h.prompt(id, 'Owner steer text', { mode: 'steer' })).ok, true);
+  const steered = await livePrompt(h, id, second);
+  assert.equal(steered.sessionId, active.sessionId);
+  assert.match(steered.params.prompt[0].text, /^Owner steer text$/u);
+  report(steered);
+  await h.idle(id);
+  assert.equal(h.events(id).filter(row => row.type === 'turn/start').length, 1);
+  assert.equal(h.acpCalls.filter(row => row.method === 'session/cancel').length, 1);
+});
+
+test('switching off reminders leaves an ordinary turn on the shared ACP process running', { timeout: 12_000 }, async t => {
+  let entered = Promise.withResolvers(), enabled = true;
+  const h = await fixture(t, { enabled: { get: () => enabled }, acpPrompt: turn => entered.resolve(turn) });
+  const id = await h.create(); await h.select(id, model);
+  const task = await h.ctx.schedule.create(request(id, 'Reminder before owner input'));
+  await h.ctx.schedule.run({ id: task.id });
+  const scheduled = await livePrompt(h, id, entered); report(scheduled); await h.idle(id);
+  entered = Promise.withResolvers();
+  await h.prompt(id, 'Owner input before toggle');
+  const owner = await livePrompt(h, id, entered);
+  assert.equal(owner.sessionId, scheduled.sessionId);
+  enabled = false; h.ctx.emit('subscriptions-enhanced/schedule-config');
+  assert.equal((await run(owner, 'mcp__knowledge__dsh_integration_marker')).result.content[0].text, 'MCP_TEST_MARKER');
+  report(owner); await h.idle(id);
+  assert.equal(latest(h, id, 'turn/end').reason.kind, 'completed');
+});
+
+test('resident interactive child receives a scheduled relay and its completion shares the current ACP in one turn', { timeout: 18_000 }, async t => {
   let h, id, childId, first = true, enabled = true;
   const resident = Promise.withResolvers(), scheduledSent = Promise.withResolvers(), owner = Promise.withResolvers();
   const closeChild = Promise.withResolvers(), callback = Promise.withResolvers(), releaseFirst = Promise.withResolvers();
@@ -788,12 +865,12 @@ test('resident interactive child receives a scheduled relay and its completion c
         assert.ok((await run(turn, 'create_goal')).result, 'ordinary completion is not permanently marked as scheduled');
         report(turn, 'Ordinary child result');
       } else if (input.includes('AFTER_CALLBACK')) {
-        assert.match(promptText(turn), /SCHEDULED_SUMMARY_IN_OWNER_TURN/);
+        assert.doesNotMatch(promptText(turn), /SCHEDULED_SUMMARY_IN_OWNER_TURN/, 'the callback is already in the shared ACP history');
         report(turn, 'Owner sees scheduled callback');
       } else {
         assert.match(promptText(turn), /CHILD_RESULT_FOR_SCHEDULE/);
-        assert.match(promptText(turn), /OWNER_BODY_IN_SAME_TURN/);
-        assert.ok((await run(turn, 'schedule_create')).error);
+        assert.doesNotMatch(promptText(turn), /OWNER_BODY_IN_SAME_TURN/, 'the same ACP process already has the owner reply');
+        assert.equal(JSON.parse((await invoke(turn, 'tool_catalog', { name: 'schedule_create' })).result.content[0].text).name, 'schedule_create');
         report(turn, 'SCHEDULED_SUMMARY_IN_OWNER_TURN');
         callback.resolve();
       }
@@ -824,7 +901,7 @@ test('resident interactive child receives a scheduled relay and its completion c
 });
 
 for (const depth of [1, 2]) test(`scheduled provenance survives a native ${depth === 1 ? 'sibling restart' : 'nested settlement'} while root is idle`, { timeout: 18_000 }, async t => {
-  let h, id, bId, aId, cId;
+  let h, id, bId, aId, cId, enabled = true;
   const taskReady = Promise.withResolvers(), advanceA = Promise.withResolvers(), finishC = Promise.withResolvers(),
     cReady = Promise.withResolvers(), initial = Promise.withResolvers(), done = Promise.withResolvers();
   t.after(() => { for (const gate of [advanceA, finishC, initial]) gate.resolve(); });
@@ -863,7 +940,8 @@ for (const depth of [1, 2]) test(`scheduled provenance survives a native ${depth
     yield { type: 'block-end', index: 0, block: text('Other fixture result') };
     yield { type: 'finish', reason: { kind: 'stop' } };
   };
-  h = await fixture(t, { nativeSubagents: { runtime: { maxDepth: depth }, spawn: { agentOptions: ORDINARY_SELECTION } },
+  h = await fixture(t, { enabled: { get: () => enabled },
+    nativeSubagents: { runtime: { maxDepth: depth }, spawn: { agentOptions: ORDINARY_SELECTION } },
     automationCounts: new Map(), ordinaryStream: ordinary, async acpPrompt(turn) {
       try {
         const input = turn.params.prompt[0].text;
@@ -872,8 +950,9 @@ for (const depth of [1, 2]) test(`scheduled provenance survives a native ${depth
         } else if (input.includes('SCHEDULE_A')) {
           assert.match((await invoke(turn, 'subagent', { name: 'aye', description: 'Worker aye', prompt: 'A_WORK' })).result.content[0].text, /started subagent/);
         } else if (turn.params.prompt.some(block => block.text === 'TARGET_B_RESULT')) {
-          assert.ok((await run(turn, 'create_goal')).error, 'B settlement cannot regain interactive automation');
-          done.resolve();
+          assert.equal((await run(turn, 'create_goal')).result.content[0].text, 'counted');
+          done.resolve(turn);
+          return;
         }
         report(turn);
       } catch (error) { done.reject(error); turn.error(-32603, 'fixture assertion'); }
@@ -893,8 +972,12 @@ for (const depth of [1, 2]) test(`scheduled provenance survives a native ${depth
     await until(() => h.agent(bId)?.inbox.nextStep.some(row => row.source.kind === 'subagent-settled'), t.signal);
     initial.resolve();
   }
-  await done.promise;
+  const callback = await done.promise;
+  enabled = false;
+  h.ctx.emit('subscriptions-enhanced/schedule-config');
   await h.idle(id);
+  assert.match(JSON.stringify(latest(h, id, 'turn/end')), /Antigravity 自动续跑已关闭/u);
+  assert.ok(h.acpExits.includes(callback.sessionId), 'scheduled provenance remains visible to the hot switch');
   assert.notEqual(aId, bId);
   assert.equal(starts.filter(row => row.id === bId).length, depth === 1 ? 2 : 1);
 });
@@ -937,7 +1020,7 @@ test('startup prunes legacy terminal relay rows without waking any target', { ti
   assert.equal(cold.acpCalls.length, 0);
 });
 
-test('a failed provenance write on child completion cannot reopen interactive automation', { timeout: 12_000 }, async t => {
+for (const scheduled of [false, true]) test(`failed callback persistence ${scheduled ? 'keeps scheduled provenance fail-closed' : 'does not block a witnessed owner callback'}`, { timeout: 12_000 }, async t => {
   let failWrite = false;
   const childReady = Promise.withResolvers(), finishChild = Promise.withResolvers();
   const automationCounts = new Map();
@@ -959,22 +1042,31 @@ test('a failed provenance write on child completion cannot reopen interactive au
       }
     } });
   const id = await h.create(); await h.select(id, model);
-  const task = await h.ctx.schedule.create(request(id, 'DELEGATE_WITH_PROVENANCE'));
-  await h.ctx.schedule.run({ id: task.id }); await childReady.promise; await h.idle(id);
+  if (scheduled) {
+    const task = await h.ctx.schedule.create(request(id, 'DELEGATE_WITH_PROVENANCE'));
+    await h.ctx.schedule.run({ id: task.id });
+  } else await h.prompt(id, 'DELEGATE_WITH_PROVENANCE');
+  await childReady.promise; await h.idle(id);
   failWrite = true; finishChild.resolve();
   do { await h.idle(id); } while (await h.ctx.subagents.waitForTreeWork(h.agent(id)));
   assert.ok(h.events(id).some(event => event.type === 'user/message' && event.data.source.kind === 'subagent-settled'));
-  assert.match(JSON.stringify(latest(h, id, 'turn/end')), /AGY_CHAT_ONLY/);
-  assert.equal(automationCounts.size, 0);
+  if (scheduled) assert.match(JSON.stringify(latest(h, id, 'turn/end')), /AGY_CHAT_ONLY/);
+  else assert.equal(latest(h, id, 'turn/end').reason.kind, 'completed');
+  assert.equal(automationCounts.get('create_goal'), scheduled ? undefined : 1);
 });
 
-for (const childModel of [ORDINARY_SELECTION, model]) test(`scheduled native delegation retains the automation fence (${childModel.provider})`, { timeout: 18_000 }, async t => {
+for (const childModel of [ORDINARY_SELECTION, model]) test(`scheduled native delegation has ordinary scoped tool access (${childModel.provider})`, { timeout: 18_000 }, async t => {
   const delegated = Promise.withResolvers(), returned = Promise.withResolvers();
-  let started, h, rootId, childAttempt, childCalls = 0;
+  let started, h, rootId, childCalls = 0;
+  const automationCounts = new Map();
   t.after(() => delegated.resolve());
   const rrule = `DTSTART:${new Date(Date.now() + 300_000).toISOString().replace(/[-:]/gu, '').replace(/\.\d{3}/u, '')}\nRRULE:FREQ=DAILY;COUNT=1`;
-  h = await fixture(t, { nativeSubagents: { spawn: { agentOptions: childModel } }, async *ordinaryStream() {
-    if (++childCalls === 1) yield* nativeCall('schedule_create', { title: 'Blocked child recursion', prompt: 'No', target: 'this_session', rrule });
+  const writable = ['create_goal', 'update_goal', 'remote_send_message', 'remote_create_session'];
+  const calls = [['schedule_create', { title: 'Child scope fixture', prompt: 'Synthetic', target: 'this_session', rrule }],
+    ['schedule_edit', { action: 'delete', id: `schedule-${randomUUID()}` }], ...writable.map(name => [name, {}])];
+  h = await fixture(t, { automationCounts, nativeSubagents: { spawn: { agentOptions: childModel } }, async *ordinaryStream() {
+    const call = calls[childCalls++];
+    if (call) yield* nativeCall(...call);
     else {
       yield { type: 'block-start', index: 0, blockType: 'text' };
       yield { type: 'block-end', index: 0, block: text('Delegated scheduled answer') };
@@ -989,12 +1081,17 @@ for (const childModel of [ORDINARY_SELECTION, model]) test(`scheduled native del
         delegated.resolve();
         report(turn, 'Scheduled parent submitted work');
       } else if (input.includes('CHILD_RECURSION_PROBE')) {
-        childAttempt = await run(turn, 'schedule_create', { title: 'Blocked child recursion', prompt: 'No', target: 'this_session', rrule });
-        assert.ok(childAttempt.error);
+        for (const [name, args] of calls) {
+          assert.equal(JSON.parse((await invoke(turn, 'tool_catalog', { name })).result.content[0].text).name, name);
+          const { result } = await run(turn, name, args);
+          assert.equal(result.isError, false);
+          if (name.startsWith('schedule_')) assert.equal(result.structuredContent.code, 'subagent_session');
+          else assert.equal(result.content[0].text, 'counted');
+        }
         report(turn, 'Delegated scheduled answer');
       } else {
         assert.match(promptText(turn), /Delegated scheduled answer/);
-        assert.ok((await run(turn, 'schedule_edit', { action: 'delete' })).error, 'callback still runs in scheduled mode');
+        assert.equal((await run(turn, 'schedule_edit', { id: `schedule-${randomUUID()}`, action: 'delete' })).result.structuredContent.code, 'schedule_not_found');
         report(turn, 'Scheduled parent summarized worker');
         returned.resolve();
       }
@@ -1012,13 +1109,14 @@ for (const childModel of [ORDINARY_SELECTION, model]) test(`scheduled native del
   assert.ok(started?.local);
   assert.equal(h.ctx.schedule ? (await h.ctx.schedule.catalog()).length : 0, 1);
   assert.equal(latest(h, rootId, 'turn/end').reason.kind, 'completed');
-  if (childModel.provider === 'antigravity') assert.ok(childAttempt.error);
-  else assert.ok(childCalls >= 2);
+  assert.deepEqual(writable.map(name => automationCounts.get(name)), writable.map(() => 1));
   const reader = await h.ctx.sessionPersistence.open(started.id, 'read');
   try {
     const { events } = await reader.read();
     assert.ok(events.some(event => event.type === 'user/message' && event.data.content.some(block => block.text?.includes('CHILD_RECURSION_PROBE'))));
-    if (childModel.provider !== 'antigravity') assert.ok(events.some(event => event.type === 'tool/result'
-      && JSON.stringify(event.data).includes('Automation management is unavailable')));
+    if (childModel.provider !== 'antigravity') {
+      assert.equal(childCalls, calls.length + 1);
+      assert.equal(events.filter(event => event.type === 'tool/result' && JSON.stringify(event.data).includes('subagent_session')).length, 2);
+    }
   } finally { await reader.close(); }
 });

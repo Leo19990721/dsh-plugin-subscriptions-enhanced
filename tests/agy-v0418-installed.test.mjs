@@ -53,7 +53,7 @@ async function fixture(t, { config, opened = [], acpPrompt, fetchQuota, ...rest 
     async mountSubscription({ scope, root, makeSession }) {
       apply(scope, { dataDir: root, ...config }, () => ({
         async open(signal, params = {}) {
-          opened.push({ id: params.id, cwd: params.cwd, mode: params.mode, goal: params.goal, scheduled: params.scheduled });
+          opened.push({ id: params.id, cwd: params.cwd, mode: params.mode });
           const session = makeSession({ ...params, signal });
           await session.open(params.officialId);
           sessions.add(session);
@@ -78,7 +78,7 @@ function marker(name, execute = () => 'synthetic-ok', description = name) {
     output: { schema: { type: 'string' }, render: (_args, value) => [text(value)] }, execute };
 }
 
-test('installed Windows plugin reveals all Windows tools on the same real DSH step without exposing overlapping core tools', { timeout: 12_000, skip: process.platform !== 'win32' }, async t => {
+test('installed Windows tools reveal on the same DSH step and restricted sessions can use native file and terminal tools', { timeout: 12_000, skip: process.platform !== 'win32' }, async t => {
   const pluginPath = join(process.env.DSH_PROFILE_DIR, 'node_modules', 'dsh-windows-mcp', 'lib', 'index.js');
   const desktopNames = ['App', 'Click', 'Clipboard', 'Drag', 'FileSystem', 'Move', 'Process', 'Registry', 'Screenshot',
     'Scroll', 'Shortcut', 'Snapshot', 'Type', 'WaitFor', 'Window', 'ControlStatus', 'Key', 'Dialog'].map(name => `mcp__windows__${name}`);
@@ -99,9 +99,8 @@ test('installed Windows plugin reveals all Windows tools on the same real DSH st
         else process.env.DSH_HOME = prior;
       }
       for (const name of desktopNames) ctx.tools.register(marker(name, () => { invoked++; return 'synthetic Windows reply'; }));
-      for (const name of ['read', 'write', 'edit', 'glob', 'grep', 'pwsh', 'bash', 'web_search', 'web_fetch', 'terminal_open', 'plugin_manager']) {
-        ctx.tools.register(marker(name, () => assert.fail(`overlapping or privileged tool executed: ${name}`)));
-      }
+      for (const name of ['read', 'write', 'edit', 'glob', 'grep', 'pwsh', 'bash', 'terminal_open']) ctx.tools.register(marker(name));
+      for (const name of ['web_search', 'web_fetch']) ctx.tools.register(marker(name, () => assert.fail(`overlapping tool executed: ${name}`)));
       ctx.tools.register(marker('other_market_plugin', () => 'marketplace tool worked'));
     }, acpPrompt: first.resolve,
   });
@@ -109,8 +108,11 @@ test('installed Windows plugin reveals all Windows tools on the same real DSH st
   const turn = await first.promise;
   try {
     assert.deepEqual((await rpc(turn, 'tools/list')).result.tools.map(row => row.name), ['tool_catalog', 'tool_call']);
-    for (const name of ['windows_desktop', 'windows_mcp_doctor', 'other_market_plugin']) assert.equal(JSON.parse(responseText(await catalog(turn, name))).name, name);
-    for (const name of ['read', 'write', 'edit', 'glob', 'grep', 'pwsh', 'bash', 'web_search', 'web_fetch', 'terminal_open', 'plugin_manager', ...desktopNames]) {
+    for (const name of ['windows_desktop', 'windows_mcp_doctor', 'other_market_plugin', 'read', 'write', 'edit', 'glob', 'grep', 'pwsh', 'bash', 'terminal_open']) {
+      assert.equal(JSON.parse(responseText(await catalog(turn, name))).name, name);
+    }
+    assert.equal(responseText(await invoke(turn, 'pwsh')), 'synthetic-ok');
+    for (const name of ['web_search', 'web_fetch', 'run_code', ...desktopNames]) {
       assert.equal((await catalog(turn, name)).error.code, -32602, name);
     }
     assert.equal((await invoke(turn, desktopNames[0])).error.code, -32602);
@@ -133,6 +135,7 @@ const snapshotOf = turn => {
 
 test('installed native goal tools and driver complete a Gemini goal with one fresh snapshot per prompt', { timeout: 14_000 }, async t => {
   const completed = Promise.withResolvers(), opened = [];
+  const rrule = `DTSTART:${new Date(Date.now() + 300_000).toISOString().replace(/[-:]/gu, '').replace(/\.\d{3}/u, '')}\nRRULE:FREQ=DAILY;COUNT=1`;
   let initial, ref, recheck = false;
   const h = await fixture(t, { withGoal: true, withSchedule: true, opened,
     localPermissions: { mode: 'danger-full-access', approval: 'never' },
@@ -153,7 +156,11 @@ test('installed native goal tools and driver complete a Gemini goal with one fre
         assert.doesNotMatch(content(turn), /OLD DSH CONTEXT/u);
         const fetched = result(await invoke(turn, 'get_goal')).structuredContent.goal;
         assert.equal(fetched.roundsStarted, 1);
-        assert.equal((await catalog(turn, 'schedule_create')).error.code, -32602);
+        assert.equal(turn.sessionId, initial.sessionId);
+        assert.ok(result(await catalog(turn, 'schedule_create')));
+        const task = result(await invoke(turn, 'schedule_create', { title: 'Goal can use Schedule', prompt: 'Do not deliver', rrule, target: 'this_session' })).structuredContent;
+        assert.ok(task.id);
+        assert.equal(result(await invoke(turn, 'schedule_edit', { id: task.id, action: 'delete' })).structuredContent.deleted, true);
         assert.equal((await invoke(turn, 'create_goal', { objective: 'not human input' })).result.isError, true);
         const changed = result(await invoke(turn, 'update_goal', { goal_id: ref.id, revision: ref.revision, action: 'complete' }));
         assert.equal(changed.structuredContent.goal.phase, 'complete');
@@ -162,6 +169,7 @@ test('installed native goal tools and driver complete a Gemini goal with one fre
         completed.resolve();
       } else {
         assert.doesNotMatch(content(turn), /<current_goal>/u);
+        assert.equal(turn.sessionId, initial.sessionId);
         recheck = true;
         finish(turn);
       }
@@ -171,7 +179,7 @@ test('installed native goal tools and driver complete a Gemini goal with one fre
   await completed.promise; await h.settled(id);
   assert.equal(h.ctx.goals.get(h.agent(id)).phase, 'complete');
   assert.deepEqual(users(h, id, 'goal').map(row => row.source.round), [1]);
-  assert.ok(opened.some(row => row.goal && !row.scheduled && row.mode === 'workspace-write'));
+  assert.deepEqual(opened.filter(row => row.id === id).map(row => row.mode), ['full']);
   assert.equal(end(h, id).kind, 'completed');
   good(await h.prompt(id, 'Fresh ordinary question')); await h.settled(id);
   assert.equal(recheck, true);
@@ -248,6 +256,86 @@ test('native /goal respects round cap and the hot owner switch, while fake goal 
   }
   assert.equal(prompts(h).length, before);
   assert.equal(end(h, id).error?.code, 'AGY_CHAT_ONLY');
+});
+
+test('native /goal uses the same approval and ACP binding after owner steer', { timeout: 12_000 }, async t => {
+  const pending = Promise.withResolvers(), steered = Promise.withResolvers(), approval = Promise.withResolvers();
+  let active;
+  const h = await fixture(t, { withGoal: true, localPermissions: { mode: 'danger-full-access', approval: 'ask', request: () => 'allowed-always' },
+    apis: { onCancel() { active.reply('cancelled'); }, onPermissionReply(_id, value) { approval.resolve(value); } },
+    acpPrompt(turn) {
+      if (content(turn).startsWith('<goal_round>')) { active = turn; pending.resolve(turn); }
+      else steered.resolve(turn);
+    },
+  });
+  const id = await h.create(); good(await h.select(id, GOOGLE));
+  assert.equal((await h.ctx.commands.execute(h.agent(id), '/goal Synthetic goal steer', [], t.signal)).result.kind, 'success');
+  await pending.promise;
+  active.ask('goal-approval', { toolCallId: 'goal-command', kind: 'execute', title: 'Synthetic command' }, [
+    { kind: 'allow_once', optionId: 'allow' }, { kind: 'allow_always', optionId: 'always' }, { kind: 'reject_once', optionId: 'deny' },
+  ]);
+  assert.equal((await approval.promise).outcome.optionId, 'always');
+  good(await h.prompt(id, 'Verified; finish the goal', { mode: 'steer' }));
+  const next = await steered.promise;
+  try {
+    assert.equal(next.sessionId, active.sessionId);
+    assert.match(content(next), /^Verified; finish the goal/u);
+    const goal = snapshotOf(next);
+    assert.equal(result(await invoke(next, 'update_goal', { goal_id: goal.id, revision: goal.revision, action: 'complete' })).structuredContent.goal.phase, 'complete');
+  } finally { finish(next); }
+  await h.settled(id);
+  assert.equal(h.events(id).filter(row => row.type === 'turn/start').length, 1);
+  assert.equal(h.acpCalls.filter(row => row.method === 'session/cancel').length, 1);
+  assert.equal(end(h, id).kind, 'completed');
+});
+
+for (const [mode, approval, expected] of [['read-only', 'never', false], ['read-only', 'ask', true], ['danger-full-access', 'never', true]]) {
+  test(`ACP plugin_manager honors native authorization (${mode}, ${approval})`, { timeout: 12_000 }, async t => {
+    const ready = Promise.withResolvers();
+    let invocations = 0, approvals = 0;
+    const h = await fixture(t, { localPermissions: { mode, approval, native: true, request({ toolName }) {
+      assert.equal(toolName, 'plugin_manager'); approvals++; return 'allowed-once';
+    } }, acpPrompt: ready.resolve,
+    async mountTools({ mount }) {
+      await mount({ apply(scope) {
+        scope.provide('pluginManager', { async listPlugins() { invocations++; return [{ id: 'synthetic-test-plugin' }]; } });
+      } });
+      await mount(await import('@deepseek-ai/dsh-plugin-manager/tools'));
+    } });
+    const id = await h.create(); good(await h.select(id, GOOGLE)); good(await h.prompt(id, 'Check native permission for plugin inventory'));
+    const turn = await ready.promise;
+    try {
+      assert.ok(result(await catalog(turn, 'plugin_manager')));
+      const answer = await invoke(turn, 'plugin_manager', { action: 'list_plugins' });
+      assert.equal(answer.result?.isError, !expected, JSON.stringify(answer));
+      if (expected) assert.deepEqual(JSON.parse(answer.result.content[0].text).entries, [{ id: 'synthetic-test-plugin' }]);
+      assert.equal(invocations, Number(expected));
+      assert.equal(approvals, approval === 'ask' ? 1 : 0);
+    } finally { finish(turn); }
+    await h.settled(id);
+  });
+}
+
+test('ACP interrupt_agent runs the installed ancestor authorization', { timeout: 12_000 }, async t => {
+  const ready = Promise.withResolvers(), started = Promise.withResolvers();
+  const h = await fixture(t, { nativeSubagents: { spawn: { agentOptions: ORDINARY_SELECTION } },
+    acpPrompt(turn) { if (content(turn).startsWith('Interrupt from the owner')) ready.resolve(turn); else finish(turn); },
+    async *ordinaryStream({ signal }) {
+      started.resolve();
+      if (!signal.aborted) await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+    },
+  });
+  const id = await h.create(); good(await h.select(id, GOOGLE)); good(await h.prompt(id, 'Interrupt from the owner'));
+  const turn = await ready.promise;
+  try {
+    assert.ok(result(await catalog(turn, 'interrupt_agent')));
+    assert.equal((await invoke(turn, 'interrupt_agent', { agent: 'lead' })).result.isError, true);
+    assert.match(responseText(await call(turn, 'subagent', { name: 'worker', description: 'Wait for synthetic cancellation', prompt: 'Stay active' })), /started subagent/u);
+    await started.promise;
+    assert.match(responseText(await invoke(turn, 'interrupt_agent', { agent: 'worker' })), /interrupt requested for agent worker/u);
+  } finally { finish(turn); }
+  await h.settled(id);
+  assert.equal(end(h, id).kind, 'completed');
 });
 
 async function* nativeCall(name, args) {
@@ -506,7 +594,7 @@ for (const mixed of [false, true]) test(`native working-directory change closes 
   }
 });
 
-test('native /goal child and its relay keep the goal lane; hot disable reaps an active Gemini descendant', { timeout: 15_000 }, async t => {
+test('native /goal child and relay keep native tools; hot disable reaps an active Gemini descendant', { timeout: 15_000 }, async t => {
   let h, enabled = true, count = 0, round = 0, childId;
   const active = Promise.withResolvers();
   const opened = [], nativeSubagents = { spawn: { agentOptions: GOOGLE } };
@@ -515,18 +603,20 @@ test('native /goal child and its relay keep the goal lane; hot disable reaps an 
     async acpPrompt(turn) {
       const prompt = content(turn);
       if (prompt.startsWith('<goal_round>')) {
-        result(await call(turn, 'subagent', { name: `worker${++round}`, description: 'Delegate in goal lane', prompt: 'GOAL_CHILD_START' }));
+        result(await call(turn, 'subagent', { name: `worker${++round}`, description: 'Delegate in goal round', prompt: 'GOAL_CHILD_START' }));
         finish(turn);
       } else if (prompt.startsWith('GOAL_CHILD_START')) {
-        assert.equal((await catalog(turn, 'schedule_create')).error.code, -32602);
-        assert.equal((await invoke(turn, 'schedule_create')).error.code, -32602);
+        assert.ok(result(await catalog(turn, 'schedule_create')));
+        const rrule = `DTSTART:${new Date(Date.now() + 300_000).toISOString().replace(/[-:]/gu, '').replace(/\.\d{3}/u, '')}\nRRULE:FREQ=DAILY;COUNT=1`;
+        const attempted = result(await invoke(turn, 'schedule_create', { title: 'Goal child scope', prompt: 'Do not deliver', rrule, target: 'this_session' }));
+        assert.equal(attempted.structuredContent.code, 'subagent_session');
         if (++count === 1) {
           result(await call(turn, 'send_message', { agent: 'lead', message: 'GOAL_CHILD_RELAY' }));
           finish(turn);
         } else active.resolve(turn); // remains live until the hot switch closes
       } else {
         assert.match(prompt, /(?:GOAL_CHILD_RELAY|Background subagent worker)/u);
-        assert.equal((await catalog(turn, 'schedule_create')).error.code, -32602);
+        assert.ok(result(await catalog(turn, 'schedule_create')));
         finish(turn);
       }
     },
@@ -536,7 +626,7 @@ test('native /goal child and its relay keep the goal lane; hot disable reaps an 
   const agent = h.agent(id);
   assert.equal((await h.ctx.commands.execute(agent, '/goal Keep the delegated work in goal mode', [], t.signal)).result.kind, 'success');
   const turn = await active.promise;
-  assert.ok(opened.some(row => row.id === childId && row.goal && row.mode === 'workspace-write'));
+  assert.ok(opened.some(row => row.id === childId && row.mode === 'full'));
   enabled = false; h.ctx.emit('subscriptions-enhanced/schedule-config');
   await h.settled(id);
   assert.ok(h.acpExits.includes(turn.sessionId));

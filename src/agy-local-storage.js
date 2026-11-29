@@ -283,8 +283,7 @@ export async function withinAgyWritableRoots(value, cwd, workspaceRoot, addition
       if (isLocalAgyPath(workspace) && (await stat(workspace)).isDirectory()) candidates.push([workspaceRoot, workspace]);
     }
     for (const root of additionalWritableRoots) {
-      if (!await ordinary(root, 'dir')) return false;
-      candidates.push([root, root]);
+      if (await ordinary(root, 'dir')) candidates.push([root, root]);
     }
     // An external symlink into the workspace is also unsafe to delete: check
     // the reported spelling as well as the canonical future path.

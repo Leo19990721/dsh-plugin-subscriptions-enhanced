@@ -63,7 +63,7 @@ test('official signed agy and installed ASAR: cold timer, native card, text and 
     prompt: 'Synthetic fixture. Use your file-read tool to read relative scheduler-probe.txt in this workspace. Return its exact contents and the owner marker from the previous DSH conversation. Do not write or use external resources.' });
   await warm.dispose();
   // The restarted Host restores the existing target and arms its native timer.
-  // No AGY chat process or scheduled ACP state exists before this delivery.
+  // No ACP process exists yet; the reminder can resume the saved conversation.
   const cold = await createTurnHost(t, { ...opts, root: warm.root });
   assert.equal(cold.agent(id), undefined);
   const delivered = await run(cold, id, () => {});
@@ -82,5 +82,5 @@ test('official signed agy and installed ASAR: cold timer, native card, text and 
   } finally { await reader.close(); }
   const followup = await run(cold, id, async () => assert.equal((await cold.prompt(id,
     'Without reading files or using tools, return only the file marker reported by the just-completed DSH scheduled task.')).ok, true));
-  assert.ok(followup.text.includes(file), 'interactive lane received the scheduled result in DSH history');
+  assert.ok(followup.text.includes(file), 'the shared conversation retained the scheduled result');
 });

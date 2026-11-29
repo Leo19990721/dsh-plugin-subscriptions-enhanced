@@ -729,6 +729,8 @@ test('explicit writable roots cover only real directories and contained output p
   assert.equal(await withinAgyWritableRoots(`escape/../new.txt`, extra, workspace, [extra]), false);
   assert.equal(await withinAgyWritableRoots(join(extraAlias, 'new.txt'), workspace, workspace, [extraAlias]), false);
   assert.equal(await withinAgyWritableRoots(output, workspace, workspace, [join(root, 'missing')]), false);
+  assert.equal(await withinAgyWritableRoots(output, workspace, workspace, [join(root, 'missing'), extra]), true);
+  assert.equal(await withinAgyWritableRoots('new.txt', workspace, workspace, [join(root, 'missing')]), true);
 });
 
 test('reasoning and tool progress are display-only with final status and a tool-only receipt', () => {
@@ -831,7 +833,16 @@ test('non-catalog sessions block AGY built-in async subagent tools via PreToolUs
   const instructions = await readFile(join(spawns.at(-1).env.HOME, '.gemini', 'GEMINI.md'), 'utf8');
   assert.match(instructions, /mcp_dsh0123456789abcdef01234567_ask_user_question.*multi_select/);
   assert.match(instructions, /explicit request/);
+  assert.match(instructions, /prior explicit user authorization for the running scheduled task remains valid/);
   await bridged.close();
+  const sharedHome = spawns.at(-1).env.HOME;
+  for (const origin of [{ scheduled: true }, { goal: true }]) {
+    const automatic = await runtime.open(signal, { id: 'chat-sub', cwd, mode: 'full', mcpServers, nativeQuestions: true, nativeSchedules: true, ...origin });
+    assert.equal(spawns.at(-1).env.HOME, sharedHome);
+    assert.equal(spawns.at(-1).permissionMode, 'full');
+    assert.equal(await readFile(join(sharedHome, '.gemini', 'GEMINI.md'), 'utf8'), instructions);
+    await automatic.close();
+  }
   const unbridged = await runtime.open(signal, { id: 'chat-sub', cwd, mode: 'full', nativeQuestions: true });
   assert.equal(JSON.parse(await readFile(join(cfg1, 'hooks.json'), 'utf8'))['dsh-native-questions-only'], undefined);
   assert.doesNotMatch(await readFile(join(spawns.at(-1).env.HOME, '.gemini', 'GEMINI.md'), 'utf8'), /mcp_dsh0123456789abcdef01234567_ask_user_question/);
@@ -879,7 +890,7 @@ test('installAgyLineage rejects callbacks without a sealed inbox decision after 
       return () => {};
     },
   };
-  const authorize = installAgyLineage(ctx, () => true);
+  const authorize = installAgyLineage(ctx);
 
   // Simulate owner prompt authorizing root after restart (no subagent/start was emitted for child-old!)
   const ownerMsg = { id: 'm1', source: { kind: 'user', rpcId: 'rpc-1', principal: { kind: 'owner' } } };

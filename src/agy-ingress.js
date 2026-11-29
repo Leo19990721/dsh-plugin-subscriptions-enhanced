@@ -23,13 +23,12 @@ export function isAgyBrowserRequest(ctx, req, exactPeer = false, presentationOnl
     && (exactPeer ? peer === ctx.connection.browserPeer : peer.id === ctx.connection.browserPeer?.id));
 }
 
-export function installAgyWitness(ctx, { nativeActions = false, exactPeer = true, localCarrier = false } = {}) {
+export function installAgyWitness(ctx, { nativeActions = false, exactPeer = true } = {}) {
   const storage = new AsyncLocalStorage();
   const paths = new Map([[AGY_API, 'bridge']]);
   if (nativeActions) {
     paths.set('/api/session/prompt', 'prompt');
     paths.set('/api/session/updateQueue', 'editQueue');
-    if (localCarrier) paths.set('/api/subagents/prompt', 'prompt');
     paths.set('/api/session/cancel', 'cancel');
   }
   async function run(action, next) {
@@ -44,24 +43,14 @@ export function installAgyWitness(ctx, { nativeActions = false, exactPeer = true
     if (action === 'bridge' && isAgyBrowserRequest(ctx, req, exactPeer, true)) return run('presentation', next);
     return next();
   });
-  const disposeLocal = nativeActions && localCarrier ? ctx.on('session-hosts/local-call', ({ request, peer, endpoint, signal }, next) => {
-    const action = paths.get(`/api/${endpoint}`);
-    if (!['prompt', 'editQueue'].includes(action) || request.method !== 'POST' || signal.aborted
-      || peer !== ctx.connection.browserPeer || !isAgyBrowserRequest(ctx, request, true)) return next();
-    return run(action, next);
-  }, { global: true }) : undefined;
   return {
-    isLocalSubmission() {
-      const witness = storage.getStore();
-      return witness?.active === true && (witness.action === 'prompt' || witness.action === 'editQueue');
-    },
     take(action) {
       const witness = storage.getStore();
       if (!witness?.active || witness.action !== action || witness.used) return false;
       witness.used = true;
       return true;
     },
-    dispose() { disposeLocal?.(); disposeHttp(); },
+    dispose: disposeHttp,
   };
 }
 

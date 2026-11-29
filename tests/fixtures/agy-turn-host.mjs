@@ -451,7 +451,8 @@ export async function createTurnHost(t, {
       const { ScheduleService } = await import('@deepseek-ai/dsh-schedule');
       await mount(ScheduleService, {});
       await mount(await import('@deepseek-ai/dsh-tool-schedule'));
-      if (automationCounts) for (const name of ['create_goal', 'update_goal', 'mcp__scheduler__schedule_run']) {
+      if (automationCounts) for (const name of ['create_goal', 'update_goal', 'mcp__scheduler__schedule_run',
+        'remote_send_message', 'remote_create_session', 'workflow', 'ralph']) {
         ctx.tools.register(tools.defineTool({ name, description: 'Count actual fixture execution', parameters: {},
           output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
           execute() { automationCounts.set(name, (automationCounts.get(name) ?? 0) + 1); return 'counted'; } }));

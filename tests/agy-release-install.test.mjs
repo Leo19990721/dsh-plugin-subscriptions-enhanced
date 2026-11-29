@@ -192,7 +192,9 @@ test('the release archive preserves stock Client behavior and restores the upstr
   const patch = await readJson(f.patchPath);
   // Both enhanced bundle names use this same Loader id. Keep the user patch
   // independent of which package currently supplies that row.
-  patch.push({ id: OLD_ID, name: UPSTREAM, config }, { id: NEW_ID, config });
+  // An explicitly nonexistent fixture executable keeps even auth RPC checks offline.
+  const enhancedConfig = { ...config, google: { executable: join(f.root, process.platform === 'win32' ? 'agy.exe' : 'agy') } };
+  patch.push({ id: OLD_ID, name: UPSTREAM, config }, { id: NEW_ID, config: enhancedConfig });
   await writeFile(f.patchPath, json(patch));
   const userFiles = await Promise.all([f.patchPath, f.homePatchPath, auth].map(async path => [path, await readFile(path)]));
   const assertUserFiles = async () => {
@@ -290,11 +292,12 @@ test('the release archive preserves stock Client behavior and restores the upstr
   const client = f.ctx.clientModules.clientPath(NAME);
   assert.ok(client && inside(packageDir, client));
   const copy = await readFile(client, 'utf8');
-  assert.match(copy, /原来的聊天模型菜单中选择 Google Antigravity/);
-  assert.match(copy, /Gemini model under Google Antigravity in the usual chat model menu/);
+  assert.ok(copy.includes('在聊天模型菜单中选择 Google Antigravity'), 'the packaged Client keeps the Chinese Gemini menu help');
+  assert.ok(copy.includes('Gemini model under Google Antigravity in the chat model menu'), 'the packaged Client keeps the English Gemini menu help');
   await assertEnabled();
   assert.equal((await post({ action: 'inspect' })).response.status, 200);
-  for (const action of ['login', 'open', 'list', 'prompt', 'answer', 'cancel', 'close']) {
+  assert.equal((await post({ action: 'login' })).response.status, 200, 'the setup endpoint exists in the current release');
+  for (const action of ['open', 'list', 'prompt', 'answer', 'cancel', 'close']) {
     const rejected = (await post({ action })).response;
     assert.equal(rejected.status, 400, action);
     assert.equal(await rejected.text(), '');
@@ -332,7 +335,7 @@ test('the release archive preserves stock Client behavior and restores the upstr
     const legacyFiber = f.entry(NEW_ID).fiber;
     assert.equal(f.entry(NEW_ID).options.name, LEGACY);
     assert.ok(f.active(f.entry(NEW_ID)));
-    assert.deepEqual(f.entry(NEW_ID).options.config, config);
+    assert.deepEqual(f.entry(NEW_ID).options.config, enhancedConfig);
     assert.equal(f.entry(OLD_ID).disabled, true);
     assertModelPicker();
     await assertOrdinarySubscription({ stream: false });

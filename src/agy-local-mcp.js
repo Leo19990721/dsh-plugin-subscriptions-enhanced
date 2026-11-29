@@ -5,15 +5,15 @@ import { executeToolBatch, ToolExecutionPipeline } from '@deepseek-ai/dsh-tools/
 
 const serverPrefix = name => name === 'remote' ? ['remote_', 'mcp__remote__'] : [`mcp__${name}__`];
 const nativeSubagentTools = new Set(['subagent', 'send_message', 'list_agents', 'wait_agent', 'list_subagent_models']);
+const isSubagentTool = name => nativeSubagentTools.has(name) || name === 'subagent_fork' || name === 'interrupt_agent';
 const imageGenerateTools = new Set(['image_generate', 'dsh_subscriptions_image_generate']);
 // DSH's registry exposes scoped definitions, not a built-in/plugin origin flag.
-// Exclude only exact overlapping registrations and privileged Host controls.
-const agyOverlaps = new Set([
+const dshFileAndTerminalTools = new Set([
   'read', 'write', 'edit', 'apply_patch', 'str_replace_editor', 'glob', 'grep', 'read_image',
   'bash', 'pwsh', 'terminal_open', 'terminal_send', 'terminal_read', 'terminal_signal', 'terminal_close', 'terminal_list',
-  'web_search', 'web_fetch',
 ]);
-const bridgeDenied = new Set(['run_code', 'plugin_manager', 'cordis_inspect_list', 'cordis_inspect_query', 'interrupt_agent']);
+const agyOverlaps = new Set([...dshFileAndTerminalTools, 'web_search', 'web_fetch']);
+const isExecutorTransport = name => name === 'run_code'; // PTC's transport is not a native registry call.
 // Structured values are opt-in; dynamically bridged tools keep their public
 // rendered content, not private values or presentation metadata.
 const publicNativeValues = new Set([
@@ -22,12 +22,6 @@ const publicNativeValues = new Set([
   'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit', 'get_goal', 'create_goal', 'update_goal',
   'subscription_quota_status',
 ]);
-// Native tools and MCP aliases share the automation denial at discovery and execution.
-const scheduleWrite = /(?:^|__|^remote_)schedule(?!_(?:list|view|history)$)(?:$|_)/u;
-export const blocksGoalTool = name => scheduleWrite.test(name);
-export const blocksScheduledTool = name => typeof name === 'string' && (scheduleWrite.test(name)
-  || /(?:^|__|^remote_)(?:(?:create|update|trigger|resume|pause|delete)_goal|goal_(?:create|update|trigger|resume|pause|delete))$/u.test(name)
-  || ['workflow', 'ralph', 'remote_send_message', 'remote_create_session'].includes(name));
 const MCP_VERSION = '2025-11-25';
 const SUPPORTED_VERSIONS = new Set(['2024-11-05', '2025-03-26', '2025-06-18', MCP_VERSION]);
 const objectValue = value => value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -117,16 +111,19 @@ export async function mcpToolResult(ctx, name, result, signal) {
 
 // Expose the existing DSH registrations (and their live scope/guards), not a copy
 // of their commands, credentials, Chrome profile, or endpoint configuration.
-export function agyMcpTools(ctx, agent, toolSet, servers, allowSubagents = false, scheduled = false, goal = false) {
+export function agyMcpTools(ctx, agent, toolSet, servers, allowSubagents = false, mode) {
   const prefixes = servers === undefined || servers.includes('*') ? undefined : servers.flatMap(serverPrefix);
   if (typeof ctx.tools?.definitions !== 'function' || typeof ctx.tools.executable !== 'function') return new Map();
-  const defs = ctx.tools.definitions(agent, toolSet).filter(tool => !gatewayName(tool.name) && !bridgeDenied.has(tool.name)
-    && !(scheduled && blocksScheduledTool(tool.name)) && !(goal && blocksGoalTool(tool.name))
+  const defs = ctx.tools.definitions(agent, toolSet).filter(tool => !gatewayName(tool.name) && !isExecutorTransport(tool.name)
     && ctx.tools.executable(tool.name, agent, toolSet) === tool);
+  const restricted = mode === 'workspace-write' || mode === 'read-only';
   const hasImageGen = !prefixes && defs.some(({ name }) => imageGenerateTools.has(name));
-  return new Map(defs.filter(({ name }) => nativeSubagentTools.has(name) || name === 'subagent_fork' ? allowSubagents
+  // Native DSH file and terminal tools enforce the real sandbox, including any
+  // per-call approval. ACP cannot replace those capabilities in confined modes.
+  return new Map(defs.filter(({ name }) => isSubagentTool(name) ? allowSubagents
     : prefixes ? prefixes.some(prefix => name.startsWith(prefix))
-      : !agyOverlaps.has(name) || (hasImageGen && name === 'read_image')).map(tool => [tool.name, tool]));
+      : !agyOverlaps.has(name) || restricted && dshFileAndTerminalTools.has(name) || hasImageGen && name === 'read_image')
+    .map(tool => [tool.name, tool]));
 }
 
 /** Private, per-open ACP MCP capability. Without an active turn, nothing may execute. */
@@ -150,7 +147,6 @@ export async function openAgyMcp(ctx, { waitMs = 5000, declarations = [] } = {})
     const total = (inFlight.get(origin) ?? 0) + delta;
     if (total) inFlight.set(origin, total); else inFlight.delete(origin);
     if (origin === wave) origin.mcpCount(total);
-    else if (origin === active && !wave) origin.onMcpCount?.(total);
   };
   const directNames = new Set(declarations.map(({ name }) => name));
   const leased = turn => Boolean(turn && turn === active && !turn.signal.aborted && turn.canCall());
@@ -164,14 +160,14 @@ export async function openAgyMcp(ctx, { waitMs = 5000, declarations = [] } = {})
     return fn();
   };
   const withTools = async (turn, signal, fn) => {
-    const { agent, servers, allowSubagents, scheduled, goal, modelSelection } = turn;
+    const { agent, servers, allowSubagents, mode, modelSelection } = turn;
     // A resolved DSH tool set loses revoked tools immediately but never gains
     // tools missing at admission. Resolve afresh so lazily revealed tools are
     // usable in the same ACP prompt, with native conditions still evaluated.
     const toolSet = await ctx.tools.resolve({ agent, modelSelection, signal });
     try {
       if (!leased(turn) || signal.aborted) return;
-      const tools = agyMcpTools(ctx, agent, toolSet, servers, allowSubagents, scheduled, goal);
+      const tools = agyMcpTools(ctx, agent, toolSet, servers, allowSubagents, mode);
       return await fn(tools, toolSet);
     } finally { toolSet.dispose(); }
   };

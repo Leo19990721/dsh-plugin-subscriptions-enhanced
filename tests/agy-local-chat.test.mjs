@@ -412,24 +412,24 @@ for (const mode of ['workspace-write', 'read-only']) {
   });
 }
 
-test('a silent restricted ACP prompt is cancelled instead of hanging', { timeout: 10_000 }, async t => {
-  const prompt = Promise.withResolvers(), timer = Promise.withResolvers();
+for (const mode of ['read-only', 'workspace-write', 'danger-full-access']) test(`${mode} with approvals has no extra ACP silence deadline`, { timeout: 10_000 }, async t => {
+  const prompt = Promise.withResolvers();
   const originalTimer = globalThis.setTimeout;
-  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => ms === 180_000
-    ? (timer.resolve(fn), originalTimer(() => {}, ms)) : originalTimer(fn, ms, ...args));
-  let held, cancels = 0;
-  const h = await fixture(t, { apis: { onCancel() { cancels++; held.reply('cancelled'); } }, acpPrompt(turn) {
-    held = turn;
-    prompt.resolve();
-  } });
+  let silenceTimers = 0;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    if (ms === 180_000) silenceTimers++;
+    return originalTimer(fn, ms, ...args);
+  });
+  const h = await fixture(t, { localPermissions: { mode, approval: 'ask' }, acpPrompt: prompt.resolve });
   const id = await h.create();
   ok(await h.select(id, selection));
-  ok(await h.prompt(id, 'hold without progress'));
-  await prompt.promise;
-  (await timer.promise)();
+  ok(await h.prompt(id, 'Think before replying'));
+  const held = await prompt.promise;
+  try { assert.equal(silenceTimers, 0); }
+  finally { held.update('Finished'); held.reply(); }
   await h.idle(id);
-  assert.equal(cancels, 1);
-  assert.equal(end(h, id).error.code, 'AGY_NO_PROGRESS');
+  assert.equal(end(h, id).kind, 'completed');
+  assert.equal(h.acpCalls.filter(row => row.method === 'session/cancel').length, 0);
 });
 
 for (const mode of ['queue', 'steer', 'steer-without-ack']) {
