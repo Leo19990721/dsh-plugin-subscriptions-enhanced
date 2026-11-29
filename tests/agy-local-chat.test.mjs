@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, readFile } from 'node:fs/promises';
+import { HANDOFF_TEXT_BYTES } from '../src/agy-local-context.js';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -17,6 +18,7 @@ const ok = result => {
   return result.value;
 };
 const calls = h => h.acpCalls.filter(row => row.method === 'session/prompt');
+const handoff = prompt => prompt.find(block => block.type === 'text' && block.text.startsWith('Recent conversation from this same DSH session.'))?.text;
 const end = (h, id) => h.events(id).findLast(e => e.type === 'turn/end')?.data.reason;
 
 async function fixture(t, options) {
@@ -32,7 +34,7 @@ async function fixture(t, options) {
           opened.push({ officialId, mode, persona });
           if (!mode) await catalogProbe?.();
           if (mode && !settings.localPermissions) assert.equal(mode, 'read-only');
-          const session = makeSession({ signal, cwd, mcpServers, onPermission });
+          const session = makeSession({ signal, cwd, mcpServers, onPermission, captureHistory: false });
           try { await session.open(officialId); }
           catch (error) { await session.close(); throw error; }
           sessions.add(session);
@@ -176,7 +178,7 @@ test('on-demand discovery tracks current exact tools, while cached direct declar
   assert.notEqual(endpoints[2], endpoints[1], 'new core declaration required reopening');
   assert.notEqual(endpoints[3], endpoints[2], 'same-name definition with changed schema/description required reopening');
   assert.equal(new Set(turnIds).size, 1, 'reopen uses the same durable ACP conversation');
-  assert.equal(h.acpCalls.filter(row => row.method === 'session/load').length, 2);
+  assert.equal(h.acpCalls.filter(row => row.method === 'session/resume').length, 2);
   assert.deepEqual(callsByTool, [[browser, '按需调用 — 🎨', { '多语言': [{ text: '中文 "引号"', count: 2 }, null, true] }],
     ['image_generate', 'direct', undefined], ['image_generate', 'fallback', undefined]]);
 });
@@ -280,7 +282,7 @@ test('proxy changes reopen the connection; a native compaction starts fresh with
   proxy = 'changed';
   ok(await h.prompt(id, 'post-proxy'));
   await h.idle(id);
-  assert.equal(h.acpCalls.filter(row => row.method === 'session/load').length, 1);
+  assert.equal(h.acpCalls.filter(row => row.method === 'session/resume').length, 1);
   assert.equal(calls(h)[0].params.sessionId, calls(h)[1].params.sessionId);
   h.agent(id).session.append('compaction/summary', { compactionId: 'fixture-compact', summary: [{ type: 'text', text: 'clean compacted context' }],
     provider: selection.provider, model: selection.model, shadowedRange: { start: seqs[0], end: seqs.at(-1) }, shadowedSeqs: seqs, shadowedTokenCount: 40 });
@@ -309,7 +311,7 @@ test('workspace-write admits the exact uploaded document and archive only for re
     const path = fileURLToPath(file.uri);
     const archive = join(h.root, 'dsh-history-archive.md');
     targets = [['read', path], ['edit', path], ['read', archive], ['delete', archive], ['edit', join(extraRoots[0], 'allowed.txt')]];
-    assert.match(turn.params.prompt[0].text, /dsh-history-archive\.md/);
+    assert.match(handoff(turn.params.prompt), /dsh-history-archive\.md/);
     issue();
   } });
   extraRoots.push(join(h.root, 'additional'));
@@ -332,11 +334,11 @@ test('workspace context changes reopen the same official conversation on the nex
   const id = await h.create();
   ok(await h.select(id, selection));
   for (const text of ['before change', 'no change']) { ok(await h.prompt(id, text)); await h.idle(id); }
-  assert.equal(h.acpCalls.filter(row => row.method === 'session/load').length, 0);
+  assert.equal(h.acpCalls.filter(row => row.method === 'session/resume').length, 0);
   fingerprint = 'changed';
   ok(await h.prompt(id, 'after change'));
   await h.idle(id);
-  assert.equal(h.acpCalls.filter(row => row.method === 'session/load').length, 1);
+  assert.equal(h.acpCalls.filter(row => row.method === 'session/resume').length, 1);
   assert.equal(new Set(calls(h).map(row => row.params.sessionId)).size, 1);
   assert.equal(calls(h).length, 3);
 });
@@ -456,7 +458,7 @@ for (const mode of ['queue', 'steer', 'steer-without-ack']) {
     assert.deepEqual(calls(h).map(({ params }) => params.prompt.at(-1).text), ['first native prompt', 'second native prompt']);
     assert.equal(cancels, mode === 'queue' ? 0 : 1);
     assert.equal(h.events(id).filter(row => row.type === 'turn/start').length, mode === 'queue' ? 2 : 1);
-    assert.equal(h.acpCalls.filter(row => row.method === 'session/load').length, mode === 'steer-without-ack' ? 1 : 0);
+    assert.equal(h.acpCalls.filter(row => row.method === 'session/resume').length, mode === 'steer-without-ack' ? 1 : 0);
   });
 }
 
@@ -517,8 +519,8 @@ test('stock DSH chat switches to Gemini and streams two turns in the same ACP co
     assert.deepEqual(end(h, id), { kind: 'completed' });
     const [firstCall, secondCall] = calls(h).map(row => row.params);
     assert.equal(firstCall.sessionId, first.sessionId);
-    assert.match(firstCall.prompt[0].text, /之前在普通模型聊的话.*合成 DSH 回复 1/);
-    assert.deepEqual(firstCall.prompt.slice(1), [{ type: 'text', text: firstText }]);
+    assert.match(handoff(firstCall.prompt), /之前在普通模型聊的话.*合成 DSH 回复 1/);
+    assert.deepEqual(firstCall.prompt.slice(0, -1), [{ type: 'text', text: firstText }]);
     assert.deepEqual(secondCall, { sessionId: first.sessionId, prompt: [{ type: 'text', text: secondText }] });
     assert.equal(h.acpCalls.filter(row => row.method === 'session/new').length, 2, 'one catalog check and one reusable chat');
     assert.equal(h.agent(id).session, session);
@@ -539,8 +541,8 @@ test('stock DSH chat switches to Gemini and streams two turns in the same ACP co
   ok(await h.prompt(id, '第二次切入 Gemini'));
   await h.idle(id);
   assert.deepEqual(end(h, id), { kind: 'completed' });
-  assert.match(calls(h)[2].params.prompt[0].text, /切回原来的普通模型.*合成 DSH 回复 2/);
-  assert.doesNotMatch(calls(h)[2].params.prompt[0].text, /之前在普通模型聊的话|同一聊天的下一轮/);
+  assert.match(handoff(calls(h)[2].params.prompt), /切回原来的普通模型.*合成 DSH 回复 2/);
+  assert.doesNotMatch(handoff(calls(h)[2].params.prompt), /之前在普通模型聊的话|同一聊天的下一轮/);
 });
 
 test('native model catalog advertises exact ACP efforts; a stored xhigh downgrades before the prompt', async t => {
@@ -593,7 +595,61 @@ test('writing mode passes a Chinese writing persona only to its local Gemini ses
   assert.deepEqual(opened.filter(row => row.mode).map(row => row.persona), ['你是一名中文写作助手，帮助用户起草、修改和整理文字材料。', undefined]);
 });
 
-test('an invalid saved official ID falls back once and sends recent DSH text to the new conversation', { timeout: 25_000 }, async t => {
+test('a fresh AGY session gets the complete current request before bounded history from 145 Chinese turns', { timeout: 25_000 }, async t => {
+  const h = await fixture(t, { archive: true });
+  const id = await h.create();
+  const session = h.agent(id).session;
+  for (let turn = 1; turn <= 145; turn++) {
+    session.append('turn/start', { turn });
+    session.append('user/message', { id: `history-${turn}`, role: 'user', source: { kind: 'user' },
+      content: [{ type: 'text', text: `历史提问-${turn}：${'汉字🙂\\"\n'.repeat(100)}` }] }, { surfaceOp: 'append' });
+    session.append('assistant/message', { turn, step: 1, stream: [], message: { id: `answer-${turn}`, role: 'assistant',
+      source: ORDINARY_SELECTION, content: [{ type: 'text', text: `历史回复-${turn}：${'回答'.repeat(100)}` }] } }, { surfaceOp: 'append' });
+    session.append('turn/end', { turn, reason: { kind: 'completed' } });
+  }
+  ok(await h.select(id, selection));
+  const current = `请处理这个真实请求：${'这段正文不能被历史挤掉。'.repeat(1000)}🙂当前请求尾部`;
+  ok(await h.prompt(id, current));
+  await h.idle(id);
+  assert.deepEqual(end(h, id), { kind: 'completed' });
+  const { prompt } = calls(h).at(-1).params;
+  assert.deepEqual(prompt[0], { type: 'text', text: current });
+  assert.ok(Buffer.byteLength(prompt.map(block => block.text).join('\n\n'), 'utf8') < HANDOFF_TEXT_BYTES);
+  const history = handoff(prompt);
+  const rows = JSON.parse(history.slice(history.indexOf('\n') + 1));
+  assert.equal(rows.at(-1).text.startsWith('历史回复-145：'), true);
+  assert.equal(rows.some(row => row.text.startsWith('历史提问-1：')), false);
+  assert.equal(rows.some(row => row.text.includes('当前请求尾部')), false);
+  const archived = await readFile(join(h.root, 'dsh-history-archive.md'), 'utf8');
+  assert.match(archived, /历史提问-1：/);
+  assert.match(archived, /历史回复-145：/);
+});
+
+test('resume avoids late ACP load replay on the first live prompt and keeps the official session', async t => {
+  const bindings = new Map();
+  let fingerprint = 'initial';
+  const h = await fixture(t, { bindings, workspaceFingerprint: async () => fingerprint,
+    apis: { loadReplay: ['旧的第一轮回复', '旧的第二轮回复'] },
+    acpPrompt(turn) { turn.update('本轮'); turn.update('本轮'); turn.reply(); },
+  });
+  const id = await h.create();
+  ok(await h.select(id, selection));
+  ok(await h.prompt(id, '第一次'));
+  await h.idle(id);
+  const officialId = bindings.get(id).officialId;
+  fingerprint = 'changed';
+  ok(await h.prompt(id, '重新连接后继续'));
+  await h.idle(id);
+  assert.equal(bindings.get(id).officialId, officialId);
+  assert.deepEqual(h.acpCalls.filter(row => ['session/load', 'session/resume'].includes(row.method)).map(row => row.method), ['session/resume']);
+  const reply = h.events(id).findLast(row => row.type === 'assistant/message').data.message;
+  assert.deepEqual(reply.content, [{ type: 'text', text: '本轮本轮' }], 'identical genuine deltas are preserved');
+});
+
+for (const [reason, resumeApis, tries] of [
+  ['an invalid saved official ID', { failLoad: true }, 1],
+  ['a CLI without no-replay resume capability', { noResume: true }, 0],
+]) test(`${reason} falls back to a fresh conversation with recent DSH text`, { timeout: 25_000 }, async t => {
   const bindings = new Map();
   const h = await fixture(t, { bindings });
   const id = await h.create();
@@ -603,13 +659,14 @@ test('an invalid saved official ID falls back once and sends recent DSH text to 
   assert.deepEqual(end(h, id), { kind: 'completed' });
   const old = bindings.get(id).officialId;
   await h.dispose();
-  const reopened = await fixture(t, { root: h.root, bindings, apis: { failLoad: true } });
+  const reopened = await fixture(t, { root: h.root, bindings, apis: resumeApis });
   ok(await reopened.prompt(id, '重开之后继续'));
   await reopened.idle(id);
   assert.deepEqual(end(reopened, id), { kind: 'completed' });
-  assert.deepEqual(reopened.acpCalls.filter(row => row.method === 'session/load').map(row => row.params.sessionId), [old]);
+  assert.deepEqual(reopened.acpCalls.filter(row => row.method === 'session/resume').map(row => row.params.sessionId), tries ? [old] : []);
+  assert.equal(reopened.acpCalls.some(row => row.method === 'session/load'), false);
   assert.notEqual(bindings.get(id).officialId, old);
   assert.equal(calls(reopened).length, 1);
-  assert.match(calls(reopened)[0].params.prompt[0].text, /内容应从 DSH 回退.*合成 Antigravity 回复/);
-  assert.deepEqual(calls(reopened)[0].params.prompt.at(-1), { type: 'text', text: '重开之后继续' });
+  assert.match(handoff(calls(reopened)[0].params.prompt), /内容应从 DSH 回退.*合成 Antigravity 回复/);
+  assert.deepEqual(calls(reopened)[0].params.prompt[0], { type: 'text', text: '重开之后继续' });
 });

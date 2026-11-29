@@ -7,7 +7,7 @@ import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { agyProxyEnv } from '../src/agy-local-proxy.js';
-import { localHistory, localPrompt, prepareLocalHistory } from '../src/agy-local-context.js';
+import { HANDOFF_TEXT_BYTES, localHistory, localPrompt, prepareLocalHistory } from '../src/agy-local-context.js';
 import { agentsSkillsPath, inventoryAgyWorkspace, isAgyReadOnlyRefPath, matchesAgyReadOnlyRef, syncAgySkills, withinAgyWritableRoots } from '../src/agy-local-storage.js';
 import { agyProgress } from '../src/agy-local-progress.js';
 import { createLocalAgy } from '../src/agy-local-runtime.js';
@@ -301,7 +301,7 @@ test('real cwd, stable home and official ID survive CLI upgrade and policy chang
       spawns.push(options);
       return {
         start: async () => ({ agentInfo: { version: spawns.length === 1 ? '1.5.12' : '1.5.13' },
-          agentCapabilities: { loadSession: true, promptCapabilities: { image: true } } }),
+          agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {} }, promptCapabilities: { image: true } } }),
         async request(method, params) {
           calls.push({ method, params });
           return { sessionId: params.sessionId ?? officialId, configOptions };
@@ -337,7 +337,7 @@ test('real cwd, stable home and official ID survive CLI upgrade and policy chang
   assert.deepEqual(await settings(), { useG1Credits: false, agentMode: '', toolPermission: 'request-review',
     allowNonWorkspaceAccess: false, enableTerminalSandbox: true, permissions: { deny: [...deny, 'write_file(*)'] } });
   assert.deepEqual(calls, [{ method: 'session/new', params: { cwd: root, mcpServers: [] } },
-    { method: 'session/load', params: { cwd: root, mcpServers: [], sessionId: officialId } }]);
+    { method: 'session/resume', params: { cwd: root, mcpServers: [], sessionId: officialId } }]);
   await reopened.close();
   await runtime.open(signal, { id, cwd: root, mode: 'workspace-write', officialId });
   assert.equal(spawns[2].permissionMode, 'sandbox');
@@ -653,6 +653,62 @@ test('history respects shadowed compaction node IDs and registers only a truncat
   assert.doesNotMatch(fallback, /archived at/);
   await assert.rejects(lstat(join(root, 'unsafe.md')), { code: 'ENOENT' });
   assert.equal(grants.length, 1);
+});
+
+test('UTF-8 handoff counts the serialized JSON, path and current text at the exact byte edge', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-agy-byte-edge-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const archivePath = join(root, '中文🙂', 'dsh-history-archive.md');
+  await mkdir(join(root, '中文🙂'));
+  const events = [
+    { seq: 1, type: 'turn/start', data: { turn: 1 } },
+    { seq: 2, type: 'user/message', surfaceOp: 'append', data: { source: { kind: 'user' }, content: [text('中文🙂\\"\n')] } },
+    { seq: 3, type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+  ];
+  const session = { snapshotEvents: () => events };
+  const plain = localHistory(session, 4, 0);
+  const remaining = HANDOFF_TEXT_BYTES - Buffer.byteLength(plain, 'utf8') - 258;
+  const current = '汉'.repeat(Math.floor(remaining / 3)) + 'A'.repeat(remaining % 3);
+  assert.equal(await prepareLocalHistory(session, 4, 0, { prompt: [text(current)], archivePath }), plain);
+  assert.equal(await prepareLocalHistory(session, 4, 0, { prompt: [text(current + 'A')] }), undefined);
+  const grants = [];
+  const huge = '汉🙂'.repeat(11_000);
+  assert.equal(await prepareLocalHistory(session, 4, 0, { prompt: [text(huge)], archivePath, onReadOnlyRef: ref => grants.push(ref) }), undefined);
+  assert.equal(grants.length, 0);
+  assert.match(await readFile(archivePath, 'utf8'), /中文🙂/);
+});
+
+test('already committed AGY replay bursts are removed from handoff and archive, not normal repeated dialogue', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-agy-replayed-history-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const events = [];
+  const append = (type, data, surfaceOp) => events.push({ seq: events.length + 1, type, data, surfaceOp });
+  function addTurn(turn, replies, { replay = false } = {}) {
+    append('turn/start', { turn });
+    append('user/message', { source: { kind: 'user' }, content: [text(`问题-${turn}`)] }, 'append');
+    const content = replay ? replies.flatMap(value => [{ type: 'reasoning', text: '隐藏思考' }, text(value)]) : replies.map(text);
+    const stream = replay ? replies.map((value, i) => ({ type: 'text-chunks', time0: (i + 1) * 5,
+      texts: i + 1 < replies.length ? [value] : [value.slice(0, 2), value.slice(2)] })) : [];
+    append('assistant/message', { turn, stream, message: { source: { provider: 'antigravity' }, content } }, 'append');
+    append('turn/end', { turn, reason: { kind: 'completed' } });
+  }
+  const old = ['第一轮历史原文', '第二轮历史原文', '第三轮历史原文'];
+  old.forEach((value, i) => addTurn(i + 1, [value]));
+  addTurn(4, [...old, '本轮真正的新回复'], { replay: true });
+  addTurn(5, [old[0], old[0]]); // An intentional repeat is not a replay burst.
+  const session = { snapshotEvents: () => events };
+  const inline = localHistory(session, events.length + 1, 0);
+  const rows = JSON.parse(inline.slice(inline.indexOf('\n') + 1));
+  assert.deepEqual(rows.filter(row => row.role === 'assistant').map(row => row.text), [...old, '本轮真正的新回复', `${old[0]}\n${old[0]}`]);
+  const archivePath = join(root, 'dsh-history-archive.md');
+  const latest = '近'.repeat(21_600);
+  const archiveOnly = await prepareLocalHistory(session, events.length + 1, 0, { prompt: [text(latest)], archivePath });
+  assert.ok(Buffer.byteLength(latest + archiveOnly, 'utf8') < HANDOFF_TEXT_BYTES);
+  assert.ok(archiveOnly.includes(JSON.stringify(archivePath)));
+  const archive = await readFile(archivePath, 'utf8');
+  assert.equal(archive.split('## Turn 4')[1].split('## Turn 5')[0].includes(old[0]), false);
+  assert.match(archive, /本轮真正的新回复/);
+  assert.doesNotMatch(archive, /隐藏思考/);
 });
 
 test('explicit writable roots cover only real directories and contained output paths', async t => {

@@ -57,11 +57,11 @@ function fakeChild(onRequest, onExit) {
 }
 
 function fakeSessionFactory({ root, cwd, configurations, acpConfig, acpCalls, acpExits, acpPrompt, apis }) {
-  return ({ cwd: requestedCwd = cwd, signal, mcpServers, onPermission, onBackgroundUpdate, onBackgroundPermission, onDisconnect } = {}) => {
+  return ({ cwd: requestedCwd = cwd, signal, mcpServers, onPermission, onBackgroundUpdate, onBackgroundPermission, onDisconnect, captureHistory } = {}) => {
     signal?.throwIfAborted();
     assert.equal(requestedCwd, cwd, 'only the fixture directory can reach synthetic ACP');
-    let id;
-    return createAgyTurnSession({ cwd, mcpServers, onPermission, onBackgroundUpdate, onBackgroundPermission, onDisconnect, timeLimits: { open: 2500, turn: 4500, cancel: 250 }, makeClient: callbacks => new AgyAcpClient({
+    let id, lateReplay;
+    return createAgyTurnSession({ cwd, mcpServers, captureHistory, onPermission, onBackgroundUpdate, onBackgroundPermission, onDisconnect, timeLimits: { open: 2500, turn: 4500, cancel: 250 }, makeClient: callbacks => new AgyAcpClient({
       ...callbacks, cwd, executable: join(root, 'never-launched-agy.exe'), env: {}, timeoutMs: 2500, allowMcpServers: Boolean(mcpServers?.length),
       spawnFactory: () => fakeChild(({ id: rpcId, method, params, result: peerResult }, child) => {
         if (method === undefined && rpcId !== undefined) return apis.onPermissionReply?.(rpcId, peerResult);
@@ -69,14 +69,15 @@ function fakeSessionFactory({ root, cwd, configurations, acpConfig, acpCalls, ac
         const result = value => child.send({ id: rpcId, result: value });
         const error = (code, message) => child.send({ id: rpcId, error: { code, message } });
         if (method === 'initialize') return result({ protocolVersion: 1, agentInfo: { name: 'Antigravity ACP Server', version: 'synthetic' },
-          agentCapabilities: { loadSession: true, promptCapabilities: { image: true, embeddedContext: true }, sessionCapabilities: { close: {} } } });
-        if (method === 'session/new' || method === 'session/load') {
+          agentCapabilities: { loadSession: true, promptCapabilities: { image: true, embeddedContext: true }, sessionCapabilities: { close: {}, ...(apis.noResume ? {} : { resume: {} }) } } });
+        if (method === 'session/new' || method === 'session/load' || method === 'session/resume') {
           if (apis.setupError) return error(apis.setupError, 'synthetic setup failure');
           id = method === 'session/new' ? `official-${randomUUID()}` : params.sessionId;
           if (method === 'session/new') configurations.set(id, structuredClone(acpConfig));
           const configOptions = configurations.get(id);
-          if (!configOptions || (method === 'session/load' && apis.failLoad)) return error(-32602, 'Unknown synthetic session');
-          if (method === 'session/load') child.send({ method: 'session/update', params: { sessionId: id, update: {
+          if (!configOptions || (method !== 'session/new' && apis.failLoad)) return error(-32602, 'Unknown synthetic session');
+          if (method === 'session/load') lateReplay = apis.loadReplay;
+           if (method === 'session/load') child.send({ method: 'session/update', params: { sessionId: id, update: {
             sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: 'synthetic history from CLI (do not display again)' },
           } } });
           return result({ ...(method === 'session/new' ? { sessionId: id } : {}), configOptions });
@@ -95,7 +96,9 @@ function fakeSessionFactory({ root, cwd, configurations, acpConfig, acpCalls, ac
         if (method === 'session/prompt') {
           const delta = update => child.send({ method: 'session/update', params: { sessionId: id, update } });
           const update = text => delta({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
-          const reply = (stopReason = 'end_turn') => result({ stopReason });
+          for (const old of lateReplay ?? []) update(old);
+           lateReplay = undefined;
+           const reply = (stopReason = 'end_turn') => result({ stopReason });
           const prompt = apis.acpPrompt ?? acpPrompt;
           const ask = (permissionId, toolCall, options = [{ kind: 'allow_once', optionId: 'allow' }, { kind: 'reject_once', optionId: 'deny' }]) => child.send({
             id: permissionId, method: 'session/request_permission', params: { sessionId: id, toolCall, options },

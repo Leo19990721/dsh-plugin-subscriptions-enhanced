@@ -9,7 +9,8 @@
 | cwd / 工具 | 有中文段的实际工作目录可用。官方 `--dangerously-skip-permissions` 用于明确的「完全权限／无需审批」；实测相对路径读、写文件、Windows 终端读文件和公开网页搜索。`--sandbox` 仍可能发 `session/request_permission`，不能拿它当 DSH 的 ACL 沙箱。 |
 | 流 | `agent_message_chunk`、`agent_thought_chunk`、`tool_call` 和 `tool_call_update` 都有实际返回；读文件的路径常见于 `locations`，终端结果可出现在 `content` 文本，编辑更新可带 `diff`。DSH 显示工具名、状态、可用的短结果，不重新执行。 |
 | 图片/文件 | `promptCapabilities` 为 `image: true, embeddedContext: true, audio: false`。实测 ACP 图片 `{type:"image", mimeType, data}` 可看见。`resource_link` 可识别但不自动读取内容，普通 DSH 上传还附上可读存储路径，由 `agy` 工具读取。超过 64 KiB 的文本实测可用。 |
-| 恢复 | 宣告支持 `load/list/resume/close`。关闭 ACP 再起进程，`session/load` 用原 ID 返回历史事件，下一轮记住随机口令。DSH 不重复显示 replay；失效 ID 回退由合成对端验收。 |
+| 恢复 | 宣告支持 `load/list/resume/close`。关闭 ACP 再起进程后，实际调用 `session/resume` 用原 ID 恢复并返回模型设置，不发送历史回放。日用聊天只在 CLI 宣告这项能力时请求恢复；能力缺失或会话无效时，用 DSH 交接新开官方会话。 |
+| 交接 | `0.4.16` 先发送本轮原文，再按最多 64 KiB 的合并文本预算附上最近历史，计入 UTF-8、JSON 转义、归档指引和分隔预留。该数值是插件的保守交接预算，不是官方上限。使用本机官方 CLI 与合成中文文本验证：140,153 字节时能复述末尾随机标记，200,153 字节时报告标记缺失；未把两者之间的某个值当成官方固定阈值。 |
 | 规则/MCP | 项目根 `AGENTS.md` 和独立 HOME 的 `.gemini/GEMINI.md` 实测生效；`.gemini/antigravity-cli/GEMINI.md` 不按同样方式自动载入。`session/new.mcpServers` 的 stdio 与 Streamable HTTP 实测可用，CLI 独立 HOME 下的 `mcp_config.json` 也可加载。成品走 ACP HTTP，本机已有 MCP 仍由 DSH 执行。 |
 | 代理 | 本机无代理环境变量时从 Windows 当前用户的系统配置解析到当前代理；没有固定端口。 |
 

@@ -725,14 +725,16 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
           const liveEfforts = reasoningOf(chat.session.options?.thoughtLevel)?.efforts;
           await chat.session.prepare({ model, reasoningEffort: compatibleEffort(reasoningEffort, liveEfforts) }, turnSignal);
           const contextText = await prepareLocalHistory(agent.session, step, chat.binding.throughTurn, {
-            archivePath: runtime.historyArchivePath?.(id), signal: turnSignal, onReadOnlyRef: ref => chat.readOnlyRefs.push(ref),
+            prompt: blocks, archivePath: runtime.historyArchivePath?.(id), signal: turnSignal, onReadOnlyRef: ref => chat.readOnlyRefs.push(ref),
           });
           turnSignal.throwIfAborted();
           if (chat.bg) continue;
           const writeStarted = Promise.withResolvers();
           let collision = false;
           chat.attemptedStep = step;
-          task = chat.session.runTurn(blocks, { contextText, signal: acpSignal, onDelta: value => push('text', value),
+          // The live request goes first even if agy applies its own text limit.
+          const prompt = contextText ? [...blocks, { type: 'text', text: contextText }] : blocks;
+          task = chat.session.runTurn(prompt, { signal: acpSignal, onDelta: value => push('text', value),
             beforeDispatch() {
               collision = Boolean(chat.bg);
               if (collision || !samePolicy()) throw new Error('DSH execution context changed');
