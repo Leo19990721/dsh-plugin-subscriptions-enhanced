@@ -47,6 +47,9 @@ const agyCopy = {
     logoutConfirm: '确定退出 Google Antigravity 登录吗？这会同时退出本机官方 agy / Antigravity 的登录态。',
     cancel: '取消',
     authFailed: '操作未完成，请重试。',
+    scheduleLabel: '允许定时任务触发 Antigravity 会话',
+    scheduleHint: '仅放行本机 DSH 定时任务，仍拦截 webhook 与 goal。',
+    scheduleSaveFailed: '无法保存定时执行设置。',
   },
   en: {
     title: 'Google Antigravity',
@@ -95,6 +98,9 @@ const agyCopy = {
     logoutConfirm: 'Log out of Google Antigravity? This also signs out the official local agy / Antigravity CLI session.',
     cancel: 'Cancel',
     authFailed: 'Operation did not complete. Please try again.',
+    scheduleLabel: 'Allow scheduled tasks to trigger Antigravity sessions',
+    scheduleHint: 'Only local DSH scheduled tasks; webhooks and goals stay blocked.',
+    scheduleSaveFailed: 'Could not save the schedule setting.',
   },
 };
 
@@ -336,7 +342,44 @@ function AgyQuotaCard({ quota, t }) {
         }, t('quotaUpgrade')))));
 }
 
-function EnhancedGoogleRow({ sectionId, state, open, toggle, t, agyT }) {
+function AgyScheduleSetting({ rpc, t, id }) {
+  const h = react.createElement;
+  const [enabled, setEnabled] = react.useState();
+  const [pending, setPending] = react.useState(true);
+  const [error, setError] = react.useState(false);
+  const operation = react.useRef();
+  const save = react.useCallback(async value => {
+    if (!rpc || operation.current) return;
+    const controller = new AbortController();
+    operation.current = controller;
+    setPending(true);
+    setError(false);
+    try {
+      const result = await rpc.call('/api', agySection, value === undefined ? { action: 'schedule-status' }
+        : { action: 'set-schedule', enabled: value }, controller.signal);
+      if (controller.signal.aborted) return;
+      if (!result?.ok || typeof result.value?.enabled !== 'boolean') throw new Error('Schedule configuration unavailable');
+      setEnabled(result.value.enabled);
+    } catch {
+      if (!controller.signal.aborted) setError(true);
+    } finally {
+      if (operation.current === controller) { operation.current = undefined; setPending(false); }
+    }
+  }, [rpc]);
+  react.useEffect(() => {
+    void save();
+    return () => { operation.current?.abort(); operation.current = undefined; };
+  }, [save]);
+  return h('div', null,
+    h('label', { style: { display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 12 } },
+      h('span', null, t('scheduleLabel')),
+      h('input', { type: 'checkbox', role: 'switch', 'aria-describedby': id, checked: enabled === true,
+        disabled: !rpc || pending || enabled === undefined, onChange: event => { void save(event.currentTarget.checked); } })),
+    h('p', { id, style: styles$5.statusLine }, t('scheduleHint')),
+    error && h('p', { role: 'alert', style: styles$5.errorLine }, t('scheduleSaveFailed')));
+}
+
+function EnhancedGoogleRow({ sectionId, state, open, toggle, t, agyT, rpc }) {
   const h = react.createElement;
   const titleId = `${sectionId}-antigravity`;
   const title = agyT('title');
@@ -416,6 +459,7 @@ function EnhancedGoogleRow({ sectionId, state, open, toggle, t, agyT }) {
   errorText && h('p', { role: 'alert', style: { ...styles$5.errorLine, overflowWrap: 'anywhere' } }, errorText),
   expanded && h('div', { id: `${titleId}-body`, className: 'dsh-enhanced-subscription-body' },
     h('p', { role: status === 'unavailable' ? 'alert' : 'status', style: styles$5.statusLine }, detailText),
+    h(AgyScheduleSetting, { rpc, t: agyT, id: `${titleId}-schedule-hint` }),
     h('div', { style: styles$5.actions },
       status === 'signed-out' && !busy && h('button', {
         type: 'button',

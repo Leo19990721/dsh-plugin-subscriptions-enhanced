@@ -838,7 +838,7 @@ test('non-catalog sessions block AGY built-in async subagent tools via PreToolUs
   await unbridged.close();
 });
 
-test('installAgyLineage authorizes resumed pre-existing subagents and their callbacks after restart', async () => {
+test('installAgyLineage rejects callbacks without a sealed inbox decision after restart', async () => {
   const listeners = new Map();
   const agentMap = new Map();
   const rootAgent = {
@@ -888,15 +888,15 @@ test('installAgyLineage authorizes resumed pre-existing subagents and their call
     await fn({ agent: rootAgent, messages: [ownerMsg], signal: new AbortController().signal }, async () => ({ kind: 'enter', messages: [ownerMsg] }));
   }
 
-  // Resumed child receives a relay from root (e.g., send_message after restart)
+  // A live ancestry match alone is no longer sufficient to consume a callback.
   const relayToChild = { id: 'm2', source: { kind: 'agent-message', form: 'relay', senderSessionId: 'root-1' } };
-  assert.equal(authorize(resumedChild, [relayToChild], { step: 1 }), true);
+  assert.equal(authorize(resumedChild, [relayToChild], { step: 1 }), false);
 
-  // Root receives subagent-settled and agent-message from resumed pre-existing child
+  // Root receives unsealed callback-shaped messages from a pre-existing child.
   const settledFromOldChild = { id: 'm3', source: { kind: 'subagent-settled', form: 'notice', senderSessionId: 'child-old' } };
   const relayFromOldChild = { id: 'm4', source: { kind: 'agent-message', form: 'relay', senderSessionId: 'child-old' } };
-  assert.equal(authorize(rootAgent, [settledFromOldChild], { step: 2 }), true);
-  assert.equal(authorize(rootAgent, [relayFromOldChild], { step: 3 }), true);
+  assert.equal(authorize(rootAgent, [settledFromOldChild], { step: 2 }), false);
+  assert.equal(authorize(rootAgent, [relayFromOldChild], { step: 3 }), false);
 
   // Foreign child from another tree is still strictly rejected!
   const spoofed = { id: 'm5', source: { kind: 'subagent-settled', form: 'notice', senderSessionId: 'child-other-tree' } };

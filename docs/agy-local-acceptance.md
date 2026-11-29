@@ -18,4 +18,10 @@
 
 [真实验收](../tests/agy-local-signed.test.mjs) 通过已安装 DSH 的原生入队、模型适配器、附件服务、会话存储及流式跟随接口。普通模型先发一轮，再切到 Gemini：用随机标记核对上文、目录内文件和全局规则；真实 `agy` 调用一项合成的 DSH Knowledge 工具；下一轮继续回忆口令，同时读普通上传、识图并写回文件；关闭并重建 Host，原官方 ID 不变，仍答回口令。真实 Windows、Playwright、Knowledge 业务动作没有逐个下发，候选包也没有装到日用桌面验收其视觉界面。
 
+### `0.4.17` 原生定时任务验收
+
+安装版 Scheduler 在 `ScheduleRuntime.send()` 以 `source.kind: 'schedule'` 调 `agent.followup()`，经 `next-turn` 持久化后提交投递回执。任务变动通知也标 `schedule`，但走 `agent.inject()` 的 `next-step`，不会唤醒。插件对照首次 `next-turn` 提交的完整标准信封和 Scheduler 的全部投递回执，按会话身份与 `messageId` 封存待消费消息的摘要。队列编辑不能换掉原文；任务已结束并被清理时，重启仍能唤醒原先已确认且未消费的消息。尚在正常落盘中的回执没有固定秒数截止，原生事务失败、账本写失败、关闭开关或停止时会结算等待。启动先只读检查目标会话和收件记录，再按原消息身份恢复正常退出清空或已认领未落盘的消息；已消费或用户撤回的消息不恢复。代理来源按具体派工和回传消息追踪，结束后不会把子代理永久标成定时。原生管理工具为 `schedule_create`、`schedule_list`、`schedule_view`、`schedule_edit`，普通轮经现有 MCP 桥接，不自行维护另一套计划表。
+
+[隔离合成测试](../tests/agy-local-schedule.test.mjs)验证开关、拒绝伪造和重放、`webhook`/`goal`、无交互授权继承、管理工具、普通 MCP、跨 Codex/Gemini 原生子代理防递归、冷启动和双向交接。[官方签名 CLI 实测](../tests/agy-local-signed-schedule.test.mjs)在 LTH-PC 使用已安装 `0.2.2-rc.5` ASAR、独立测试会话和合成文件：关闭并重建 Host 后，由真正的原生定时器投递；隔离的定时 ACP 直接使用官方登录态，无需读写或复制凭据。定时轮读取文件并答回此前交互标记，原生跟随流收到完成的 `agy-tool` 卡片和正文，磁盘 `assistant/message` 保存答案；随后交互轮不重新读文件也答回定时结果。官方实测不对日用会话建计划，不逐一调用生产 MCP 或子代理。
+
 已安装 DSH 的 Electron Node 模式中，先构建 `node scripts/build.mjs`，给子进程设置 `ELECTRON_RUN_AS_NODE=1` 和 `AGY_LOCAL_SMOKE_EXE`（绝对官方 CLI 路径），再执行 `--expose-internals --import ./scripts/runtime-hook.mjs --test --test-isolation=none tests/agy-local-signed.test.mjs`。其余回归默认不访问模型。官方背景资料：[ACP](https://antigravity.google/docs/ide/extensions/acp/)、[终端沙箱](https://antigravity.google/docs/sandbox/)、[MCP](https://antigravity.google/docs/cli/mcp/)。

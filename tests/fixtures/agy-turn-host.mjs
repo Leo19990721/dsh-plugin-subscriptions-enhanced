@@ -59,7 +59,7 @@ function fakeChild(onRequest, onExit) {
 function fakeSessionFactory({ root, cwd, configurations, acpConfig, acpCalls, acpExits, acpPrompt, apis }) {
   return ({ cwd: requestedCwd = cwd, signal, mcpServers, onPermission, onBackgroundUpdate, onBackgroundPermission, onDisconnect, captureHistory } = {}) => {
     signal?.throwIfAborted();
-    assert.equal(requestedCwd, cwd, 'only the fixture directory can reach synthetic ACP');
+    assert.ok(requestedCwd === cwd || requestedCwd === apis.expectedAcpCwd, 'only a fixture directory can reach synthetic ACP');
     let id, lateReplay;
     return createAgyTurnSession({ cwd, mcpServers, captureHistory, onPermission, onBackgroundUpdate, onBackgroundPermission, onDisconnect, timeLimits: { open: 2500, turn: 4500, cancel: 250 }, makeClient: callbacks => new AgyAcpClient({
       ...callbacks, cwd, executable: join(root, 'never-launched-agy.exe'), env: {}, timeoutMs: 2500, allowMcpServers: Boolean(mcpServers?.length),
@@ -125,7 +125,7 @@ export async function createTurnHost(t, {
   root, acpPrompt, beforeFlush, afterLedgerWrite, toolStep, ordinaryPrompt, withUploads = false, apis = {}, releasedReader = false,
   mountSubscription, acpConfig: initialAcpConfig = mountSubscription ? subscriptionConfig : baseConfig, desktopRequests = false, withCompaction = false,
   withRetry = false, withCheckpoint = false, withWorkingDirectory = false, localPermissions, localAttachments = false, localMcpMarker,
-  nativeSubagents, ordinaryStream, mountTools,
+  nativeSubagents, ordinaryStream, mountTools, withSchedule = false, automationCounts, seedBeforeMount,
 } = {}) {
   if (releasedReader && withUploads) throw new Error('Use the unmodified reader without fixture upload injection');
   if (mountSubscription && !releasedReader) throw new Error('Mount the ordinary subscription adapter with the unmodified runtime');
@@ -183,6 +183,7 @@ export async function createTurnHost(t, {
   }
 
   try {
+    await seedBeforeMount?.(root);
     const project = join(root, 'project');
     await mkdir(project, { recursive: true });
     const cwd = await realpath(project);
@@ -223,7 +224,7 @@ export async function createTurnHost(t, {
         });
       }
       if (localPermissions) {
-        scope.provide('sandboxPolicy', { resolve: ({ session }) => ({ mode: localPermissions.mode ?? 'danger-full-access', workspaceRoot: session.header.cwd ?? cwd, additionalWritableRoots: localPermissions.additionalWritableRoots ?? [] }) });
+        scope.provide('sandboxPolicy', { overrideOf: () => undefined, resolve: ({ session }) => ({ mode: localPermissions.mode ?? 'danger-full-access', workspaceRoot: session.header.cwd ?? cwd, additionalWritableRoots: localPermissions.additionalWritableRoots ?? [] }) });
         if (!localPermissions.native) scope.provide('approval', { overrideOf: () => localPermissions.approval ?? 'never', request: input => localPermissions.request?.(input) ?? 'rejected' });
       }
       if (!hasUploads) {
@@ -274,7 +275,7 @@ export async function createTurnHost(t, {
         import('@deepseek-ai/dsh-token-meter'), import('@deepseek-ai/dsh-compaction-basic'),
       ]);
       await mount(TokenMeter);
-      await mount(BasicCompactionEngine, {});
+      await mount(BasicCompactionEngine, typeof withCompaction === 'object' ? withCompaction : {});
     }
     await mount(system.SystemPrompt, {});
     if (localPermissions?.native) {
@@ -418,12 +419,22 @@ export async function createTurnHost(t, {
         'dsh-subagent', 'dsh-subagent-spawn-in-process', 'dsh-subagent-fork-in-process',
         'dsh-tool-subagent', 'dsh-tool-subagent-control',
       ].map(name => import(`@deepseek-ai/${name}`)));
-      await mount(subagents.SubagentRuntime, {});
+      await mount(subagents.SubagentRuntime, nativeSubagents.runtime ?? {});
       await mount(spawn, { providerName: 'spawn' });
       await mount(fork, { providerName: 'fork' });
       await mount(delegate, { provider: 'spawn', toolName: 'subagent', ...nativeSubagents.spawn });
       await mount(delegate, { provider: 'fork', toolName: 'subagent_fork', ...nativeSubagents.fork });
       await mount(control, {});
+    }
+    if (withSchedule) {
+      const { ScheduleService } = await import('@deepseek-ai/dsh-schedule');
+      await mount(ScheduleService, {});
+      await mount(await import('@deepseek-ai/dsh-tool-schedule'));
+      if (automationCounts) for (const name of ['create_goal', 'update_goal', 'mcp__scheduler__schedule_run']) {
+        ctx.tools.register(tools.defineTool({ name, description: 'Count actual fixture execution', parameters: {},
+          output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+          execute() { automationCounts.set(name, (automationCounts.get(name) ?? 0) + 1); return 'counted'; } }));
+      }
     }
     if (withRetry) await mount(await import('@deepseek-ai/dsh-llm-retry'), {});
     if (withCheckpoint) await mount(await import('@deepseek-ai/dsh-session-checkpoint-policy'));

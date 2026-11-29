@@ -10,8 +10,10 @@ const nativeUtilityTools = new Set([
   'todo_write', 'ask_user_question', 'present',
   'office_render', 'office_convert', 'office_recalculate',
   'session_search', 'session_event_search', 'session_trace', 'session_event_trace', 'session_event_read',
-  'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit',
+  'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit', 'get_goal', 'create_goal', 'update_goal',
 ]);
+// Native tools and MCP aliases share this denial at discovery and execution.
+export const blocksScheduledTool = name => typeof name === 'string' && /(?:^|__)(?:schedule(?!_(?:list|view|history)$)(?:$|_)|(?:create|update|trigger|resume|pause|delete)_goal$|goal_(?:create|update|trigger|resume|pause|delete)$)/u.test(name);
 const subscriptionBridgeTools = new Set([
   'image_generate', 'dsh_subscriptions_image_generate',
   'video_generate', 'dsh_subscriptions_video_generate',
@@ -99,10 +101,11 @@ export async function mcpToolResult(ctx, name, result, signal) {
 
 // Expose the existing DSH registrations (and their live scope/guards), not a copy
 // of their commands, credentials, Chrome profile, or endpoint configuration.
-export function agyMcpTools(ctx, agent, toolSet, servers, allowSubagents = false) {
+export function agyMcpTools(ctx, agent, toolSet, servers, allowSubagents = false, scheduled = false) {
   const prefixes = servers === undefined || servers.includes('*') ? undefined : servers.flatMap(serverPrefix);
   if (typeof ctx.tools?.definitions !== 'function' || typeof ctx.tools.executable !== 'function') return new Map();
-  const defs = ctx.tools.definitions(agent, toolSet).filter(tool => !gatewayName(tool.name) && ctx.tools.executable(tool.name, agent, toolSet) === tool);
+  const defs = ctx.tools.definitions(agent, toolSet).filter(tool => !gatewayName(tool.name)
+    && !(scheduled && blocksScheduledTool(tool.name)) && ctx.tools.executable(tool.name, agent, toolSet) === tool);
   const hasImageGen = prefixes === undefined && defs.some(({ name }) => imageGenerateTools.has(name));
   return new Map(defs.filter(({ name }) => (allowSubagents && nativeSubagentTools.has(name)) || (prefixes
     ? prefixes.some(prefix => name.startsWith(prefix))
@@ -135,6 +138,7 @@ export async function openAgyMcp(ctx, { waitMs = 5000, declarations = [] } = {})
     else if (origin === active && !wave) origin.onMcpCount?.(total);
   };
   const executable = (turn, name) => {
+    if (turn.scheduled && blocksScheduledTool(name)) return false;
     const tool = turn.tools?.get(name);
     return Boolean(tool && ctx.tools?.executable(name, turn.agent, turn.toolSet) === tool);
   };

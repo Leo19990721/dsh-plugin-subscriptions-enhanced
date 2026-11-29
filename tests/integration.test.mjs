@@ -17,7 +17,7 @@ test('generated subscription pool retains upstream classifications on remaining 
 });
 
 test('build mounts Google ACP and retains other subscriptions without old Google endpoints', () => {
-  assert.match(source, /ctx\.plugin\(writing, \{ localGoogle: true \}\);\s*ctx\.plugin\(agy, config\.google\);/);
+  assert.match(source, /ctx\.plugin\(writing, \{ localGoogle: true \}\);\s*const google = ctx\.plugin\(agy, \{ \.\.\.config\.google, configOwner: ctx \}\);/);
   assert.doesNotMatch(source, /agentPresets\.select\(|AntigravityAdapter|cloudcode-pa|googleusercontent\.com|accounts\.google\.com|generateContent|enhancedRetryPolicy|geminiSystemPrompt|node:tls|proxy-account\.json/);
   assert.match(source, /new AccountTokenManager/);
 });

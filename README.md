@@ -12,7 +12,9 @@
 - **规则、技能和预设**：全局与工作区根目录的 `AGENTS.md` 写入隔离的 `~/.gemini/GEMINI.md`，并加入当前自定义预设声明的 persona。全局与工作区 `.dsh/skills` 合并复制，不建链接，工作区同名优先。规则和技能的更新、删除在下一条消息前生效。
 - **MCP 和原生工具**：默认桥接当前 DSH 会话允许执行的 `mcp__*`、`remote_*`，以及待办、问答、交付物、Office 渲染/转换/重算、会话检索/追踪和定时任务管理工具。生图、子代理和问答等核心工具直接声明；Playwright、Remote 等其他工具由桥接的 `tool_catalog` 查找和读取参数定义，再通过 `tool_call` 按原名调用，不受 ACP 一次性声明大量工具时的截断影响。桥接只在本机运行，不复制凭据；宿主未安装、预设禁用或未激活的工具不会暴露。在受限模式下，只有当前回合启用的 DSH 桥接工具会通过 ACP 检查，实际执行沿用 DSH 原生审批。有原生问答工具时，Gemini 会使用 DSH 中可见的问答面板，不在隐藏的终端提问。启用原生子代理的预设还会提供 `subagent`、`send_message`、`list_agents` 和 `wait_agent`。子代理显示在 DSH 原生会话面板，结果由 DSH 投递；仅本机用户发起的聊天树可以运行 Gemini 子代理。跨模型需在 **设置 → 内置插件 → 子代理** 允许目标模型，并使用采样了新设置的新会话。
 
-插件默认从 `%LOCALAPPDATA%\agy\bin\agy.exe` 找 CLI；用[官方 CLI](https://antigravity.google/docs/getting-started?tab=cli)登录，不需要 Google API Key。登录之后回到 **设置 → 模型 → Google Antigravity 接入状态**，点「重新检查」。Gemini 新消息从本机 DSH 聊天框提交，不开放远程或无人值守调用。
+插件默认从 `%LOCALAPPDATA%\agy\bin\agy.exe` 找 CLI；用[官方 CLI](https://antigravity.google/docs/getting-started?tab=cli)登录，不需要 Google API Key。登录之后回到 **设置 → 模型 → Google Antigravity 接入状态**，点「重新检查」。Gemini 继续接受经 DSH 认证的会话消息；自动触发只接受本机 DSH 原生定时任务。
+
+- **定时任务（`0.4.17`）**：在 DSH 的原生「定时任务」页面创建，或在普通 Gemini 对话里请它创建、查看、暂停、恢复和删除。选择已使用 Gemini 的会话作为目标，可在桌面 Host 重启后自动恢复并输出进度与正文。定时轮沿用 DSH 的工具、沙箱与审批，使用独立的 ACP 会话，不沿用互动批准；可以使用常规 MCP 和原生子代理，但不能新建、修改或触发定时任务及目标自动化。在 **设置 → 模型 → Google Antigravity → 管理** 关闭「允许定时任务触发 Antigravity 会话」，也可以设置 `google.allowScheduledTasks: false`。默认开启；webhook 和 goal 始终拦截。
 
 从 `0.4.15` 起，选用 Google Antigravity 时，**聊天输入框下方的订阅用量胶囊**会自动加载额度；胶囊可见且页面在前台时，每 10 分钟或跨过额度重置时间自动刷新。打开用量弹窗或展开 **设置 → 模型 → Google Antigravity → 管理**时，共享 5 分钟内且未跨重置时间的缓存，过期则自动刷新。仍可手动刷新，多个窗口同时查询会合并为一次，不弹终端。
 

@@ -31,9 +31,10 @@ host = replaceOnce(host, 'const Config = z.object({', `const Config = z.object({
 		proxy: z.string().default("auto").description("auto: use the enabled subscription proxy, then environment or Windows system proxy; direct or empty: no proxy; otherwise a proxy URL."),
 		dataDir: z.string().description("Optional absolute path for the persistent DSH-owned Google CLI state."),
 		agentsFile: z.string().description("Optional absolute path to global instructions; empty disables loading them."),
+		allowScheduledTasks: z.boolean().default(true).volatile().description("允许定时任务触发 Antigravity 会话。仅放行本机 DSH 定时任务，仍拦截 webhook 与 goal。"),
 		mcp: z.array(z.string().pattern(/^(?:[*]|[A-Za-z0-9_-]{1,32})$/)).default(["*"]).description("DSH MCP server allowlist (remote includes native Remote tools); * discovers enabled servers, [] disables their bridge.")
 	}),`);
-host = replaceOnce(host, 'function apply(ctx, config) {', 'function apply(ctx, config) {\n\tctx.plugin(writing, { localGoogle: true });\n\tctx.plugin(agy, config.google);');
+host = replaceOnce(host, 'function apply(ctx, config) {', 'function apply(ctx, config) {\n\tctx.plugin(writing, { localGoogle: true });\n\tconst google = ctx.plugin(agy, { ...config.google, configOwner: ctx });\n\tctx.on("loader/volatile-update", () => google.ctx.emit("subscriptions-enhanced/schedule-config"));');
 host = replaceOnce(host, 'const name = "dsh-plugin-subscriptions";', `const name = ${JSON.stringify(packageName)};`);
 // Distinguish a failed status read from a confirmed empty account list.
 host = replaceOnce(host, '\t\t\t\tbusy: false,\n\t\t\t\taccounts: [],\n\t\t\t\tdetail:', '\t\t\t\tbusy: false,\n\t\t\t\taccounts: [],\n\t\t\t\tstatusUnavailable: true,\n\t\t\t\tdetail:');
@@ -70,7 +71,7 @@ await mkdir(join(root, 'lib'), { recursive: true });
 await writeFile(join(root, 'lib/index.js'), host);
 await writeFile(join(root, 'lib/client.js'), client);
 for (const name of ['writing-policy.js', 'writing-host.js', 'agy-local-plugin.js', 'agy-local-host.js', 'agy-local-runtime.js',
-  'agy-local-background.js', 'agy-local-context.js', 'agy-local-progress.js', 'agy-local-tool-data.js', 'agy-local-proxy.js', 'agy-local-mcp.js', 'agy-local-lineage.js', 'agy-local-storage.js', 'agy-local-persona.js',
+  'agy-local-background.js', 'agy-local-context.js', 'agy-local-progress.js', 'agy-local-tool-data.js', 'agy-local-proxy.js', 'agy-local-mcp.js', 'agy-local-lineage.js', 'agy-local-schedule.js', 'agy-local-storage.js', 'agy-local-persona.js',
   'agy-ingress.js', 'agy-identity.js', 'agy-launch.js', 'agy-acp-client.js', 'agy-session.js', 'agy-turn-session.js', 'agy-turn-options.js']) {
   await copyFile(join(root, 'src', name), join(root, 'lib', name));
 }

@@ -207,13 +207,13 @@ ${content.slice(first, last)}
 			react.createElement(EnhancedSubscriptionGroups, {
 				id: sectionId, t, statuses, attempts, errors,
 				extraConnected: googleStatus.connected ? [react.createElement(EnhancedGoogleRow, {
-					key: "google-local", sectionId, state: googleStatus,
+					key: "google-local", sectionId, rpc, state: googleStatus,
 					open: openProvider === "google-local",
 					toggle: () => setOpenProvider(current => current === "google-local" ? void 0 : "google-local"),
 					t, agyT,
 				})] : [],
 				extraAvailable: !googleStatus.connected ? [react.createElement(EnhancedGoogleRow, {
-					key: "google-local", sectionId, state: googleStatus,
+					key: "google-local", sectionId, rpc, state: googleStatus,
 					open: openProvider === "google-local",
 					toggle: () => setOpenProvider(current => current === "google-local" ? void 0 : "google-local"),
 					t, agyT,

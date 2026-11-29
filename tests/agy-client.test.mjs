@@ -506,7 +506,7 @@ test('Google Antigravity appears in outer connected list when ready and inside A
   const expandedRow = nodes(view).find(n => n.props?.['data-subscription-provider'] === 'antigravity');
   const body = nodes(expandedRow).find(n => n.props?.className === 'dsh-enhanced-subscription-body');
   assert.ok(body);
-  assert.equal(nodes(body).some(n => n.type === 'p' && (!n.props?.role || n.children.includes('permissionHint'))), false);
+  assert.equal(nodes(body).some(n => n.type === 'p' && n.children.includes('permissionHint')), false);
   assert.ok(nodes(body).some(n => n.type === 'button' && n.children.includes('retry')));
   const logoutBtn = nodes(body).find(n => n.type === 'button' && n.children.includes('logout'));
   assert.ok(logoutBtn, 'connected Google Antigravity exposes official Logout button');
@@ -523,6 +523,29 @@ test('Google Antigravity appears in outer connected list when ready and inside A
 
   unmount();
   assert.equal(signal.aborted, true);
+});
+
+test('Google Manage shows one schedule switch and uses user-only settings RPC', async t => {
+  const f = activate();
+  f.render();
+  t.after(f.mount());
+  await nextTick();
+  agyCalls(f)[0].resolve(available('ready'));
+  await nextTick();
+  nodes(f.render()).find(n => n.props?.id?.endsWith('-manage')).props.onClick();
+  const getSwitch = () => nodes(f.render()).find(n => n.props?.role === 'switch');
+  assert.equal(getSwitch().props.disabled, true);
+  const load = agyCalls(f).find(call => call.args[2].action === 'schedule-status');
+  assert.ok(load);
+  load.resolve({ ok: true, value: { enabled: true } });
+  await nextTick();
+  assert.equal(getSwitch().props.checked, true);
+  getSwitch().props.onChange({ currentTarget: { checked: false } });
+  const save = agyCalls(f).at(-1);
+  assert.equal(JSON.stringify(save.args[2]), '{"action":"set-schedule","enabled":false}');
+  save.resolve({ ok: true, value: { enabled: false } });
+  await nextTick();
+  assert.equal(getSwitch().props.checked, false);
 });
 
 test('connected Manage auto-checks on expand, caches for five minutes, and supports manual refresh', async t => {
@@ -556,7 +579,7 @@ test('connected Manage auto-checks on expand, caches for five minutes, and suppo
   assert.ok(feedback(view, 'status', 'quotaUpdated'));
   assert.ok(nodes(view).some(n => n.type === 'small' && n.children.includes('quotaCredits') && n.children.includes(0)));
   assert.ok(nodes(view).some(n => n.props?.['data-state'] === 'connected' && n.children.includes('readyShort')));
-  assert.equal(agyCalls(f).length, 2, 'quota does not recheck connection status');
+  assert.equal(agyCalls(f).filter(call => call.args[2].action !== 'schedule-status').length, 2, 'quota does not recheck connection status');
   toggleManage(); row();
   f.advance(5 * minute - 1);
   toggleManage(); row();
@@ -612,7 +635,7 @@ test('quota groups, cycle names, local time and threshold colors render in both 
       : ['Weekly quota', '5-hour quota', 'Resets today at 16:53', 'Resets 11/28 23:02', 'Updated 13:47', 'G1 Credits balance', 'Reset time passed; refresh to check']) {
       assert.ok(labels.includes(label), label);
     }
-    assert.equal(agyCalls(f).length, 2);
+    assert.equal(agyCalls(f).filter(call => call.args[2].action !== 'schedule-status').length, 2);
   }
 });
 

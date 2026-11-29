@@ -272,6 +272,38 @@ test('native ordinary parent can spawn, message, and resume a Gemini child', { t
   await h.cleanup();
 });
 
+test('owner RPC resumes a settled child and its result wakes the idle Gemini parent', { timeout: 12_000 }, async t => {
+  let h;
+  h = await fixture(t, {
+    nativeSubagents: { spawn: { agentOptions: ORDINARY_SELECTION } },
+    async *ordinaryStream(request) {
+      yield* answer(request.messages.some(message => contentText(message.content).includes('Owner follow-up'))
+        ? 'Resumed child result' : 'Initial child result');
+    },
+    async acpPrompt(turn) {
+      if (contentText(turn.params.prompt).startsWith('Create the child')) {
+        assert.match(await call(h.bridge(turn), 'subagent', { name: 'worker', description: 'Synthetic worker', prompt: 'Initial child work' }), /started subagent/);
+      }
+      turn.update('Parent replied'); turn.reply();
+    },
+  });
+  const id = await h.create(); ok(await h.select(id, GOOGLE));
+  ok(await h.prompt(id, 'Create the child')); await h.settled(id);
+  const child = h.started[0];
+  assert.equal(h.agent(child.id), undefined);
+  assert.equal(h.agent(id).status, 'idle');
+  const count = prompts(h).length;
+  ok(await h.post('subagents', 'prompt', { request: { childSessionId: child.id, requestId: randomUUID(),
+    delivery: 'queue', content: [text('Owner follow-up')] } }));
+  await h.settled(id);
+  assert.equal(h.started[1]?.id, child.id);
+  assert.notEqual(h.started[1]?.runId, child.runId);
+  assert.equal(h.ended[1]?.stopReason, 'completed');
+  assert.equal(prompts(h).length, count + 1);
+  assert.ok(prompts(h).at(-1).params.prompt.some(block => block.text === 'Resumed child result'));
+  assert.equal(end(h, id).kind, 'completed');
+});
+
 test('native local Google refuses automation and a granted nonowner while allowing authenticated owner remote prompts', { timeout: 12_000 }, async t => {
   const apis = {};
   const accepted = [];

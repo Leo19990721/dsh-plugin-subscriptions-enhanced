@@ -55,7 +55,16 @@ test('quota RPC queries only for a live exact loopback browser witness', async (
     effect: fn => fn(),
     on(event, handler) { if (event === 'connection/request') ingress = handler; return () => {}; },
   };
-  apply(ctx, {}, () => ({
+  let allowed = true, saves = 0;
+  const entry = {};
+  const configOwner = { fiber: { entry }, get: key => key === 'configEditor' ? { async edit(target, update) {
+    assert.equal(target, entry);
+    const config = update({ unaffected: 1, google: { proxy: 'auto' } });
+    assert.deepEqual(config, { unaffected: 1, google: { proxy: 'auto', allowScheduledTasks: false } });
+    allowed = config.google.allowScheduledTasks;
+    saves++;
+  } } : undefined };
+  apply(ctx, { configOwner, allowScheduledTasks: { get: () => allowed } }, () => ({
     open: () => assert.fail('quota must not open ACP'),
     async fetchQuota(signal) {
       queries.push(signal);
@@ -85,6 +94,14 @@ test('quota RPC queries only for a live exact loopback browser witness', async (
   assert.equal((await request({ payload: { action: 'quota', executable: 'not-allowed' } })).status, 400);
   assert.equal((await request({ payload: { action: 'open-terminal' } })).status, 400);
   assert.equal(queries.length, 0);
+
+  const scheduleAction = { action: 'set-schedule', enabled: false };
+  assert.equal((await request({ witness: false, payload: scheduleAction })).status, 403);
+  assert.equal((await request({ payload: { ...scheduleAction, enabled: 'false' } })).status, 400);
+  assert.equal(saves, 0);
+  assert.equal((await (await request({ payload: { action: 'schedule-status' } })).json()).result.value.enabled, true);
+  assert.equal((await (await request({ payload: scheduleAction })).json()).result.value.enabled, false);
+  assert.equal(saves, 1);
 
   const ok = await request();
   assert.equal(ok.status, 200);

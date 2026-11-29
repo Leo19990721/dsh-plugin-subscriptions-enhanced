@@ -56,12 +56,48 @@ export const backgroundSummary = 'Antigravity 后台任务继续执行';
 export const isBackgroundNotice = message => message?.source?.kind === 'tool-jobs'
   && message.source.form === 'notice' && message.source.summary === backgroundSummary;
 
-export function localSubmissions(session, turnStart, matchesBackground = () => false) {
-  return session.snapshotEvents(turnStart).flatMap(event => event.type === 'user/message' && event.surfaceOp === 'append'
-    && (isUser(event.data) || isNativeDelivery(event.data) || matchesBackground(event.data)) ? [event.data] : []);
+// `schedule` also labels DSH's injected management notices. Those are
+// display-only; they neither authorize execution nor become an ACP prompt.
+export const isScheduleNotice = message => message?.source?.kind === 'schedule'
+  && message.content?.length === 1 && message.content[0]?.type === 'text'
+  && message.content[0].text.startsWith('[SCHEDULE CHANGE]\n');
+
+/** Decode only the installed Scheduler's canonical single/batch delivery envelope. */
+export function scheduleOccurrences(message) {
+  if (message?.source?.kind !== 'schedule' || Object.keys(message.source).length !== 1
+    || message.content?.length !== 1 || message.content[0]?.type !== 'text'
+    || Object.keys(message.content[0]).length !== 2 || typeof message.content[0].text !== 'string') return [];
+  const original = message.content[0].text;
+  const [header, origin, third, fourth, fifth, ...rest] = original.split('\n');
+  if (origin !== 'This is a scheduled message from the user' || rest.length) return [];
+  function field(line, prefix) {
+    if (!line?.startsWith(prefix)) throw new Error('Unexpected schedule framing');
+    return JSON.parse(line.slice(prefix.length));
+  }
+  try {
+    const rows = header === '[SCHEDULE REMINDER]' && fourth?.startsWith('occurrence_at: ')
+      ? [{ schedule_id: field(third, 'schedule_id_json: '), occurrence_at: fourth.slice(15),
+        reminder_prompt: field(fifth, 'reminder_prompt_json: ') }]
+      : header === '[SCHEDULE REMINDER BATCH]' && fourth === undefined ? field(third, 'reminders_json: ') : [];
+    if (!Array.isArray(rows) || !rows.length || new Set(rows.map(row => row.schedule_id)).size !== rows.length
+      || !rows.every(row => Object.keys(row).length === 3 && /^schedule-[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/u.test(row.schedule_id)
+        && typeof row.reminder_prompt === 'string' && typeof row.occurrence_at === 'string'
+        && new Date(row.occurrence_at).toISOString() === row.occurrence_at)) return [];
+    const [one] = rows;
+    const canonical = header === '[SCHEDULE REMINDER]'
+      ? [header, origin, `schedule_id_json: ${JSON.stringify(one.schedule_id)}`, `occurrence_at: ${one.occurrence_at}`, `reminder_prompt_json: ${JSON.stringify(one.reminder_prompt)}`]
+      : [header, origin, `reminders_json: ${JSON.stringify(rows.map(({ schedule_id, occurrence_at, reminder_prompt }) => ({ schedule_id, occurrence_at, reminder_prompt })))}`];
+    return canonical.join('\n') === original ? rows : [];
+  } catch { return []; }
 }
 
-function collectHistory(session, before, afterTurn) {
+export function localSubmissions(session, turnStart, matchesBackground = () => false) {
+  return session.snapshotEvents(turnStart).flatMap(event => event.type === 'user/message' && event.surfaceOp === 'append'
+    && (['user', 'schedule', 'webhook', 'goal'].includes(event.data.source?.kind) && !isScheduleNotice(event.data)
+      || isNativeDelivery(event.data) || matchesBackground(event.data)) ? [event.data] : []);
+}
+
+function collectHistory(session, before, afterTurn, throughStep) {
   const finished = [];
   let current;
   let afterTurnEndSeq = -1;
@@ -93,26 +129,48 @@ function collectHistory(session, before, afterTurn) {
           if (!previousAgyBlocks.has(key)) previousAgyBlocks.set(key, []);
           previousAgyBlocks.get(key).push({ index: blockIndex++, turn: current.turn });
         }
-        if (current.turn > afterTurn && current.rows.length) finished.push({ turn: current.turn, rows: current.rows });
+        const rows = Number.isSafeInteger(throughStep) ? current.rows.filter(row => row.step > throughStep)
+          : current.turn > afterTurn ? current.rows : [];
+        if (rows.length) finished.push({ turn: current.turn, rows });
       }
       if (current && data.turn === current.turn) current = undefined;
+    } else if (current && type === 'step/start') {
+      current.step = event.seq;
     } else if (current && event.surfaceOp === 'append') {
       if (type === 'user/message' && (isUser(data) || isNativeDelivery(data))) {
         current.hasUser = true;
         const text = blocksText(data.content);
-        if (text.trim()) current.rows.push({ seq: event.seq, role: isUser(data) ? 'user' : data.source.kind, text });
+        if (text.trim()) current.rows.push({ seq: event.seq, step: current.step, role: isUser(data) ? 'user' : data.source.kind, text });
+      }
+      if (type === 'user/message' && scheduleOccurrences(data).length) {
+        (current.scheduled ??= []).push({ seq: event.seq, step: current.step, role: 'schedule', text: blocksText(data.content) });
       }
       if (type === 'user/message' && isBackgroundNotice(data)) current.background = true;
       if (type === 'assistant/message' && !data.interrupted && data.turn === current.turn) {
         const agy = data.message?.source?.provider === 'antigravity';
+        // Only keep reminder text from a completed AGY response, not a failed or
+        // other-provider schedule attempt. Management notices never enter handoff.
+        if (agy && current.scheduled?.length) {
+          current.rows.push(...current.scheduled.splice(0));
+          current.rows.sort((a, b) => a.seq - b.seq);
+          current.hasUser = true;
+        }
         if (agy && current.background) current.hasUser = true;
         const agyBlocks = agy ? cleanReplayPrefix(data.message.content, data.stream, current.turn, previousAgyBlocks) : undefined;
         const text = agy ? agyBlocks.map(block => block.text).join('\n') : blocksText(data.message?.content);
-        if (text.trim()) current.rows.push({ seq: event.seq, role: 'assistant', text, agyBlocks });
+        if (text.trim()) current.rows.push({ seq: event.seq, step: current.step, role: 'assistant', text, agyBlocks });
       }
     }
   }
 
+  // A native relay can arrive as the next step of a still-open turn. Only
+  // include steps with a committed assistant result, not a failed partial step.
+  if (current?.hasUser) {
+    const completed = new Set(current.rows.filter(row => row.role === 'assistant').map(row => row.step));
+    const rows = current.rows.filter(row => completed.has(row.step)
+      && (Number.isSafeInteger(throughStep) ? row.step > throughStep : current.turn > afterTurn));
+    if (rows.length) finished.push({ turn: current.turn, rows });
+  }
   const compactionRelevant = latestCompaction && (afterTurn === 0 || latestCompaction.seq > afterTurnEndSeq);
   return { finished, shadowed, latestCompaction: compactionRelevant ? latestCompaction : undefined };
 }
@@ -165,7 +223,7 @@ function formatArchiveMarkdown({ finished, latestCompaction }) {
   for (const entry of finished) {
     sections.push(`## Turn ${entry.turn}\n`);
     for (const row of entry.rows) {
-      const label = { user: 'User', assistant: 'Assistant', 'agent-message': 'Agent message', 'subagent-settled': 'Subagent result' }[row.role];
+      const label = { user: 'User', assistant: 'Assistant', 'agent-message': 'Agent message', 'subagent-settled': 'Subagent result', schedule: 'Scheduled reminder' }[row.role];
       sections.push(`### ${label}\n`, row.text, '\n');
     }
   }
@@ -178,12 +236,12 @@ export function localHistory(session, before, afterTurn) {
 }
 
 /** Keep the current ACP blocks untouched and spend only the remaining text budget on the handoff. */
-export async function prepareLocalHistory(session, before, afterTurn, { prompt = [], archivePath, onReadOnlyRef, signal } = {}) {
+export async function prepareLocalHistory(session, before, afterTurn, { prompt = [], archivePath, onReadOnlyRef, signal, throughStep } = {}) {
   signal?.throwIfAborted();
   // Allow for separators when agy joins text blocks and for its prompt wrapper.
   const promptBytes = prompt.reduce((sum, block) => sum + (block.type === 'text' ? bytes(block.text) : 0) + 2, 0);
   const budget = HANDOFF_TEXT_BYTES - promptBytes - 256;
-  const collected = collectHistory(session, before, afterTurn);
+  const collected = collectHistory(session, before, afterTurn, throughStep);
   const inline = fitHistory(collected, budget);
   if (inline.truncated && archivePath) {
     let archive;
