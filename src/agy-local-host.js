@@ -300,7 +300,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
   async function closeChat(chat, confirm = false) {
     const { session, bridge, bg } = chat;
     chat.epoch = chat.bg = chat.policy = chat.activeTools = chat.toolCards = chat.refs = chat.armedModel = undefined;
-    chat.foregroundPermission = chat.armedScheduled = undefined;
+    chat.foregroundPermission = chat.armedScheduled = chat.armedPluginReminder = undefined;
     chat.armed = false;
     bg?.dispose();
     chat.session = chat.bridge = undefined;
@@ -549,16 +549,19 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
       }
       const scheduled = authorize.isScheduled?.(agent) === true;
       const goal = authorize.isGoal?.(agent) === true;
-      const enabled = () => (!scheduled || config.scheduleEnabled?.() !== false) && (!goal || config.goalEnabled?.() !== false);
       const chat = chats.get(id) ?? { agent, running: false };
       const inputs = messages.filter(message => !match(message));
       const admittedWave = inputs.length ? undefined : chat.bg;
+      const pluginReminder = authorize.isPluginReminder?.(agent) === true || Boolean(admittedWave && chat.armedPluginReminder);
+      const enabled = () => (!scheduled || config.scheduleEnabled?.() !== false) && (!goal || config.goalEnabled?.() !== false)
+        && (!pluginReminder || config.pluginRemindersEnabled?.() !== false);
       if (chat.running) throw new LlmError('请等本轮 Google 回复完成。', 'AGY_BUSY');
       if (chat.retirementFailed) throw new LlmError('旧的 Google Antigravity 进程未确认退出，请另开会话。', 'AGY_CLI_STILL_RUNNING');
       if (chat.attemptedStep === step) throw new LlmError('这条消息已交给 Antigravity，DSH 不会重复发送。', 'AGY_NO_RESEND');
       chat.running = true;
       chat.runningScheduled = scheduled;
       chat.runningGoal = goal;
+      chat.runningPluginReminder = pluginReminder;
       chats.set(id, chat);
       const cancellation = new AbortController();
       chat.cancel = reason => cancellation.abort(reason);
@@ -808,6 +811,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
               dispatched = wireOpen = true;
               chat.armed = !goal; // Only the native goal driver wakes automatic rounds.
               chat.armedScheduled = chat.armed && scheduled;
+              chat.armedPluginReminder = chat.armed && pluginReminder;
               chat.armedModel = model;
               chat.activeTools ??= new Set();
               chat.policy = samePolicy; chat.refs = readOnlyRefs;
@@ -893,7 +897,8 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
           catch { ctx.logger.warn('Could not persist the invalid Antigravity binding.'); }
           await closeChat(chat);
         } else if (failure || (!chat.session?.options && !chat.bg)) await closeChat(chat);
-        chat.running = false; chat.runningScheduled = undefined; chat.runningGoal = undefined;
+        chat.running = false;
+        chat.runningScheduled = chat.runningGoal = chat.runningPluginReminder = undefined;
         chat.cancel = undefined;
         if (retirementError) throw asLocalError(retirementError);
       }
@@ -957,7 +962,8 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
     stopAutomation(kind) {
       for (const chat of chats.values()) if (kind === true
         ? (chat.running ? chat.runningScheduled : chat.armed && chat.armedScheduled)
-        : kind === 'goal' && chat.runningGoal) {
+        : kind === 'goal' ? chat.runningGoal
+          : kind === 'plugin-reminder' && (chat.running ? chat.runningPluginReminder : chat.armed && chat.armedPluginReminder)) {
         chat.cancel?.(new LlmError('Antigravity 自动续跑已关闭。', 'AGY_CHAT_ONLY'));
         // Reap even if the CLI acknowledges cancellation.
         abandon(chat);

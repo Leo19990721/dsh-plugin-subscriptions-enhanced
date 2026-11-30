@@ -17,6 +17,7 @@ export function apply(ctx, config = {}, makeRuntime = createLocalAgy) {
   let google, schedule, cardsUntil = 0;
   const scheduleEnabled = () => defaultOn(config.allowScheduledTasks);
   const goalEnabled = () => defaultOn(config.allowGoalContinuation);
+  const pluginRemindersEnabled = () => defaultOn(config.allowPluginReminders);
   // The desktop browser advertises presentation support only. The capability
   // cannot authorize a prompt, change a tool set or read any session data.
   let appendDisplayRecord;
@@ -32,12 +33,13 @@ export function apply(ctx, config = {}, makeRuntime = createLocalAgy) {
     schedule = installScheduleAdmission(ctx, dataDir, scheduleEnabled, ctx.get?.('profileContext')?.dir ?? process.env.DSH_PROFILE_DIR, config.scheduleFiles);
     const authorize = installAgyLineage(ctx, (agent, message) => google?.matchesBackground(agent, message), scheduleEnabled,
       (agent, message) => google?.matchesScheduledBackground(agent, message), schedule, goalEnabled,
-      (...args) => appendDisplayRecord?.(...args));
+      (...args) => appendDisplayRecord?.(...args), pluginRemindersEnabled);
     ctx.tools?.guard?.(exec => {
       if (authorize.isScheduled(exec.agent) && !scheduleEnabled()) return 'Antigravity 定时执行已关闭。';
       if (authorize.isGoal(exec.agent) && !goalEnabled()) return 'Antigravity 目标续跑已关闭。';
+      if (authorize.isPluginReminder(exec.agent) && !pluginRemindersEnabled()) return 'Antigravity 本机插件事件唤醒已关闭。';
     });
-    google = mountLocalGoogle(ctx, { ...config, scheduleEnabled, goalEnabled,
+    google = mountLocalGoogle(ctx, { ...config, scheduleEnabled, goalEnabled, pluginRemindersEnabled,
       toolCards: scheduled => scheduled || cardsUntil > Date.now() ? appendDisplayRecord : undefined }, makeRuntime({ ...config,
       dataDir,
       agentsFile: config.agentsFile ?? join(home, 'AGENTS.md'),
@@ -49,6 +51,7 @@ export function apply(ctx, config = {}, makeRuntime = createLocalAgy) {
     schedule?.toggle();
     if (!scheduleEnabled()) google?.stopAutomation(true);
     if (!goalEnabled()) google?.stopAutomation('goal');
+    if (!pluginRemindersEnabled()) google?.stopAutomation('plugin-reminder');
   }
   ctx.on('subscriptions-enhanced/schedule-config', updateAutomation);
   ctx.connection.fetch.register({ path: AGY_API, methods: ['POST'], requestBody: 'streaming', async fetch(request) {

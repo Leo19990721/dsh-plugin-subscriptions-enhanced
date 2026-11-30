@@ -40,6 +40,7 @@ host = replaceOnce(host, 'const Config = z.object({', `const Config = z.object({
 		agentsFile: z.string().description("Optional absolute path to global instructions; empty disables loading them."),
 		allowScheduledTasks: z.boolean().default(true).volatile().description("允许定时任务触发 Antigravity 会话。仅放行本机 DSH 定时任务。"),
 		allowGoalContinuation: z.boolean().default(true).volatile().description("允许目标模式（/goal）自动续跑。放行本机 DSH /goal 续跑，仍拦截 webhook。"),
+		allowPluginReminders: z.boolean().default(true).volatile().description("允许本机已安装插件通过 plugin:<name> 事件源唤醒 Antigravity 会话（仍拦截 webhook）。"),
 		mcp: z.array(z.string().pattern(/^(?:[*]|[A-Za-z0-9_-]{1,32})$/)).default(["*"]).description("* discovers enabled DSH tools; explicit names restrict the bridge to those MCP servers (remote includes native Remote tools), [] disables their bridge.")
 	}),`);
 host = replaceOnce(host, 'function apply(ctx, config) {', 'function apply(ctx, config) {\n\tctx.plugin(codexTaste, config.codexTaste);\n\tctx.plugin(writing, { localGoogle: true });\n\tconst google = ctx.plugin(agy, { ...config.google, configOwner: ctx });\n\tctx.on("loader/volatile-update", (paths) => {\n\t\tif (paths?.some((path) => path[0] === "google") ?? true) google.ctx.emit("subscriptions-enhanced/schedule-config");\n\t});');

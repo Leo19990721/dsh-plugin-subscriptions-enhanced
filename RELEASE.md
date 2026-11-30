@@ -1,5 +1,10 @@
 # Subscriptions Enhanced
 
+## 0.4.24
+
+- 本机已安装插件可通过 DSH V4 原生队列，以 `source.kind: 'plugin:<name>'` 唤醒 owner 已交互过的 Antigravity 根会话，复用现有 ACP 会话及权限。`google.allowPluginReminders` 默认开启，可在插件配置中热关闭；`form: 'instructions'` 不作为提醒处理。
+- 校准 README 中 `codexTaste.enabled` 的生效说明：关闭后从下一步起停止加入 Taste 系统提示和新 Steer，历史 Steer 不会被重写。
+
 ## 0.4.23
 
 - 重做「设置 → 模型」的 Google Antigravity 卡片：连接状态和常用操作放在顶部，展开后可查看和刷新订阅额度，以及管理定时任务与 `/goal` 的开关。

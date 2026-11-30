@@ -17,6 +17,7 @@
 
 - **定时任务**：在 DSH 的原生「定时任务」页面创建，也可请 Gemini 创建、查看、暂停、恢复和删除。选择已使用 Gemini 的会话作为目标，可在桌面 Host 重启后自动恢复并输出进度与正文。自 `0.4.19` 起，定时轮和普通对话复用同一个 ACP 会话，沿用当前 DSH 会话的沙箱、额外可写目录、审批与工具权限，支持用户中途插话。原生工具仍按自身授权条件执行。在 **设置 → 模型 → Google Antigravity → 管理** 关闭「允许定时任务触发 Antigravity 会话」可立即停止定时执行，也可以设置 `google.allowScheduledTasks: false`。默认开启。
 - **目标模式**：在 Gemini 会话使用 `/goal`，或让它使用 `create_goal`、`get_goal`、`update_goal`。每次对话都能看到当前未完成目标；自动续跑由 DSH 原生队列和轮次上限管理。自 `0.4.19` 起，目标轮同样复用普通对话的 ACP 会话、沿用当前 DSH 会话权限与审批，并支持中途插话。在同一管理页关闭「允许目标模式（/goal）自动续跑」即可立即停止，也可以设置 `google.allowGoalContinuation: false`。默认开启；重新开启后可在 DSH 恢复目标。
+- **本机插件事件**：已安装插件可用 `source.kind: 'plugin:<name>'` 通过 DSH 原生队列唤醒用户已交互过的根会话，复用当前 ACP 会话和权限；`form: 'instructions'` 不是提醒。默认开启，在插件配置里设 `google.allowPluginReminders: false` 可热关闭。
 
 从 `0.4.15` 起，选用 Google Antigravity 时，**聊天输入框下方的订阅用量胶囊**会自动加载额度；胶囊可见且页面在前台时，每 10 分钟或跨过额度重置时间自动刷新。打开用量弹窗或展开 **设置 → 模型 → Google Antigravity → 管理**时，共享 5 分钟内且未跨重置时间的缓存，过期则自动刷新。仍可手动刷新，多个窗口同时查询会合并为一次，不弹终端。
 
@@ -36,7 +37,7 @@
 
 插件默认内置 [GPT with Taste](https://github.com/NB-Corp/gpt-with-taste) 配方，只向 Codex 订阅和 OpenAI 的 GPT/o 系列模型加入行为指引。模型按每一步实际选用的路径判断；Gemini、Claude、Grok、DeepSeek 等模型不会收到新增的配方指引。会话里已提交的指引仍按 DSH 原生历史保留，关闭或切模型不会重写聊天记录。
 
-在插件配置里设 `codexTaste.enabled: false` 可即时关闭。`codexTaste.rootRole` 默认 `main`；设为 `independent` 后，主代理只有系统配方提示，不自动插入每轮 Steer，原生子代理仍用 `sub` 配方。
+在插件配置里设 `codexTaste.enabled: false` 后，从下一步起停止加入 Taste 系统提示与新 Steer，已写入的旧 Steer 仍保留在会话历史中。`codexTaste.rootRole` 默认 `main`；设为 `independent` 后，主代理只有系统配方提示，不自动插入每轮 Steer，原生子代理仍用 `sub` 配方。
 
 ## 远程会话额度
 
