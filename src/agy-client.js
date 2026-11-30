@@ -290,11 +290,11 @@ function agyQuotaTime(value, today, t, reset = false) {
 
 function agyQuotaCycle(label) {
   return /\bweekly limit(?: remaining)?$/iu.test(label) ? 'weekly'
-    : /\bfive hour limit(?: remaining)?$/iu.test(label) ? 'fiveHour' : undefined;
+    : /\b(?:five hour|5-hour) limit(?: remaining)?$/iu.test(label) ? 'fiveHour' : undefined;
 }
 
 function agyQuotaGroup(group) {
-  return /^gemini models$/i.test(group) ? 'quotaGemini'
+  return /^gemini(?: models)?$/i.test(group) ? 'quotaGemini'
     : /^claude and gpt models$/i.test(group) ? 'quotaClaudeGpt' : group;
 }
 

@@ -32,6 +32,14 @@
 
 模型可以调用 `subscription_quota_status` 读取本机已经缓存的额度（可按 `provider` 过滤），再配合 `list_subagent_models` 选择路线。它不触发请求、不后台轮询，也不返回账号标识、账户余额或上游错误。数据过期标记 `stale`；未查过标记 `unavailable`，可从订阅管理页刷新；GitHub Copilot 暂无数值额度，标记 `unsupported`。
 
+## 远程会话额度
+
+远程会话的输入框下方显示会话归属主机的额度。点胶囊可见主机名称、上次读取时间和「刷新」；另一台电脑离线时，保留并标注上次读到的数据。GitHub Copilot 显示已连接的匿名账号，暂无用量数值。
+
+使用此功能时，查看端需启用 Remote Enhanced 的额度服务支持。归属主机的订阅增强插件默认只在 `127.0.0.1:48619` 提供额度；同时在该主机 Remote 设置的 `loopback.ports` 放行 `48619`。可设置订阅增强的 `remoteQuotaPort` 为 `0` 关闭，或设为 `1024–65535` 内的其他端口并同步调整 Remote 的额度端口和放行列表。端口被占用只会停用远程额度服务，日常对话和本机额度不受影响。
+
+远端仅收到使用率、重置时间、脱敏账号编号、已知套餐和 Google G1 剩余积分，不返回真实账号、配置别名、凭据或账单详情。额度刷新不发送对话，也不清空推理账户池健康状态。
+
 ## 安装已发布版本
 
 本节用于已发布的稳定版本。`0.3.5` 不声明 `engines.dsh`，也不限制 DSH 接口包的 peer 版本。`0.2.9` 起包名为 `dsh-subscriptions-enhanced`。从本仓库 [Releases](https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced/releases) 下载正式 `.tgz`，在 DSH 原生插件管理器填写安装包绝对路径或下载 URL。

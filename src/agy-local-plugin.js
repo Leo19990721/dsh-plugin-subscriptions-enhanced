@@ -42,7 +42,8 @@ export function apply(ctx, config = {}, makeRuntime = createLocalAgy) {
       dataDir,
       agentsFile: config.agentsFile ?? join(home, 'AGENTS.md'),
     }), authorize);
-    ctx.provide?.('antigravityQuota', { peek: google.peekQuota, publicRoutes: google.publicRoutes });
+    ctx.provide?.('antigravityQuota', { peek: google.peekQuota, publicRoutes: google.publicRoutes,
+      remotePeek: google.peekRemoteQuota, refresh: google.fetchQuota });
   }
   function updateAutomation() {
     schedule?.toggle();

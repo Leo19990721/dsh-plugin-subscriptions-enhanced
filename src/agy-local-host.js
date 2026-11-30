@@ -6,6 +6,7 @@ import { backgroundSummary, currentGoalContext, isBackgroundNotice, prepareLocal
 import { backgroundEvent, backgroundWave, trackAgyTool } from './agy-local-background.js';
 import { agyMcpDeclarations, agyMcpTools, openAgyMcp } from './agy-local-mcp.js';
 import { normalizeGoogleQuota, peekGoogleQuota } from './subscription-quota.js';
+import { redactRemoteGoogleQuota, remoteGoogleQuotaView } from './remote-quota-host.js';
 import { resolveAgyPresetPersona } from './agy-local-persona.js';
 import { agyProgress, agyUsage } from './agy-local-progress.js';
 import { AGY_TOOL_RECORD, rememberAgyTool } from './agy-local-tool-data.js';
@@ -184,6 +185,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
   const chats = new Map();
   const allowedMcp = config.mcp;
   let catalog, catalogError, images = false, loading, authInFlight, quotaFlight, quotaCache;
+  let remoteQuota, remoteQuotaFailed = false;
   let status = 'unchecked';
   let failedAt = -Infinity;
 
@@ -380,7 +382,8 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
   }
 
   function clearQuota() {
-    quotaCache = undefined;
+    quotaCache = remoteQuota = undefined;
+    remoteQuotaFailed = false;
     quotaFlight?.controller.abort();
     quotaFlight = undefined;
   }
@@ -401,10 +404,16 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
         const sample = normalizeGoogleQuota(quota);
         if (sample) quotaCache = { sample, failed: false };
         else if (quotaCache) quotaCache.failed = true;
+        const remote = redactRemoteGoogleQuota(quota);
+        if (remote) remoteQuota = remote;
+        remoteQuotaFailed = !remote;
       }
       complete((resolve, reject) => signal.aborted ? reject(signal.reason) : resolve(quota));
     }, error => {
-      if (quotaFlight === flight && !signal.aborted && quotaCache) quotaCache.failed = true;
+      if (quotaFlight === flight && !signal.aborted) {
+        if (quotaCache) quotaCache.failed = true;
+        remoteQuotaFailed = true;
+      }
       complete((_, reject) => reject(error));
     });
     return flight;
@@ -935,6 +944,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
   }, 'Google subscription ACP');
   return { inspect, login, logout, fetchQuota, matchesBackground, matchesScheduledBackground,
     peekQuota: now => peekGoogleQuota(quotaCache, now),
+    peekRemoteQuota: now => remoteGoogleQuotaView(remoteQuota, Boolean(quotaFlight), remoteQuotaFailed, now),
     publicRoutes: () => catalog?.map(row => row.id) ?? [],
     stopAutomation(kind) {
       for (const chat of chats.values()) if (kind === true

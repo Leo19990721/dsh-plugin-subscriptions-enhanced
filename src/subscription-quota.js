@@ -6,6 +6,10 @@ const utc = value => Number.isFinite(value) && Math.abs(value) <= 8.64e15 ? new 
 const percent = value => Math.round(Math.min(100, Math.max(0, value)) * 100) / 100;
 const enumValue = (value, values, fallback) => values.includes(value) ? value : fallback;
 const lower = value => typeof value === 'string' ? value.trim().toLowerCase() : '';
+export function publicQuotaPlan(value) {
+  const plan = lower(value);
+  return PLAN_TIERS.has(plan) ? plan : undefined;
+}
 const periods = ['session', 'five-hour', 'weekly', 'other'];
 const googleGroups = new Map([
   ['gemini', 'gemini'], ['gemini models', 'gemini'], ['claude and gpt models', 'claude-gpt'], ['claude / gpt models', 'claude-gpt'],
@@ -50,9 +54,8 @@ export function summarizePoolQuota(samples, now) {
       return windowRow(group, period, 100 - row.usedPercent, row.resetsAt);
     });
     if (!windows.length) continue;
-    const plan = lower(snapshot.plan);
     const isStale = expired || windows.some(row => row.resetAt !== null && Date.parse(row.resetAt) <= now);
-    (isStale ? stale : fresh).push({ at, windows, plan: PLAN_TIERS.has(plan) ? plan : undefined });
+    (isStale ? stale : fresh).push({ at, windows, plan: publicQuotaPlan(snapshot.plan) });
   }
   const chosen = fresh.length ? fresh : stale;
   if (!chosen.length) return { status: 'unavailable', windows: [] };

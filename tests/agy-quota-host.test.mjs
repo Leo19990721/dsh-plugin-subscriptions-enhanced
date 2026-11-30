@@ -65,6 +65,37 @@ test('concurrent Host quota callers share the in-flight query; aborting one leav
   assert.equal(await next, quota);
 });
 
+test('the Host retains the last successful remote Google quota and signals initial and later failures', async t => {
+  const { host, calls } = fixture(t);
+  const now = Date.parse('2026-11-22T00:01:00Z');
+  const view = () => host.peekRemoteQuota(now);
+  const first = host.fetchQuota();
+  const rejected = assert.rejects(first, expectedError);
+  await Promise.resolve();
+  assert.deepEqual(view(), { status: 'unavailable', busy: true, failed: false, quota: null });
+  calls[0].reject(new Error('fixture account error'));
+  await rejected;
+  assert.deepEqual(view(), { status: 'unavailable', busy: false, failed: true, quota: null });
+  const second = host.fetchQuota();
+  await Promise.resolve();
+  const sample = { ...quota, windows: [{ group: 'Gemini Models', label: 'Weekly Limit Remaining', remainingPercent: 62, resetAt: '2026-11-29T00:00:00.000Z' }],
+    credits: { remaining: 12, upgradeUrl: 'fixture-private' } };
+  calls[1].resolve(sample);
+  await second;
+  const success = view();
+  assert.equal(success.status, 'ok');
+  assert.equal(success.failed, false);
+  assert.deepEqual(success.quota.credits, { remaining: 12 });
+  assert.equal(success.quota.windows[0].remainingPercent, 62);
+  assert.equal(success.quota.fetchedAt, '2026-11-22T00:00:00.000Z');
+  const third = assert.rejects(host.fetchQuota(), expectedError);
+  await Promise.resolve();
+  assert.equal(view().busy, true);
+  calls[2].reject(new Error('fixture failure'));
+  await third;
+  assert.deepEqual(view(), { ...success, status: 'stale', failed: true });
+});
+
 test('the last waiter or Host disposal cancels the underlying query', async t => {
   const { host, calls, dispose } = fixture(t);
   await assert.rejects(host.fetchQuota(AbortSignal.abort()), expectedError);

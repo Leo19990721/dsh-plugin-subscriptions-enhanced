@@ -13,13 +13,26 @@ function agyDockRoute(model) {
 
 // The original badge remembers its last subscription for unrecognized providers.
 // Do not mount it at all on Antigravity: no fallback Codex pill or legacy polling.
-function ComposerSubscriptionUsage({ rpc, currentModel, t, agyT, quotaState, sessionId, useAgyDockModel }) {
-  const route = useAgyDockModel(agyDockRoute);
+function ComposerSubscriptionUsage({ rpc, currentModel, t, agyT, quotaState, sessionId, remoteQuotaClient, useAgyDockModel }) {
+  const model = useAgyDockModel(readAgyDockModel);
   const legacySelection = react.useState();
-  if (route === 'hidden' || (route === 'antigravity' && typeof sessionId === 'string' && sessionId.startsWith('dsh-peer:'))) return null;
+  const ownership = react.useSyncExternalStore(remoteQuotaClient.subscribe, remoteQuotaClient.getSnapshot);
+  const owner = remoteQuotaOwner(ownership, sessionId);
+  if (!owner) return null;
+  if (owner.isRemote) {
+    // Account options and model display names from the local RPC are not a fallback.
+    // Remount on Session or Host switch; the previous request is aborted while
+    // only the new owner's cached snapshot is eligible for this render.
+    return react.createElement(RemoteQuotaDock, { key: JSON.stringify([owner.hostId, sessionId]), sessionId, owner,
+      model: model?.current, service: ownership.service, cache: remoteQuotaClient.cache, t, agyT });
+  }
+  const route = agyDockRoute(model);
+  if (route === 'hidden') return null;
   if (route === 'antigravity') return react.createElement(AgyUsageBadge, { key: sessionId, rpc, t, agyT, quotaState });
   return react.createElement(SubscriptionUsageBadge, { rpc, currentModel, t, legacySelection });
 }
+
+const readAgyDockModel = model => model;
 
 function agyDockSummary(quota, t, now = Date.now()) {
   if (!quota) return `${t('title')} · ${t('dockOpen')}`;
@@ -110,9 +123,18 @@ function watchAgyDockQuota(rpc, quotaState) {
 }
 
 function AgyUsageBadge({ rpc, t = fallbackTranslate, agyT = fallbackAgyTranslate, quotaState }) {
-  const h = react.createElement;
   const mode = useUsageBadgeMode();
   const { quota, busy, failed } = react.useSyncExternalStore(quotaState.subscribe, quotaState.getSnapshot);
+  const visible = mode !== 'hidden' && !!rpc;
+  react.useEffect(() => {
+    if (visible) return watchAgyDockQuota(rpc, quotaState);
+  }, [visible, rpc, quotaState]);
+  return AgyUsageBadgeView({ visible, t, agyT, quota, busy, failed, stale: failed,
+    refresh: () => quotaState.query(rpc, { force: true }), read: () => quotaState.query(rpc, { maxAgeMs: AGY_QUOTA_VIEW_MAX_AGE_MS }) });
+}
+
+function AgyUsageBadgeView({ visible, t, agyT, quota, busy, failed, stale, refresh, read, remote }) {
+  const h = react.createElement;
   const [open, setOpen] = react.useState(false);
   const [hover, setHover] = react.useState(false);
   const anchorRef = react.useRef(null);
@@ -120,7 +142,6 @@ function AgyUsageBadge({ rpc, t = fallbackTranslate, agyT = fallbackAgyTranslate
   const panelRef = react.useRef(null);
   const refreshRef = react.useRef(null);
   const panelId = react.useId();
-  const visible = mode !== 'hidden' && !!rpc;
   const showPanel = visible && open;
   const pos = enhancedAnchoredPosition({ open: showPanel, anchorRef, panelRef, gap: PANEL_GAP, margin: PANEL_MARGIN });
   enhancedDismissOutside(anchorRef, showPanel, setOpen, panelRef);
@@ -129,9 +150,6 @@ function AgyUsageBadge({ rpc, t = fallbackTranslate, agyT = fallbackAgyTranslate
     if (panelPlaced) refreshRef.current?.focus({ preventScroll: true });
   }, [panelPlaced]);
   react.useEffect(() => { if (!visible) setOpen(false); }, [visible]);
-  react.useEffect(() => {
-    if (visible) return watchAgyDockQuota(rpc, quotaState);
-  }, [visible, rpc, quotaState]);
   react.useEffect(() => {
     if (!showPanel) return;
     const onKeyDown = event => {
@@ -155,7 +173,8 @@ function AgyUsageBadge({ rpc, t = fallbackTranslate, agyT = fallbackAgyTranslate
   // A local reset time is enough; this badge does not need a presentation timer either.
   const now = new Date();
   const label = !quota && busy ? `${agyT('title')} · ${agyT('openingQuota')}`
-    : `${agyDockSummary(quota, agyT, now.getTime())}${quota && failed ? ` · ${agyT('dockStale')}` : ''}`;
+    : !quota && remote?.reason ? `${agyT('title')} · ${t('remoteQuotaUnavailableShort')}`
+      : `${agyDockSummary(quota, agyT, now.getTime())}${quota && stale ? ` · ${agyT('dockStale')}` : ''}`;
   return h('span', { ref: anchorRef, style: styles.anchor },
     h('style', null, subscriptionChromeCss + agyQuotaCss + agyDockCss),
     h('button', {
@@ -167,7 +186,7 @@ function AgyUsageBadge({ rpc, t = fallbackTranslate, agyT = fallbackAgyTranslate
       onMouseEnter: () => setHover(true), onMouseLeave: () => setHover(false),
       onClick: () => {
         setOpen(!showPanel);
-        if (!showPanel) void quotaState.query(rpc, { maxAgeMs: AGY_QUOTA_VIEW_MAX_AGE_MS });
+        if (!showPanel) read?.();
       },
     }, h(UsageBadgeIcon), h('span', { style: styles.label }, label)),
     showPanel && react_dom.createPortal(h('div', {
@@ -177,13 +196,15 @@ function AgyUsageBadge({ rpc, t = fallbackTranslate, agyT = fallbackAgyTranslate
     h('div', { style: { ...styles.title, alignItems: 'center' } },
       h('span', { id: `${panelId}-title`, style: styles.titleLabel }, h(UsageBadgeIcon), title),
       h('button', {
-        ref: refreshRef, type: 'button', className: 'dsh-agy-dock-refresh', 'aria-disabled': busy,
-        onClick: () => { if (!busy) void quotaState.query(rpc, { force: true }); },
+        ref: refreshRef, type: 'button', className: 'dsh-agy-dock-refresh', 'aria-disabled': busy || !refresh,
+        onClick: () => { if (!busy) refresh?.(); },
       }, agyT('dockRefresh'))),
+    remote && h(RemoteQuotaHost, { owner: remote.owner, t }),
     h('div', { style: styles.titleRule, 'aria-hidden': true }),
     h('div', { style: styles.providerRow }, h('span', { style: styles.providerName },
       agyT('title'), h('span', { style: styles.currentTag }, t('usageBadgeCurrent')))),
-    (busy || failed) && h('div', {
+    remote?.reason && h(RemoteQuotaStatus, { reason: remote.reason, port: remote.port, cached: !!quota, t }),
+    (!remote?.reason || busy) && (busy || failed || stale) && h('div', {
       role: 'status', 'aria-atomic': true,
       style: { ...(failed && !busy ? styles$5.errorLine : styles$5.statusLine), marginBottom: quota ? 6 : 0 },
     }, busy ? agyT('openingQuota') : agyT(quota ? 'quotaStale' : 'quotaFailed')),

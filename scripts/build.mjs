@@ -27,6 +27,8 @@ host = retireAntigravityHost(host);
 host = patchSubscriptionQuota(patchCodexUltrafastHost(host, replaceOnce), replaceOnce);
 host = 'import * as writing from "./writing-host.js";\nimport * as agy from "./agy-local-plugin.js";\n' + host;
 host = replaceOnce(host, 'const Config = z.object({', `const Config = z.object({
+	remoteQuotaPort: z.union([z.const(0), z.number().step(1).min(1024).max(65535)]).default(REMOTE_QUOTA_DEFAULT_PORT)
+		.description("Localhost-only subscription quota port for Remote; 0 disables it."),
 	google: z.object({
 		executable: z.string().description("Absolute path to Google agy.exe; empty uses the standard install location."),
 		proxy: z.string().default("auto").description("auto: use the enabled subscription proxy, then environment or Windows system proxy; direct or empty: no proxy; otherwise a proxy URL."),
@@ -48,11 +50,14 @@ host = host.replaceAll('Settings → Subscriptions', 'Settings → Models')
   .replaceAll('Settings > Subscriptions', 'Settings > Models').replaceAll('设置 → 订阅', '设置 → 模型');
 client = retireAntigravityClient(patchCodexUltrafastClient(patchModelsSettings(client, replaceOnce), replaceOnce));
 client = replaceOnce(client, 'registerEnhancedModelsSettings(ctx, connection, t, SubscriptionsSection);',
-  'const quotaState = installAgyClient(ctx);\n\tconst agyT = ctx.locale.bind(agySection);\n\tregisterAgyToolCards(ctx, react, loadAgyPrimitives(require));\n\tctx.inject(["modelDirectories"], (scope) => registerAgyTeamMenu(scope, react.createElement));\n\tregisterEnhancedModelsSettings(ctx, connection, t, SubscriptionsSection, quotaState);');
+  'const quotaState = installAgyClient(ctx);\n\tconst remoteQuotaClient = installRemoteQuotaClient(ctx, connection);\n\tconst agyT = ctx.locale.bind(agySection);\n\tregisterAgyToolCards(ctx, react, loadAgyPrimitives(require));\n\tctx.inject(["modelDirectories"], (scope) => registerAgyTeamMenu(scope, react.createElement));\n\tregisterEnhancedModelsSettings(ctx, connection, t, SubscriptionsSection, quotaState);');
+for (const language of ['zh', 'en']) {
+  client = replaceOnce(client, `...enhancedSettingsCopy.${language} }`, `...enhancedSettingsCopy.${language}, ...remoteQuotaCopy.${language} }`);
+}
 client = replaceOnce(client, `			currentModel: createCurrentModelReader(models, sessionId)
 		})
 	}, SubscriptionUsageBadge));`, `			currentModel: createCurrentModelReader(models, sessionId),
-			sessionId, agyT, quotaState,
+			sessionId, agyT, quotaState, remoteQuotaClient,
 			hooks: { agyDockModel: agyDockModelStore(models, sessionId) }
 		})
 	}, ComposerSubscriptionUsage));`);
@@ -63,7 +68,7 @@ client = replaceOnce(client, 'function SubscriptionUsageBadge({ rpc, currentMode
 client = replaceOnce(client, 'const [lastSubscription, setLastSubscription] = (0, react.useState)(void 0);',
   'const [lastSubscription, setLastSubscription] = legacySelection;');
 const clientSources = await Promise.all(['badge-compat.js', 'models-settings-ui.js', 'agy-client.js', 'agy-quota-state.js',
-  'agy-usage-dock.js', 'agy-team-menu.js', 'agy-local-tool-data.js', 'agy-tool-cards-client.js'].map(async name =>
+  'agy-usage-dock.js', 'remote-quota-client.js', 'remote-quota-dock.js', 'agy-team-menu.js', 'agy-local-tool-data.js', 'agy-tool-cards-client.js'].map(async name =>
   (await readFile(join(root, 'src', name), 'utf8'))
     .replace(/^import \{[^\n]+\} from '\.\/agy-local-tool-data\.js';\r?\n/gm, '')
     .replace(/^export (?=function |const )/gm, '')));
@@ -72,7 +77,7 @@ client = client.replace('//# sourceMappingURL=client.js.map', '');
 await mkdir(join(root, 'lib'), { recursive: true });
 await writeFile(join(root, 'lib/index.js'), host);
 await writeFile(join(root, 'lib/client.js'), client);
-for (const name of ['subscription-quota.js', 'writing-policy.js', 'writing-host.js', 'agy-local-plugin.js', 'agy-local-host.js', 'agy-local-runtime.js',
+for (const name of ['subscription-quota.js', 'remote-quota-host.js', 'writing-policy.js', 'writing-host.js', 'agy-local-plugin.js', 'agy-local-host.js', 'agy-local-runtime.js',
   'agy-local-background.js', 'agy-local-context.js', 'agy-local-progress.js', 'agy-local-tool-data.js', 'agy-local-proxy.js', 'agy-local-mcp.js', 'agy-local-lineage.js', 'agy-local-schedule.js', 'agy-local-storage.js', 'agy-local-persona.js',
   'agy-ingress.js', 'agy-identity.js', 'agy-launch.js', 'agy-acp-client.js', 'agy-session.js', 'agy-turn-session.js', 'agy-turn-options.js']) {
   await copyFile(join(root, 'src', name), join(root, 'lib', name));

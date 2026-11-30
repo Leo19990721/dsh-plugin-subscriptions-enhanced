@@ -9,8 +9,9 @@ const accountsSlot = 'subscriptions-enhanced-accounts';
 const footer = 'settings.models.footer';
 const nextTick = () => new Promise(resolve => setImmediate(resolve));
 
-function activate(lang, now = Date.now()) {
-  let module, nextTimer = 0, badgeMode;
+function activate(lang, now = Date.now(), { stockStatus } = {}) {
+  let module, nextTimer = 0, badgeMode, quotaMode, mountRemote;
+  const stockCalls = [];
   const timers = new Map();
   const docEvents = new Map();
   const document = {
@@ -21,6 +22,7 @@ function activate(lang, now = Date.now()) {
   new Script(source).runInNewContext({
     document,
     AbortController,
+    AbortSignal,
     DOMException,
     Date: class extends Date {
       constructor(...args) { super(...(args.length ? args : [now])); }
@@ -35,7 +37,7 @@ function activate(lang, now = Date.now()) {
     setInterval() {}, // Models has an unrelated display clock.
     clearInterval() {},
     window: {
-      localStorage: { getItem: key => key === 'dsh.subscriptions.usageBadgeMode' ? badgeMode : null, setItem() {} },
+      localStorage: { getItem: key => key === 'dsh.subscriptions.usageBadgeMode' ? badgeMode : key === 'dsh.subscriptions.quotaDisplayMode' ? quotaMode : null, setItem() {} },
       addEventListener() {},
       removeEventListener() {},
       __ModuleLoader__: { load(value) { module = value; } },
@@ -98,7 +100,8 @@ function activate(lang, now = Date.now()) {
     assert.equal(target, document.body);
     return element;
   } } : {});
-  const connection = { rpc: { call(...args) {
+  const connection = { ...(stockStatus ? { isLoopback: true } : {}), rpc: { call(...args) {
+    if (args[0] === '/ds-harness-remote') { stockCalls.push(args); return Promise.resolve().then(stockStatus); }
     assert.ok(renderStarted, 'registration must not issue requests');
     const reply = Promise.withResolvers();
     calls.push({ args, ...reply });
@@ -110,7 +113,8 @@ function activate(lang, now = Date.now()) {
       assert.equal(name, 'connection'); return connection;
     },
     effect(factory) { factory(); },
-    on(name, fn) { events.set(name, [...(events.get(name) ?? []), fn]); }, inject() {},
+    on(name, fn) { events.set(name, [...(events.get(name) ?? []), fn]); },
+    inject([name], fn) { if (name === 'remoteSubscriptionQuota') mountRemote = fn; },
     locale: { register(name, dictionary) { locales.set(name, dictionary); }, bind: ns => key => `${ns}:${key}` },
     slots: { inject(_slot, create) { return create(); }, register(definition, view) { slots.push({ ...definition, view }); return () => {}; } },
   });
@@ -130,6 +134,8 @@ function activate(lang, now = Date.now()) {
     });
     for (const old of previous.slice(effects.length)) old?.cleanup?.();
   }
+  const copy = (ns, key, args) => (locales.get(ns)?.[lang]?.[key] ?? key)
+    .replace(/\{(\w+)\}/g, (_, name) => String(args?.[name] ?? ''));
   function renderComponent(el) {
     if (!el || typeof el !== 'object') return el;
     if (Array.isArray(el)) return el.map(renderComponent);
@@ -142,9 +148,15 @@ function activate(lang, now = Date.now()) {
     }) };
   }
   return {
-    slots, locales, calls, models, timers, events, docEvents,
+    slots, locales, calls, models, timers, events, docEvents, stockCalls,
     now: () => now,
     setBadgeMode(mode) { badgeMode = mode; },
+    setQuotaMode(mode) { quotaMode = mode; },
+    attachRemote(service) {
+      let unmount;
+      mountRemote({ get: () => service, effect(factory) { unmount = factory(); } });
+      return unmount;
+    },
     setVisibility(state) {
       document.visibilityState = state;
       docEvents.get('visibilitychange')?.();
@@ -170,16 +182,16 @@ function activate(lang, now = Date.now()) {
       return dock.view({ ...props, useAgyDockModel: select => select(props.hooks.agyDockModel.getSnapshot()) });
     },
     renderBadge(dock) {
-      return this.render(({ t, agyT }) => ({ ...dock, props: { ...dock.props, t, agyT } }));
+      return this.render(({ t, agyT }) => dock && ({ ...dock, props: { ...dock.props, t, agyT } }), true);
     },
-    render(view) {
+    render(view, useDictionaries = false) {
       hooks = view ? dockHooks : pageHooks;
       stateIndex = refIndex = effectIndex = callbackIndex = 0;
       effects.length = 0;
       renderStarted = true;
-      const dictionary = locales.get(endpoint)?.[lang];
-      const agyT = (key, args) => (dictionary?.[key] ?? key).replace(/\{(\w+)\}/g, (_, name) => args?.[name]);
-      const tree = renderComponent(view ? view({ t: key => key, agyT }) : entry.view({ ...injected, t: key => key, agyT }));
+      const agyT = (key, args) => copy(endpoint, key, args);
+      const t = useDictionaries ? (key, args) => copy('settings.subscriptions', key, args) : key => key;
+      const tree = renderComponent(view ? view({ t, agyT }) : entry.view({ ...injected, t, agyT }));
       if (hooks.mounted) commitEffects(hooks);
       return tree;
     },
@@ -316,6 +328,142 @@ test('failed automatic checks cool down, manual refresh can retry, and remote se
   assert.equal(quotaCalls(f).length, 2, 'success resets the retry timer');
   f.models.set('dsh-peer:["host-1","session","s1"]', selected());
   assert.equal(f.dock('dsh-peer:["host-1","session","s1"]'), null);
+  f.models.set('dsh-peer:["host-1","session","s1"]', selected('codex'));
+  assert.equal(f.dock('dsh-peer:["host-1","session","s1"]'), null);
+});
+
+const peer = (id, host = 'laptop') => `dsh-peer:${JSON.stringify([host, 'session', id])}`;
+const remoteFixture = ({ used = 25, google = true, refreshing = false } = {}) => ({
+  schemaVersion: 1, generatedAt: localTime(22, 13, 44), refreshing,
+  antigravity: { status: google ? 'ok' : 'unavailable', busy: refreshing, failed: false, quota: google ? {
+    fetchedAt: localTime(22, 13, 42), credits: { remaining: 128 }, windows: [
+      { group: 'Gemini', label: '5-hour limit', remainingPercent: 80, resetAt: localTime(22, 17, 20) },
+      { group: 'Gemini', label: 'Weekly limit', remainingPercent: 63, resetAt: localTime(28, 15, 50) },
+    ],
+  } : null },
+  subscriptions: { busy: refreshing, providers: ['codex', 'claude', 'grok', 'copilot'].map(provider => ({
+    provider, accounts: Array.from({ length: provider === 'claude' ? 2 : 1 }, (_, i) => ({
+      id: `account-${i + 1}`, label: 'fixture hidden alias@example.invalid', isDefault: i === 0, plan: 'pro',
+      status: provider === 'copilot' ? 'unsupported' : 'ok', loadFailed: false, stale: false, refreshFailed: false,
+      fetchedAt: Date.parse(localTime(22, 13, 42)), retryAt: null,
+      windows: provider === 'copilot' ? [] : [{ kind: 'session', scope: '', usedPercent: used, resetsAt: null, durationMs: 18e6 }],
+    })),
+  })) },
+});
+const nodeText = tree => typeof tree === 'string' ? tree : Array.isArray(tree) ? tree.map(nodeText).join(' ') : nodeText(tree?.children ?? []);
+
+function remoteDockFixture(lang, stockStatus) {
+  const f = activate(lang, Date.parse(localTime(22, 13, 41)), { stockStatus });
+  const requests = [], subscribers = new Set();
+  let name = 'LAPTOP-7OI4OIO0';
+  const service = {
+    ownerOf(id) {
+      const hostId = id.startsWith('dsh-peer:') ? JSON.parse(id.slice(9))[0] : id.startsWith('raw') ? 'laptop' : 'local';
+      return { hostId, isRemote: hostId !== 'local', hostName: hostId === 'laptop' ? name : 'OTHER-PC' };
+    },
+    subscribe(fn) { subscribers.add(fn); return () => subscribers.delete(fn); },
+  };
+  const issue = (action, id, signal, options) => {
+    const { hostId } = service.ownerOf(id);
+    const pending = Promise.withResolvers();
+    requests.push({ action, id, signal, options, resolve(snapshot, hostName) { pending.resolve({ ok: true, hostId, hostName, isRemote: true, snapshot }); },
+      fail(reason, port, hostName) { pending.resolve({ ok: false, hostId, hostName, isRemote: true, reason, port, message: 'private failure stack' }); } });
+    return pending.promise;
+  };
+  service.read = (id, signal) => issue('read', id, signal);
+  service.refresh = (id, options, signal) => issue('refresh', id, signal, options);
+  const detach = f.attachRemote(service);
+  return { ...f, requests, latest: () => requests.at(-1), detach, rename(value) { name = value; for (const fn of subscribers) fn(); } };
+}
+
+test('remote Gemini uses the owning Host, quota windows, G1 credits and manual refresh, never local RPC', async t => {
+  const f = remoteDockFixture('zh');
+  const id = peer('s1');
+  f.models.set(id, selected('antigravity', false));
+  const render = () => f.renderBadge(f.dock(id));
+  assert.ok(dockPill(render()), 'remote Antigravity does not depend on local routability');
+  t.after(f.mount());
+  assert.equal(f.latest().action, 'read');
+  f.latest().resolve(remoteFixture(), 'REMOTE-WORKSTATION');
+  await nextTick();
+  assert.match(dockPill(render()).props['aria-label'], /5h 剩 80% · 每周剩 63% · 剩余 credits: 128/);
+  dockPill(render()).props.onClick();
+  assert.match(nodeText(dockDialog(render())), /归属主机：REMOTE-WORKSTATION/);
+  assert.match(nodeText(dockDialog(render())), /获取时间：2026\/11\/22 13:42:00/);
+  dockRefresh(render()).props.onClick();
+  assert.equal(f.latest().action, 'refresh');
+  assert.deepEqual({ ...f.latest().options }, { scope: 'antigravity' });
+  f.latest().resolve(remoteFixture({ refreshing: true }));
+  await nextTick();
+  f.advance(1500);
+  assert.equal(f.latest().action, 'read');
+  f.latest().fail('port-not-allowed', 48620, 'RENAMED-HOST');
+  await nextTick();
+  const dialog = dockDialog(render());
+  assert.match(nodeText(dialog), /端口 48620 加入 loopback\.ports/);
+  assert.match(nodeText(dialog), /归属主机：RENAMED-HOST/);
+  assert.equal(nodes(dialog).filter(node => node.props?.role === 'status').length, 1);
+  assert.doesNotMatch(nodeText(dialog), /private failure stack/);
+  assert.match(dockPill(render()).props['aria-label'], /63%.*上次结果/);
+  const count = f.requests.length;
+  dockPill(render()).props.onClick();
+  dockPill(render()).props.onClick();
+  assert.equal(f.requests.length, count + 1, 'reopening after a failure rechecks the configured port');
+  assert.equal(f.latest().action, 'read');
+  assert.deepEqual(f.calls, []);
+});
+
+test('remote subscription badges keep recent/hidden and used/remaining modes, including Copilot unsupported', async t => {
+  for (const provider of ['codex', 'claude', 'grok', 'copilot']) {
+    const f = remoteDockFixture('en');
+    const id = 'raw-' + provider;
+    f.models.set(id, selected(provider));
+    const render = () => f.renderBadge(f.dock(id));
+    render();
+    const unmount = f.mount();
+    t.after(unmount);
+    f.latest().resolve(remoteFixture());
+    await nextTick();
+    const names = { codex: 'Codex', claude: 'Claude', grok: 'Grok', copilot: 'Copilot' };
+    assert.match(dockPill(render()).props['aria-label'], new RegExp(names[provider]));
+    dockPill(render()).props.onClick();
+    assert.match(nodeText(dockDialog(render())), /Session host: LAPTOP-7OI4OIO0/);
+    assert.match(nodeText(dockDialog(render())), /Account 1.*Account 2/);
+    assert.doesNotMatch(nodeText(dockDialog(render())), /fixture hidden alias/);
+    assert.match(nodeText(dockDialog(render())), /25% used/i);
+    f.setQuotaMode('remaining');
+    assert.match(nodeText(dockDialog(render())), /75% left|75% remaining/i);
+    if (provider === 'copilot') assert.match(dockPill(render()).props['aria-label'], /not supported|not available|unavailable/i);
+    dockRefresh(render()).props.onClick();
+    assert.deepEqual({ ...f.latest().options }, { scope: 'subscriptions' });
+    f.latest().fail('host-offline');
+    await nextTick();
+    assert.match(nodeText(dockDialog(render())), /remote host is offline/);
+    assert.match(nodeText(dockDialog(render())), /75% left|75% remaining/i);
+    f.models.set(id, selected('deepseek'));
+    assert.match(dockPill(render()).props['aria-label'], new RegExp(names[provider]), 'recent provider remains visible');
+    f.setBadgeMode('hidden');
+    assert.equal(dockPill(render()), undefined);
+    assert.deepEqual(f.calls, []);
+    unmount();
+  }
+});
+
+test('stock global Remote is fail-closed until confirmed; fast 404 restores the unchanged local dock', async () => {
+  let status = { ok: true, value: { mode: 'remote', target: { deviceId: 'laptop', name: 'PC' } } };
+  const f = activate('en', Date.now(), { stockStatus() { if (status) return status; throw new Error('HTTP 404'); } });
+  const id = 'native-without-prefix';
+  f.models.set(id, selected('codex'));
+  assert.equal(f.dock(id), null);
+  await nextTick();
+  assert.equal(f.dock(id).type.name, 'RemoteQuotaDock');
+  assert.equal(f.dock(id).props.service, undefined);
+  assert.deepEqual(f.calls, []);
+  status = undefined;
+  for (const handler of f.events.get('connection/reset')) handler();
+  await nextTick();
+  assert.equal(f.dock(id).type.name, 'SubscriptionUsageBadge');
+  assert.equal(f.dock(peer('s1')), null);
 });
 
 test('visible dock refreshes every ten minutes, pauses in the background and cleans up on hide or route switch', async () => {
