@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
-import { assertModelCategory, defaultNonWritingPreset, isGemini, matchesMode, matchingSelection } from '../src/writing-policy.js';
+import { assertModelCategory, defaultNonWritingPreset, isGemini, isRetiredSelection, matchesMode, matchingSelection } from '../src/writing-policy.js';
 import { WritingController, apply } from '../src/writing-host.js';
 
 const gemini = { provider: 'fixture-gemini-provider', model: 'gemini-4-hydrogen' };
@@ -59,6 +59,22 @@ test('Gemini categories recognize future and per-account IDs without changing na
   }
   assert.equal(matchesMode(gemini, 'writing'), true);
   assert.throws(() => assertModelCategory(codex, 'writing'), /只能选择 Gemini/);
+});
+
+test('official Antigravity Claude is available in ordinary modes only when the local route is enabled', () => {
+  for (const model of ['claude-opus-5-5', 'claude-sonnet-5-5']) {
+    const selection = { provider: 'antigravity', model };
+    assert.equal(isRetiredSelection(selection, true), false);
+    assert.equal(matchesMode(selection, 'standard', true), true);
+    assert.doesNotThrow(() => assertModelCategory(selection, 'standard', true));
+    assert.equal(matchesMode(selection, 'writing', true), false);
+    assert.throws(() => assertModelCategory(selection, 'writing', true), /写作模式只能选择 Gemini/u);
+    assert.equal(isRetiredSelection(selection, false), true);
+    assert.throws(() => assertModelCategory(selection, 'standard', false), /旧 Antigravity 订阅已停用/u);
+  }
+  for (const model of ['gemini-pro-orchestrator-preview', 'gpt-oss-120b-medium', 'claude-opus-', 'claude-haiku-5', '~account:example:claude-opus-5-5']) {
+    assert.equal(isRetiredSelection({ provider: 'antigravity', model }, true), true, model);
+  }
 });
 
 test('writing selects Gemini and nonwriting preserves available non-Gemini preferences', () => {

@@ -42,6 +42,34 @@ function fixture(t) {
   return { host, calls, dispose };
 }
 
+test('local catalog retains three fallback efforts for both Claude families after an incomplete probe', async t => {
+  const ids = ['gemini-4-neon', 'claude-opus-5-5', 'claude-sonnet-5-5'];
+  const attempted = [], effects = [];
+  let adapter, closed = false;
+  const ctx = { on() {}, effect(create) { effects.push(create()); }, llm: { registerAdapter(_providers, value) { adapter = value; } } };
+  mountLocalGoogle(ctx, {}, {
+    async open() {
+      return {
+        get options() { return attempted.length ? undefined : { model: { currentValue: ids[0], options: ids.map(value => ({ value, name: value })) } }; },
+        async prepare({ model }) { attempted.push(model); throw new Error('synthetic fenced config'); },
+        async close() { closed = true; },
+      };
+    },
+    async dispose() {},
+  });
+  t.after(effects.at(-1));
+  const rows = await adapter.listModels();
+  assert.deepEqual(rows.map(({ id }) => id), ids);
+  assert.deepEqual(attempted, ['claude-opus-5-5']);
+  for (const { reasoning } of rows.slice(1)) {
+    assert.deepEqual(reasoning, {
+      efforts: [{ id: 'low', name: 'Low' }, { id: 'medium', name: 'Medium' }, { id: 'high', name: 'High' }],
+      defaultEffort: 'high',
+    });
+  }
+  assert.equal(closed, true);
+});
+
 test('concurrent Host quota callers share the in-flight query; aborting one leaves the survivor', async t => {
   const { host, calls } = fixture(t);
   const first = new AbortController(), second = new AbortController();

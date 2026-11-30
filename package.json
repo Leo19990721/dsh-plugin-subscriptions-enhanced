@@ -1,9 +1,9 @@
 {
   "name": "dsh-subscriptions-enhanced",
-  "version": "0.4.21",
+  "version": "0.4.22",
   "private": true,
   "type": "module",
-  "description": "Manage DSH subscriptions and work with Gemini through the local official Antigravity CLI.",
+  "description": "Manage DSH subscriptions and use Gemini and Claude through the local official Antigravity CLI.",
   "license": "MIT",
   "repository": { "type": "git", "url": "git+https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced.git" },
   "homepage": "https://github.com/Leo19990721/dsh-plugin-subscriptions-enhanced#readme",

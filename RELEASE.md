@@ -1,5 +1,10 @@
 # Subscriptions Enhanced
 
+## 0.4.22
+
+- 普通模式可选择本机官方 Antigravity ACP 目录提供的 Claude Opus 和 Claude Sonnet。当前两款 5.5 的思考档位为 Low、Medium、High，默认 High；写作模式仍只使用 Gemini。
+- `subscription_quota_status` 同步返回这两类 Claude 的公开 Antigravity 路由，继续过滤非公开标签。远程会话额度接口维持原样。
+
 ## 0.4.21
 
 - 远程会话的输入框显示归属主机的订阅额度，面板提供主机名、读取时间和手动刷新；离线时保留并标注最近一次成功读到的快照。支持 Antigravity、Codex、Claude 和 Grok 用量，Copilot 仅显示已连接的匿名账号。

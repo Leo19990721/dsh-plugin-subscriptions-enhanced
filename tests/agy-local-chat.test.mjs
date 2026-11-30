@@ -10,7 +10,7 @@ import { agyLocalPermission, mountLocalGoogle } from '../src/agy-local-host.js';
 import { openAgyMcp } from '../src/agy-local-mcp.js';
 import { Config } from '../lib/index.js';
 import { apply as applyGoogle } from '../lib/agy-local-plugin.js';
-import * as writing from '../src/writing-host.js';
+import * as writing from '../lib/writing-host.js';
 import { createTurnHost, ORDINARY_SELECTION } from './fixtures/agy-turn-host.mjs';
 
 const selection = { provider: 'antigravity', model: 'gemini-3-flash' };
@@ -47,7 +47,7 @@ async function fixture(t, options) {
         async writeBinding(id, row) { bindings.set(id, row); },
         async dispose() { await Promise.all([...sessions].map(session => session.close())); },
       };
-      if (rawConfig !== undefined) applyGoogle(scope, Config(rawConfig).google, () => runtime);
+      if (rawConfig !== undefined) applyGoogle(scope, { ...Config(rawConfig).google, dataDir: root }, () => runtime);
       else google = mountLocalGoogle(scope, {}, runtime);
     },
   });
@@ -647,6 +647,73 @@ test('native model catalog advertises exact ACP efforts; a stored xhigh downgrad
   const wire = h.acpCalls.filter(row => row.params?.sessionId === calls(h)[0].params.sessionId);
   assert.deepEqual(wire.filter(row => row.method === 'session/set_config_option').map(row => row.params.value), ['xhigh', flash.model, 'high']);
   assert.equal(calls(h).length, 2);
+});
+
+const opus = { provider: 'antigravity', model: 'claude-opus-5-5' };
+const sonnet = { provider: 'antigravity', model: 'claude-sonnet-5-5' };
+const claudeModels = [{ value: opus.model, name: 'Claude Opus 5.5' }, { value: sonnet.model, name: 'Claude Sonnet 5.5' }];
+const excludedModels = ['gemini-pro-orchestrator', 'gemini-pro-orchestrator-preview', 'gpt-oss-120b-medium', 'claude-haiku-5', 'claude-opus-', 'gemini--unrecognized', 'another-model'];
+const levels = (...ids) => ids.map(value => ({ value, name: value[0].toUpperCase() + value.slice(1) }));
+const mixedCatalog = () => ({ rawConfig: { google: { mcp: [] } }, acpConfig: [
+  { type: 'select', id: 'model', category: 'model', name: 'Model', currentValue: selection.model,
+    options: [{ value: selection.model, name: 'Gemini 3 Flash' }, ...claudeModels, ...excludedModels.map(value => ({ value, name: value }))] },
+  { type: 'select', id: 'thought_level', category: 'thought_level', name: 'Thinking', currentValue: 'low', options: levels('low', 'high') },
+], apis: { onConfig(config, changed) {
+  if (changed.category === 'model' && claudeModels.some(row => row.value === changed.currentValue)) {
+    config[1].currentValue = 'high';
+    config[1].options = levels('low', 'medium', 'high');
+  }
+} } });
+const turnWire = (h, sessionId) => h.acpCalls.filter(row => row.params?.sessionId === sessionId)
+  .filter(row => ['session/set_config_option', 'session/prompt'].includes(row.method));
+
+test('installed Antigravity catalog, standard Claude selection and thought-level streaming', async t => {
+  const h = await fixture(t, mixedCatalog());
+  const id = await h.create();
+  const google = ok(await h.post('session', 'modelCatalog', {})).groups.find(row => row.id === 'antigravity');
+  assert.deepEqual(google.models.map(({ id, name }) => [id, name]).sort(),
+    [[opus.model, 'Claude Opus 5.5'], [sonnet.model, 'Claude Sonnet 5.5'], [selection.model, 'Gemini 3 Flash']]);
+  for (const { value } of claudeModels) {
+    assert.deepEqual(google.models.find(row => row.id === value).reasoning, {
+      efforts: levels('low', 'medium', 'high').map(({ value, name }) => ({ id: value, name })), defaultEffort: 'high',
+    });
+  }
+  assert.deepEqual(h.acpCalls.filter(row => row.method === 'session/set_config_option').map(row => row.params.value), [opus.model, sonnet.model]);
+  assert.equal(calls(h).length, 0, 'catalog capability probes do not send a prompt');
+  const writingId = await h.create({ agentPreset: 'writing' });
+  assert.equal(h.agent(writingId).model.current().model, selection.model);
+  const rejected = await h.select(writingId, opus);
+  assert.equal(rejected.ok, false);
+  assert.match(rejected.error.message, /写作模式只能选择 Gemini/u);
+
+  const chosen = { ...opus, reasoningEffort: 'medium' };
+  assert.deepEqual(ok(await h.select(id, chosen)), { selected: chosen });
+  ok(await h.prompt(id, 'Synthetic Claude prompt'));
+  await h.idle(id);
+  assert.deepEqual(end(h, id), { kind: 'completed' });
+  const [turn] = calls(h);
+  assert.equal(calls(h).length, 1);
+  assert.deepEqual(turnWire(h, turn.params.sessionId).map(row => [row.method, row.params.configId, row.params.value]), [
+    ['session/set_config_option', 'model', opus.model], ['session/set_config_option', 'thought_level', 'medium'], ['session/prompt', undefined, undefined],
+  ]);
+  assert.deepEqual(turn.params.prompt, [{ type: 'text', text: 'Synthetic Claude prompt' }]);
+  const reply = h.events(id).findLast(event => event.type === 'assistant/message').data.message;
+  assert.equal(reply.source.provider, 'antigravity');
+  assert.equal(reply.source.model, opus.model);
+  assert.deepEqual(reply.content, [{ type: 'text', text: '合成 Antigravity 回复' }]);
+});
+
+test('installed Claude auxiliary stream selects the model before reading its thought levels', async t => {
+  const h = await fixture(t, mixedCatalog());
+  const sessionId = await h.create();
+  const chunks = await Array.fromAsync(h.ctx.llm.stream({ ...sonnet, sessionId, purpose: 'session-title', reasoningEffort: 'medium',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'Synthetic title input' }] }],
+  }));
+  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  const [turn] = calls(h);
+  assert.equal(calls(h).length, 1);
+  assert.deepEqual(turnWire(h, turn.params.sessionId).filter(row => row.method === 'session/set_config_option')
+    .map(row => [row.params.configId, row.params.value]), [['model', sonnet.model], ['thought_level', 'medium']]);
 });
 
 test('writing mode passes a Chinese writing persona only to its local Gemini session', async t => {

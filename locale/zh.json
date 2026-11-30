@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Subscriptions Enhanced",
-    "description": "在原来的聊天里选 Gemini，用本机官方 Antigravity CLI 处理工作区文件、图片和附件，重启后还能接着聊。原有订阅账号设置保留。"
+    "description": "在原来的聊天里选 Gemini 或 Claude，用本机官方 Antigravity CLI 处理工作区文件、图片和附件，重启后还能接着聊。原有订阅账号设置保留。"
   }
 }

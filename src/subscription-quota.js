@@ -79,7 +79,7 @@ export function summarizePoolQuota(samples, now) {
 // Account aliases and arbitrary configured tier names are not public model IDs.
 // Accept only the provider's ordinary model naming families, never free-form labels.
 const PUBLIC_MODEL = {
-  antigravity: /^gemini-\d/u,
+  antigravity: /^(?:gemini-\d|claude-(?:opus|sonnet)-\d)/u,
   codex: /^(?:gpt-\d|o\d)/u,
   claude: /^claude-(?:opus|sonnet|haiku|fable)-\d/u,
   grok: /^grok-(?:\d|code-|imagine-)/u,

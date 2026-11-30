@@ -1,6 +1,6 @@
 {
   "meta": {
     "title": "Subscriptions Enhanced",
-    "description": "Use Gemini in the usual DSH chat with workspace files, attachments, and conversation resume via the local official Antigravity CLI. Keep your existing subscription accounts."
+    "description": "Use Gemini or Claude in the usual DSH chat with workspace files, attachments, and conversation resume via the local official Antigravity CLI. Keep your existing subscription accounts."
   }
 }

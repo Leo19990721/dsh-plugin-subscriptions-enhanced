@@ -292,8 +292,8 @@ test('the release archive preserves stock Client behavior and restores the upstr
   const client = f.ctx.clientModules.clientPath(NAME);
   assert.ok(client && inside(packageDir, client));
   const copy = await readFile(client, 'utf8');
-  assert.ok(copy.includes('在聊天模型菜单中选择 Google Antigravity'), 'the packaged Client keeps the Chinese Gemini menu help');
-  assert.ok(copy.includes('Gemini model under Google Antigravity in the chat model menu'), 'the packaged Client keeps the English Gemini menu help');
+  assert.ok(copy.includes('在聊天模型菜单中选择 Google Antigravity 下的模型'), 'the packaged Client keeps the Chinese model menu help');
+  assert.ok(copy.includes('a model under Google Antigravity in the chat model menu'), 'the packaged Client keeps the English model menu help');
   await assertEnabled();
   assert.equal((await post({ action: 'inspect' })).response.status, 200);
   assert.equal((await post({ action: 'login' })).response.status, 200, 'the setup endpoint exists in the current release');

@@ -2,6 +2,7 @@
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { isLocalAgyModel } from '../src/agy-identity.js';
 import { createLocalAgy } from '../src/agy-local-runtime.js';
 
 const dataDir = await mkdtemp(join(tmpdir(), 'dsh-agy-efforts-'));
@@ -9,7 +10,7 @@ const runtime = createLocalAgy({ dataDir });
 try {
   const signal = AbortSignal.timeout(60_000);
   let session = await runtime.open(signal);
-  const models = session.options.model.options.filter(({ value }) => /^gemini-(?!pro-orchestrator)/u.test(value));
+  const models = session.options.model.options.filter(({ value }) => isLocalAgyModel(value));
   console.log(JSON.stringify({ models: models.map(({ value }) => value) }));
   for (const { value } of models) {
     try {

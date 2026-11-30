@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readdir, realpath, rmdir, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
+import { isLocalAgyModel } from '../src/agy-identity.js';
 import { createAgySubscriptionCli } from '../src/agy-subscription-cli.js';
 
 // Explicit owner-authorized preflight. No authentication request, model prompt,
@@ -17,8 +18,7 @@ const cli = createAgySubscriptionCli({ root, executable, loopbackProxy });
 let cleanup = false;
 try {
   const snapshot = await cli.probe(AbortSignal.timeout(45_000));
-  const clean = value => /^gemini-[a-z0-9.-]{1,60}$/u.test(value);
-  const modelIds = snapshot.model.options.map(model => model.value).filter(clean);
+  const modelIds = snapshot.model.options.map(model => model.value).filter(value => value.length <= 67 && isLocalAgyModel(value));
   console.log(JSON.stringify({ status: 'catalog', modelIds, promptSent: false, signInStarted: false }));
 } catch (error) {
   const known = new Set([-32000, 'unsafe-storage', 'missing-cli', 'unsupported-cli',

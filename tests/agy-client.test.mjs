@@ -413,6 +413,28 @@ test('remote Gemini uses the owning Host, quota windows, G1 credits and manual r
   assert.deepEqual(f.calls, []);
 });
 
+test('remote Antigravity Claude uses the Google quota snapshot, not a Claude subscription or local RPC', async t => {
+  const f = remoteDockFixture('en');
+  const id = peer('claude');
+  f.models.set(id, { current: { provider: 'antigravity', model: 'claude-sonnet-5-5' }, routable: false });
+  const render = () => f.renderBadge(f.dock(id));
+  render();
+  t.after(f.mount());
+  assert.equal(f.latest().id, id);
+  const snapshot = remoteFixture();
+  snapshot.antigravity.quota.windows.push({ group: 'Claude and GPT models', label: 'Weekly limit', remainingPercent: 37, resetAt: localTime(28, 15, 50) });
+  f.latest().resolve(snapshot, 'REMOTE-WORKSTATION');
+  await nextTick();
+  dockPill(render()).props.onClick();
+  const dialog = dockDialog(render());
+  assert.match(nodeText(dialog), /Session host: REMOTE-WORKSTATION/);
+  assert.ok(nodes(dialog).some(row => row.props?.['aria-label'] === 'Claude / GPT models'
+    && nodes(row).some(child => child.props?.['aria-valuenow'] === 37)));
+  dockRefresh(render()).props.onClick();
+  assert.deepEqual({ ...f.latest().options }, { scope: 'antigravity' });
+  assert.deepEqual(f.calls, []);
+});
+
 test('remote subscription badges keep recent/hidden and used/remaining modes, including Copilot unsupported', async t => {
   for (const provider of ['codex', 'claude', 'grok', 'copilot']) {
     const f = remoteDockFixture('en');

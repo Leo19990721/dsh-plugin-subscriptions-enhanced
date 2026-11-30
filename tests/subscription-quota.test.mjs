@@ -41,6 +41,18 @@ test('quota v1 rebuilds public fields and normalizes dates, group names and perc
   assert.equal(quota.peek('codex', NOW).providers[0].windows[0].group, 'opus');
 });
 
+test('Antigravity public routes include official Claude IDs but never aliases, sensitive labels or other families', () => {
+  const quota = createSubscriptionQuota({ googleRoutes: () => [
+    'claude-opus-5-5', 'claude-sonnet-5-5', 'claude-opus-5-5', 'gemini-4-argon',
+    'claude-opus-preview', 'claude-opus-5-5@example.invalid', 'claude-sonnet-5-5-private-token',
+    'claude-opus-5-5-account', 'claude-opus-5-5-cookie', 'claude-sonnet-5-5-secret',
+    'claude-opus-5-5-sk-fixture', '~account:fixture:claude-sonnet-5-5', 'Claude Opus 5.5',
+    'claude-haiku-5', 'gpt-oss-120b-medium', 'gemini-pro-orchestrator-preview',
+  ] });
+  assert.deepEqual(quota.peek('antigravity', NOW).providers[0].publicRoutes,
+    ['claude-opus-5-5', 'claude-sonnet-5-5', 'gemini-4-argon']);
+});
+
 test('pool peek prefers fresh samples, uses the lowest remaining window, and distinguishes stale and unavailable', () => {
   const sample = (usedPercent, expired = false, plan = 'plus') => ({
     at: NOW - usedPercent, expired,
