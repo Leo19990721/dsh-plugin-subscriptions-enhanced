@@ -242,7 +242,7 @@ export class AgyAcpClient {
     const operation = Promise.resolve().then(() => {
       if (this.#state !== 'ready') throw this.#unavailable();
       return this.#sendRequest('authenticate', { methodId }, AUTHENTICATION_TIMEOUT_MS, false,
-        undefined, noop, undefined, true);
+        { beforeWrite: noop, authenticating: true });
     });
     const authentication = operation.then(() => undefined).finally(() => {
       if (this.#authenticationPromise === authentication) this.#authenticationPromise = undefined;
@@ -264,7 +264,7 @@ export class AgyAcpClient {
     const operation = Promise.resolve().then(() => {
       if (this.#state !== 'ready') throw this.#unavailable();
       return this.#sendRequest('logout', {}, this.#timeoutMs, false,
-        undefined, noop, undefined, true);
+        { beforeWrite: noop, authenticating: true });
     });
     const req = operation.then(() => undefined).finally(() => {
       if (this.#logoutPromise === req) this.#logoutPromise = undefined;
@@ -275,6 +275,10 @@ export class AgyAcpClient {
 
   /**
    * Send a JSON-RPC request after start. A timeout fences the connection.
+   * With idle: true (session/prompt only), session updates and peer requests
+   * renew the timeout after dispatch; pending permissions pause it. The
+   * synchronous onWriteStarted hook then receives setBusy(boolean) for local
+   * work outside ACP, such as the current turn's MCP calls.
    * beforeWrite() is an optional synchronous guard run only when this frame
    * reaches stdin. A throw or thenable prevents the write and fences the pipe.
    * onWriteStarted() marks the write attempt synchronously after the last
@@ -285,13 +289,14 @@ export class AgyAcpClient {
   async request(method, params, options = {}) {
     if (this.#state !== 'ready') throw this.#unavailable();
     checkMethod(method);
-    let timeoutMs, onResponse, beforeWrite, onWriteStarted;
-    try { ({ timeoutMs = this.#timeoutMs, onResponse, beforeWrite, onWriteStarted } = options); }
+    let timeoutMs, idle, onResponse, beforeWrite, onWriteStarted;
+    try { ({ timeoutMs = this.#timeoutMs, idle = false, onResponse, beforeWrite, onWriteStarted } = options); }
     catch { throw new AgyAcpError(C.INVALID_ARGUMENT); }
-    if (!validTimeout(timeoutMs) || [onResponse, beforeWrite, onWriteStarted].some(fn => fn !== undefined && typeof fn !== 'function')) {
+    if (!validTimeout(timeoutMs) || typeof idle !== 'boolean' || (idle && method !== 'session/prompt')
+      || [onResponse, beforeWrite, onWriteStarted].some(fn => fn !== undefined && typeof fn !== 'function')) {
       throw new AgyAcpError(C.INVALID_ARGUMENT);
     }
-    return this.#sendRequest(method, params, timeoutMs, false, onResponse, beforeWrite, onWriteStarted);
+    return this.#sendRequest(method, params, timeoutMs, false, { idle, onResponse, beforeWrite, onWriteStarted });
   }
 
   /** Queue a notification and resolve after its bytes have been written in order. */
@@ -369,7 +374,7 @@ export class AgyAcpClient {
     return Buffer.from(`${line}\n`);
   }
 
-  #sendRequest(method, params, timeoutMs, initializing, onResponse, beforeWrite, onWriteStarted, authenticating = false) {
+  #sendRequest(method, params, timeoutMs, initializing, { idle, onResponse, beforeWrite, onWriteStarted, authenticating = false } = {}) {
     if (this.#pending.size >= MAX_PENDING || !Number.isSafeInteger(this.#nextId)) {
       const error = new AgyAcpError(C.LIMIT_EXCEEDED);
       this.#fail(error);
@@ -378,17 +383,23 @@ export class AgyAcpClient {
     const id = this.#nextId++;
     const bytes = this.#frame({ jsonrpc: '2.0', id, method, params }, !initializing);
     if (this.#state !== (initializing ? 'starting' : 'ready')) throw this.#unavailable();
+    const sessionId = idle ? JSON.parse(bytes).params?.sessionId : undefined;
+    if (idle && !nonempty(sessionId)) throw new AgyAcpError(C.INVALID_ARGUMENT);
     return new Promise((resolve, reject) => {
-      const deadline = performance.now() + timeoutMs;
-      const timer = expireAt(deadline, () => this.#fail(new AgyAcpError(C.TIMEOUT)));
-      const pending = { resolve, reject, initializing, authenticating, deadline, timer, onResponse, sent: false };
+      const pending = { id, resolve, reject, initializing, authenticating, timeoutMs, sessionId, onResponse, sent: false, permissions: 0 };
       this.#pending.set(id, pending);
-      this.#requestDeadline = Math.min(this.#requestDeadline, deadline);
+      this.#setDeadline(pending, performance.now() + timeoutMs);
+      const setBusy = busy => {
+        if (pending.busy === busy || !this.#livePrompt(pending) || this.#deadlinePassed()) return;
+        pending.busy = busy;
+        this.#renewPrompt(pending);
+      };
       try {
         // I/O errors fence this connection and reject every pending request.
         void this.#queue(bytes, () => {
-          onWriteStarted?.();
           pending.sent = true;
+          if (idle) { this.#renewPrompt(pending); onWriteStarted?.(setBusy); }
+          else onWriteStarted?.();
         }, beforeWrite).catch(noop);
       } catch (error) {
         this.#forget(id, pending);
@@ -397,13 +408,42 @@ export class AgyAcpClient {
     });
   }
 
+  #recalculateDeadline() {
+    this.#requestDeadline = Infinity;
+    for (const other of this.#pending.values()) this.#requestDeadline = Math.min(this.#requestDeadline, other.deadline);
+  }
+
+  #setDeadline(pending, deadline) {
+    if (pending.deadline === deadline) return;
+    clearTimeout(pending.timer);
+    const previous = pending.deadline;
+    pending.deadline = deadline;
+    pending.timer = deadline === Infinity ? undefined : expireAt(deadline, () => this.#fail(new AgyAcpError(C.TIMEOUT)));
+    if (previous === this.#requestDeadline && deadline > previous) this.#recalculateDeadline();
+    else this.#requestDeadline = Math.min(this.#requestDeadline, deadline);
+  }
+
+  #livePrompt(pending) {
+    return pending.sessionId !== undefined && pending.sent && !pending.responding && this.#pending.get(pending.id) === pending;
+  }
+
+  #renewPrompt(pending) {
+    this.#setDeadline(pending, pending.busy || pending.permissions ? Infinity : performance.now() + pending.timeoutMs);
+  }
+
+  #sessionPrompts(params) {
+    const prompts = [];
+    if (!nonempty(params?.sessionId)) return prompts;
+    for (const pending of this.#pending.values()) {
+      if (pending.sessionId === params.sessionId && this.#livePrompt(pending)) prompts.push(pending);
+    }
+    return prompts;
+  }
+
   #forget(id, pending) {
     clearTimeout(pending.timer);
     this.#pending.delete(id);
-    if (pending.deadline === this.#requestDeadline) {
-      this.#requestDeadline = Infinity;
-      for (const other of this.#pending.values()) this.#requestDeadline = Math.min(this.#requestDeadline, other.deadline);
-    }
+    if (pending.deadline === this.#requestDeadline) this.#recalculateDeadline();
   }
 
   #deadlinePassed() {
@@ -563,6 +603,7 @@ export class AgyAcpClient {
 
   #update(params) {
     if (!record(params)) return this.#fail(new AgyAcpError(C.PROTOCOL));
+    for (const pending of this.#sessionPrompts(params)) this.#renewPrompt(pending);
     try {
       const result = this.#onUpdate?.(params);
       if (typeof result?.then === 'function') {
@@ -577,11 +618,17 @@ export class AgyAcpClient {
   #peerRequest({ id, method, params }) {
     if (this.#peerIds.has(id)) return this.#fail(new AgyAcpError(C.PROTOCOL));
     if (this.#peerIds.size >= MAX_PEER_REQUESTS) return this.#fail(new AgyAcpError(C.LIMIT_EXCEEDED));
-    const token = {};
+    const waitsForDecision = method === 'session/request_permission' && this.#state === 'ready' && this.#onPermission && record(params);
+    const prompts = this.#sessionPrompts(params);
+    for (const pending of prompts) {
+      if (waitsForDecision) pending.permissions++;
+      this.#renewPrompt(pending);
+    }
+    const token = waitsForDecision ? { prompts } : {};
     this.#peerIds.set(id, token);
     if (method !== 'session/request_permission') {
       this.#peerReply(id, token, { error: METHOD_NOT_FOUND });
-    } else if (this.#state === 'ready' && this.#onPermission && record(params)) {
+    } else if (waitsForDecision) {
       void this.#permission(id, token, params);
     } else {
       this.#peerReply(id, token, { result: CANCELLED });
@@ -607,7 +654,13 @@ export class AgyAcpClient {
     if (!this.#reading() || this.#peerIds.get(id) !== token) return;
     try {
       const bytes = this.#frame({ jsonrpc: '2.0', id, ...payload });
-      void this.#queue(bytes, () => { this.#peerIds.delete(id); }).catch(noop);
+      void this.#queue(bytes, () => {
+        this.#peerIds.delete(id);
+        for (const pending of token.prompts ?? []) {
+          pending.permissions--;
+          if (this.#livePrompt(pending)) this.#renewPrompt(pending);
+        }
+      }).catch(noop);
     } catch {
       this.#fail(new AgyAcpError(C.IO));
     }

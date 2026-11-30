@@ -1,3 +1,5 @@
+import { AgyAcpError, AgyAcpErrorCode as ACP } from './agy-acp-client.js';
+
 const MAX_CONFIG_OPTIONS = 32;
 const MAX_GROUPS = 32;
 const MAX_VALUES = 256;
@@ -105,9 +107,10 @@ async function setOption({ sessionId, send, signal }, configId, value) {
   try {
     reply = await send({ sessionId, configId, value });
     next = record(reply) ? parseAgyTurnOptions(own(reply, 'configOptions')) : undefined;
-  } catch {
-    // A rejected callback can carry raw server data, paths, or abort reasons.
-    // The request may already have applied; never retry it here.
+  } catch (error) {
+    // Preserve only known local transport faults. Remote/configuration errors
+    // may carry raw data and the setter may already have applied; never retry.
+    if (error instanceof AgyAcpError && error.code !== ACP.RPC_ERROR) throw error;
     throw fail('config-unconfirmed');
   }
   checkAbort(signal);

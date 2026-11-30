@@ -320,18 +320,20 @@ test('real cwd, stable home and official ID survive CLI upgrade and policy chang
   const settings = () => readFile(join(home, '.gemini', 'antigravity-cli', 'settings.json'), 'utf8').then(JSON.parse);
   assert.equal(spawns[0].cwd, root);
   assert.equal(spawns[0].permissionMode, 'full');
+  assert.equal(spawns[0].timeoutMs, 60_000);
   assert.deepEqual(await settings(), { useG1Credits: false, agentMode: '', toolPermission: 'always-proceed',
     allowNonWorkspaceAccess: true, enableTerminalSandbox: false });
   const rules = () => readFile(join(home, '.gemini', 'GEMINI.md'), 'utf8');
   await runtime.dispose();
   assert.equal(await rules(), '## Global instructions (AGENTS.md)\n\n# Synthetic local rules\n\n合成写作人设');
 
-  runtime = createLocalAgy({ dataDir, agentsFile }, dependencies);
+  runtime = createLocalAgy({ dataDir, agentsFile }, { ...dependencies, timeoutMs: 17 });
   assert.deepEqual(await runtime.readBinding(id), binding);
   const reopened = await runtime.open(signal, { id, cwd: root, mode: 'read-only', officialId });
   assert.equal(reopened.id, officialId);
   assert.equal(spawns[1].env.HOME, home);
   assert.equal(spawns[1].permissionMode, 'sandbox');
+  assert.equal(spawns[1].timeoutMs, 17);
   assert.equal(await rules(), '## Global instructions (AGENTS.md)\n\n# Synthetic local rules', 'ordinary mode removes persona while preserving global rules');
   const deny = ['command(*)', 'unsandboxed(*)', 'execute_url(*)'];
   assert.deepEqual(await settings(), { useG1Credits: false, agentMode: '', toolPermission: 'request-review',

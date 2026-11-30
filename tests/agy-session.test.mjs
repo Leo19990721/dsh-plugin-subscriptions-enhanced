@@ -27,7 +27,7 @@ function fixture({ timeLimits, customize, agentCapabilities = capabilities } = {
     events = hooks;
     return {
       async start() { return { agentCapabilities }; },
-      async request(method, params) {
+      async request(method, params, options) {
         sent.push([method, params]);
         const fallback = () => {
           if (method === 'session/list') return { sessions: [{ sessionId: id, cwd, title: '试验\u202e标题' }, { sessionId: '', cwd }] };
@@ -37,7 +37,7 @@ function fixture({ timeLimits, customize, agentCapabilities = capabilities } = {
           if (method === 'session/close') return {};
           assert.fail(`Unexpected method: ${method}`);
         };
-        return customize ? customize(method, params, hooks, fallback) : fallback();
+        return customize ? customize(method, params, hooks, fallback, options) : fallback();
       },
       async notify(method, params) { sent.push([method, params]); },
       async close() {
@@ -249,6 +249,34 @@ test('shutdown, deadline and repeated send do not invent a cancelled terminal or
     assert.equal(f.sent.filter(([method]) => method === 'session/prompt').length, 1);
     assert.deepEqual(f.sent.at(-1), ['close-transport']);
   } finally { clearTimeout(keepAlive); await f.session.close(); }
+});
+
+test('default cold open allows 90 seconds while an explicit override still wins', async () => {
+  for (const [timeLimits, timeoutMs] of [[undefined, 90_000], [{ open: 75 }, 75]]) {
+    const f = fixture({ timeLimits, customize(method, _params, _hooks, fallback, options) {
+      if (method === 'session/load') assert.equal(options.timeoutMs, timeoutMs);
+      return fallback();
+    } });
+    try { await f.session.open(id); }
+    finally { await f.session.close(); }
+  }
+});
+
+test('a long UTF-8 turn can use 32 MiB and reports the exact reason on overflow', async () => {
+  const f = fixture({ timeLimits: { cancel: 25 } });
+  try {
+    await f.session.open();
+    const { turn, fragments } = start(f);
+    const chunk = '🚀'.repeat(1024 * 1024);
+    for (let i = 0; i < 8; i++) f.delta(chunk);
+    assert.equal(fragments.length, 8);
+    f.delta('超限');
+    assert.equal(fragments.length, 8);
+    assert.deepEqual(f.sent.at(-1), ['session/cancel', { sessionId: id }]);
+    f.terminal.resolve({ stopReason: 'cancelled' });
+    await assert.rejects(turn, code('turn-too-large'));
+    assert.equal(f.session.usable, false);
+  } finally { await f.session.close(); }
 });
 
 test('CLI environment is a narrow allowlist and rejects relative directories', () => {

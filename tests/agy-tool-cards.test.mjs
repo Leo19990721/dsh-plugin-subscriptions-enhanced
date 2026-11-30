@@ -47,6 +47,27 @@ test('tool progress emits one durable identity, never repeats it in reasoning, a
   assert.match(agyProgress(0, { displayTool: () => false }).push(call('x', { status: 'failed', title: '<script>' })).at(-1).text, /工具失败：\\<script\\>/);
 });
 
+test('tool cards keep new entries and retain an older running identity after 1,000 calls', () => {
+  let latest;
+  const p = agyProgress(0, { displayTool(id, row, continuing) { latest = { id, row, continuing }; return true; } });
+  p.push(call('still-running', { status: 'in_progress', title: 'old running tool' }));
+  for (let i = 0; i < 1005; i++) p.push(call(`completed-${i}`, { status: 'completed' }));
+  p.push(call('new-tool', { status: 'in_progress', title: 'new active tool' }));
+  assert.equal(latest.id, 'new-tool');
+  assert.match(p.receipt(), /已完成 998 项，结果未确认 2 项/);
+  p.push(call('still-running', { status: 'completed' }));
+  assert.equal(latest.row.title, 'old running tool');
+  assert.equal(latest.continuing, true);
+});
+
+test('a saturated tool table retains the newest running entry when no completed entry can be evicted', () => {
+  let latest;
+  const p = agyProgress(0, { displayTool(id) { latest = id; return true; } });
+  for (let i = 0; i <= 1000; i++) p.push(call(`running-${i}`, { status: 'in_progress' }));
+  assert.equal(latest, 'running-1000');
+  assert.match(p.receipt(), /结果未确认 1000 项/);
+});
+
 test('on-demand calls retain the original tool identity without logging their argument string', () => {
   const rawInput = { name: 'mcp__playwright__browser_snapshot', arguments_json: '{"secret":"do not retain"}' };
   const snapshot = summarizeAgyTool({ toolCallId: 'x', title: 'Run mcp_dsh_tool_call', name: 'mcp_dsh_tool_call', kind: 'other', rawInput });

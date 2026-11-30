@@ -118,7 +118,7 @@ async function actualDirectory(cwd) {
 /** Each DSH conversation owns a stable CLI home, separate from the standalone agy settings. */
 export function createLocalAgy({ executable, proxy, dataDir, agentsFile } = {}, {
   verify = verifiedAgyExecutable, makeTransport = options => new AgyAcpClient(options), resolveProxy = agyProxyEnv,
-  printQuota = runPrint, parentEnv = process.env, logger,
+  printQuota = runPrint, parentEnv = process.env, logger, timeoutMs = 60_000, timeLimits,
 } = {}) {
   const inherited = key => {
     const name = Object.keys(parentEnv).find(name => name.toUpperCase() === key);
@@ -262,8 +262,8 @@ export function createLocalAgy({ executable, proxy, dataDir, agentsFile } = {}, 
     if (disposed) throw fault('closed');
 
     const session = createAgyTurnSession({ cwd, mcpServers, onPermission, onBackgroundUpdate, onBackgroundPermission, onDisconnect, captureHistory: false,
-      ignoreUnchangedConfigNotices: true, ...(catalog ? { configTimeoutMs: 2_000 } : {}), makeClient(hooks) {
-      const transport = makeTransport({ ...hooks, executable: binary, cwd, env, timeoutMs: 25_000,
+      timeLimits, ignoreUnchangedConfigNotices: true, ...(catalog ? { configTimeoutMs: 2_000 } : {}), makeClient(hooks) {
+      const transport = makeTransport({ ...hooks, executable: binary, cwd, env, timeoutMs,
         permissionMode: !ephemeral && (mode === 'full' || mode === 'review') ? mode : 'sandbox', allowMcpServers: mcpServers.length > 0,
         maxFrameBytes: LOCAL_FRAME_BYTES,
       });
@@ -317,7 +317,7 @@ export function createLocalAgy({ executable, proxy, dataDir, agentsFile } = {}, 
     if (disposed) throw fault('closed');
 
     const transport = makeTransport({
-      executable: binary, cwd, env, timeoutMs: 25_000,
+      executable: binary, cwd, env, timeoutMs,
       permissionMode: 'sandbox', allowAuthentication: true, allowMcpServers: false,
       maxFrameBytes: LOCAL_FRAME_BYTES,
     });

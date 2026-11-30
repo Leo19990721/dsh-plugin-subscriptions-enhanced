@@ -168,8 +168,9 @@ export function createAgyTurnSession({ cwd, makeClient, timeLimits, mcpServers, 
             if (typeof result?.then === 'function') throw fail('turn-unavailable');
             checkWrite(); // Also refuse a Stop or close triggered reentrantly by the guard.
           },
-          onWriteStarted() {
+          onWriteStarted(setBusy) {
             dispatched = turn.writing = true;
+            turn.onIdleControl?.(setBusy);
             onDispatch?.();
           },
           onResponse() { turn.terminalArrived = true; turn.onTerminal?.(); },
@@ -226,11 +227,12 @@ export function createAgyTurnSession({ cwd, makeClient, timeLimits, mcpServers, 
     },
 
     // beforeDispatch may deny the prompt. onDispatch only marks the write attempt.
-    async runTurn(input, { contextText, signal, onDelta, onThought, onTool, beforeDispatch, onDispatch, onTerminal } = {}) {
+    async runTurn(input, { contextText, signal, onDelta, onThought, onTool, onToolActivity, beforeDispatch, onDispatch, onTerminal, onIdleControl } = {}) {
       if (!live() || !session.usable || current || !prepared || prepared !== options) throw fail('turn-unavailable');
       if (!(typeof input === 'string' ? input.trim() !== '' : Array.isArray(input) && input.length > 0)
         || (contextText !== undefined && typeof contextText !== 'string')
-        || typeof onDelta !== 'function' || [onThought, onTool, beforeDispatch, onDispatch, onTerminal].some(fn => fn !== undefined && typeof fn !== 'function')) {
+        || typeof onDelta !== 'function' || [onThought, onTool, onToolActivity, beforeDispatch, onDispatch, onTerminal, onIdleControl]
+          .some(fn => fn !== undefined && typeof fn !== 'function')) {
         throw fail('turn-unavailable');
       }
       try { readAbortState.call(signal); }
@@ -242,9 +244,11 @@ export function createAgyTurnSession({ cwd, makeClient, timeLimits, mcpServers, 
       turn.beforeDispatch = beforeDispatch;
       turn.onDispatch = onDispatch;
       turn.onTerminal = onTerminal;
+      turn.onIdleControl = onIdleControl;
       turn.signal = signal;
       try {
-        const result = await session.runTurn(input, { signal, onDelta, onThought, onTool, onUsage: value => { turn.contextUsage = { ...turn.contextUsage, ...value }; } });
+        const result = await session.runTurn(input, { signal, onDelta, onThought, onTool, onToolActivity,
+          onUsage: value => { turn.contextUsage = { ...turn.contextUsage, ...value }; } });
         return {
           status: result.status, stopReason: turn.stopReason,
           ...(turn.usage ? { usage: turn.usage } : {}),

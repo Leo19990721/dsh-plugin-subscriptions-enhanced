@@ -147,6 +147,7 @@ export async function openAgyMcp(ctx, { waitMs = 5000, declarations = [] } = {})
     const total = (inFlight.get(origin) ?? 0) + delta;
     if (total) inFlight.set(origin, total); else inFlight.delete(origin);
     if (origin === wave) origin.mcpCount(total);
+    else if (origin === active) origin.onMcpCount?.(total);
   };
   const directNames = new Set(declarations.map(({ name }) => name));
   const leased = turn => Boolean(turn && turn === active && !turn.signal.aborted && turn.canCall());
@@ -215,6 +216,9 @@ export async function openAgyMcp(ctx, { waitMs = 5000, declarations = [] } = {})
       ? rpc.params.protocolVersion : MCP_VERSION, capabilities: { tools: {} }, serverInfo: { name: 'dsh-tools', version: '1' } });
     if (rpc.method === 'ping') return reply({});
     let counted = false;
+    const stopCounting = () => {
+      if (counted) { counted = false; count(origin, -1); }
+    };
     try {
       if (rpc.method === 'tools/list') {
         // ACP can eagerly load all supplied declarations and silently truncate
@@ -239,9 +243,9 @@ export async function openAgyMcp(ctx, { waitMs = 5000, declarations = [] } = {})
         if (!objectValue(args)) return fail(-32602, 'Expected a JSON arguments object');
       } else if (!discovery && !directNames.has(name)) return fail(-32602, 'Use the DSH tool catalog and exact-name invocation');
       const disconnect = new AbortController();
-      res.on('close', () => disconnect.abort());
+      res.on('close', () => { disconnect.abort(); stopCounting(); });
       const callSignal = AbortSignal.any([turn.signal, disconnect.signal]);
-      if (!counted) { count(origin, 1); counted = true; }
+      if (!counted) { counted = true; count(origin, 1); }
       const result = await withInitiator(turn, () => withTools(turn, callSignal, async (tools, toolSet) => {
         if (discovery) {
           const found = catalogResponse(tools, args, prefix, directNames);
@@ -256,7 +260,7 @@ export async function openAgyMcp(ctx, { waitMs = 5000, declarations = [] } = {})
       }));
       return result ? reply(result) : fail(-32602, 'Tool unavailable in this DSH turn');
     } catch { return fail(-32603, 'DSH tool execution failed'); }
-    finally { if (counted) count(origin, -1); }
+    finally { stopCounting(); }
   });
   await new Promise((resolve, reject) => {
     server.once('error', reject);

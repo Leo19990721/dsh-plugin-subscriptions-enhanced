@@ -61,7 +61,7 @@ function fakeSessionFactory({ root, cwd, configurations, acpConfig, acpCalls, ac
     signal?.throwIfAborted();
     assert.ok(requestedCwd === cwd || requestedCwd === apis.expectedAcpCwd, 'only a fixture directory can reach synthetic ACP');
     let id, lateReplay;
-    return createAgyTurnSession({ cwd, mcpServers, captureHistory, onPermission, onBackgroundUpdate, onBackgroundPermission, onDisconnect, timeLimits: { open: 2500, turn: 4500, cancel: 250 }, makeClient: callbacks => new AgyAcpClient({
+    return createAgyTurnSession({ cwd, mcpServers, captureHistory, onPermission, onBackgroundUpdate, onBackgroundPermission, onDisconnect, timeLimits: { open: 2500, turn: apis.promptIdleMs ?? 4500, cancel: 250 }, makeClient: callbacks => new AgyAcpClient({
       ...callbacks, cwd, executable: join(root, 'never-launched-agy.exe'), env: {}, timeoutMs: 2500, allowMcpServers: Boolean(mcpServers?.length),
       spawnFactory: () => fakeChild(({ id: rpcId, method, params, result: peerResult }, child) => {
         if (method === undefined && rpcId !== undefined) return apis.onPermissionReply?.(rpcId, peerResult);

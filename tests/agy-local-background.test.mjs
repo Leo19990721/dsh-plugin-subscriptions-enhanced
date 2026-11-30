@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { backgroundEvent, backgroundWave } from '../src/agy-local-background.js';
+import { backgroundEvent, backgroundWave, trackAgyTool } from '../src/agy-local-background.js';
 import { backgroundSummary, localHistory } from '../src/agy-local-context.js';
 
 const text = value => ({ kind: 'text', value });
@@ -35,6 +35,14 @@ test('wire wave waits for every tool, native HTTP call and permission; only a po
   wave.push(text('stale')); assert.ok(!wave.chunks.some(e => e.value === 'stale'));
 });
 
+test('default background quiet window is three minutes; the post-answer tail stays two seconds', () => {
+  const { wave, delays } = fixture({ shortMs: undefined, longMs: undefined });
+  wave.attach();
+  assert.deepEqual(delays(), [180_000]);
+  wave.push(text('answer')); wave.push(usage);
+  assert.deepEqual(delays(), [2000]);
+});
+
 test('daemon and inherited tools cannot keep a finished generation open; usage heartbeats do not extend its deadline', () => {
   const { wave, timers, delays } = fixture(); wave.attach(); wave.push(tool('first', 'in_progress'));
   assert.deepEqual(delays(), [45]);
@@ -49,6 +57,17 @@ test('daemon and inherited tools cannot keep a finished generation open; usage h
   const fallback = [...timers.keys()][0]; wave.push(usage); wave.push(usage);
   assert.deepEqual([...timers.keys()], [fallback]); timers.get(fallback).fn();
   assert.equal(wave.sealed, true); assert.deepEqual(delays(), []);
+});
+
+test('live tool revocation inventory stays bounded and still tracks the latest lifecycle', () => {
+  const active = new Set();
+  for (let i = 0; i <= 1000; i++) trackAgyTool(active, tool(`running-${i}`, 'in_progress').value);
+  assert.equal(active.size, 1000);
+  assert.equal(active.has('running-0'), false);
+  assert.equal(active.has('running-1000'), true);
+  trackAgyTool(active, tool('running-1000', 'completed').value);
+  assert.equal(active.size, 999);
+  assert.equal(active.has('running-1000'), false);
 });
 
 test('wave overflow bounds bytes, events and tools; abandoned permission waiters never execute on later attach', async () => {

@@ -702,6 +702,92 @@ test('a request deadline fences all pending responses, callbacks and subsequent 
   await assert.rejects(client.notify('session/cancel', { sessionId }), expected(C.TIMEOUT));
 });
 
+test('prompt idle time follows updates and peer requests for that session, not unrelated frames', async t => {
+  const child = authenticationChild();
+  const updates = [];
+  const client = mockClient(t, child, { onUpdate: ({ sessionId }) => { updates.push(sessionId); } });
+  await client.start();
+  const advance = mockClock(t);
+  const prompt = client.request('session/prompt', { sessionId }, { timeoutMs: 50, idle: true });
+  void prompt.catch(() => {});
+  const promptId = child.writes.at(-1).id;
+  for (let i = 0; i < 3; i++) {
+    advance(40);
+    child.send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'usage_update' } } });
+  }
+  advance(40);
+  child.send({ id: 'peer', method: 'fs/read_text_file', params: { sessionId } });
+  advance(40);
+  child.send({ id: promptId, result: { stopReason: 'end_turn' } });
+  assert.deepEqual(await prompt, { stopReason: 'end_turn' });
+  assert.deepEqual(updates, [sessionId, sessionId, sessionId]);
+
+  const silent = assert.rejects(client.request('session/prompt', { sessionId }, { timeoutMs: 50, idle: true }), expected(C.TIMEOUT));
+  advance(40);
+  child.send({ method: 'session/update', params: { sessionId: 'another-session' } });
+  child.send({ id: 'other-peer', method: 'fs/read_text_file', params: { sessionId: 'another-session' } });
+  advance(10);
+  await silent;
+  await client.close();
+  assert.deepEqual(child.kills, ['SIGTERM']);
+});
+
+test('idle prompts wait for all ACP approvals, then get one fresh window', async t => {
+  const child = authenticationChild();
+  const decisions = [deferred(), deferred()];
+  const client = mockClient(t, child, { onPermission: ({ index }) => decisions[index].promise });
+  await client.start();
+  const advance = mockClock(t);
+  const prompt = client.request('session/prompt', { sessionId }, { timeoutMs: 50, idle: true });
+  void prompt.catch(() => {});
+  const promptId = child.writes.at(-1).id;
+  for (let index = 0; index < decisions.length; index++) {
+    child.send({ id: `peer-${index}`, method: 'session/request_permission', params: { sessionId, index } });
+  }
+  advance(200);
+  decisions[0].resolve(cancelled);
+  await nextTick();
+  assert.equal(child.writes.at(-1).id, 'peer-0');
+  advance(200);
+  decisions[1].resolve(cancelled);
+  await nextTick();
+  assert.equal(child.writes.at(-1).id, 'peer-1');
+  advance(49);
+  child.send({ id: promptId, result: { stopReason: 'end_turn' } });
+  assert.deepEqual(await prompt, { stopReason: 'end_turn' });
+
+  let staleBusy;
+  const quietAfterApproval = assert.rejects(client.request('session/prompt', { sessionId }, { timeoutMs: 50, idle: true,
+    onWriteStarted: control => { staleBusy = control; } }), expected(C.TIMEOUT));
+  child.send({ id: 'resolved', method: 'session/request_permission', params: { sessionId, index: 0 } });
+  await nextTick();
+  assert.equal(child.writes.at(-1).id, 'resolved');
+  advance(50);
+  await quietAfterApproval;
+  staleBusy(true); // Retiring a request leaves behind no authority or timer.
+  await client.close();
+  assert.deepEqual(child.kills, ['SIGTERM']);
+});
+
+test('other ACP deadlines remain fixed while a prompt is busy', async t => {
+  const child = authenticationChild();
+  const client = mockClient(t, child);
+  await client.start();
+  const advance = mockClock(t);
+  let setBusy;
+  const waiting = assert.rejects(client.request('session/prompt', { sessionId }, { timeoutMs: 50, idle: true,
+    onWriteStarted: control => { setBusy = control; } }), expected(C.TIMEOUT));
+  assert.equal(typeof setBusy, 'function');
+  setBusy(true);
+  const fixed = assert.rejects(client.request('session/load', { sessionId }, { timeoutMs: 50 }), expected(C.TIMEOUT));
+  advance(40);
+  child.send({ method: 'session/update', params: { sessionId } });
+  advance(10);
+  await Promise.all([waiting, fixed]);
+  await client.close();
+  assert.deepEqual(child.kills, ['SIGTERM']);
+});
+
 test('a slow synchronous update cannot let a coalesced response bypass its deadline', async t => {
   const child = new FakeChild();
   child.onWrite = (_, done) => done();

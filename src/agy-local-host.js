@@ -8,7 +8,8 @@ import { agyMcpDeclarations, agyMcpTools, openAgyMcp } from './agy-local-mcp.js'
 import { normalizeGoogleQuota, peekGoogleQuota } from './subscription-quota.js';
 import { resolveAgyPresetPersona } from './agy-local-persona.js';
 import { agyProgress, agyUsage } from './agy-local-progress.js';
-import { AGY_MAX_TOOL_CALLS, AGY_TOOL_RECORD } from './agy-local-tool-data.js';
+import { AGY_TOOL_RECORD, rememberAgyTool } from './agy-local-tool-data.js';
+import { AgyAcpError, AgyAcpErrorCode as ACP } from './agy-acp-client.js';
 import { createLocalAgy } from './agy-local-runtime.js';
 import { isLocalAgyPath, sameAgyPath } from './agy-launch.js';
 import { WRITING_PRESET } from './writing-policy.js';
@@ -48,11 +49,12 @@ const composedPreset = (ctx, agent) => ctx.get('agentPresets')?.composedPreset(a
 const canLoadFallback = error => ['history-unavailable', 'history-too-large', 'RPC_ERROR', 'invalid-session',
   'config-unconfirmed', 'catalog-unavailable'].includes(error?.code);
 const cancelledPermission = { outcome: { outcome: 'cancelled' } };
+const localErrorCode = error => error?.cause instanceof AgyAcpError ? error.cause.code : error?.code;
 
 function asLocalError(error) {
   if (error instanceof LlmError) return error;
-  const code = error?.code;
-  if (code === -32000 || code === 'AUTH_REQUIRED' || code === 'auth-required') {
+  const code = localErrorCode(error);
+  if (code === ACP.AUTH_REQUIRED || code === 'AUTH_REQUIRED' || code === 'auth-required') {
     return new LlmError('请先在 Google 官方 Antigravity CLI 登录，然后重新检查。', 'AGY_LOGIN_REQUIRED');
   }
   if (['missing-cli', 'unsupported-cli'].includes(code)) {
@@ -63,9 +65,22 @@ function asLocalError(error) {
   }
   if (code === 'workspace-unavailable') return new LlmError('当前 DSH 会话没有可用的本机工作目录。', 'AGY_WORKSPACE_UNAVAILABLE');
   if (code === 'attachment-unavailable') return new LlmError('Google Antigravity 无法读取这份附件，请重新添加。', 'AGY_ATTACHMENT_UNAVAILABLE');
-  if (code === 'prompt-too-large' || code === 'FRAME_TOO_LARGE') {
+  if (code === 'prompt-too-large') {
     return new LlmError('这条消息和附件超过 ACP 单次传输大小；请分开发送，或把大段正文保存为文件。', 'AGY_PROMPT_TOO_LARGE');
   }
+  if (code === ACP.FRAME_TOO_LARGE) return new LlmError('Google Antigravity 的单条 ACP 消息超过传输上限，操作已中止。请缩短消息或减少单次工具输出。', 'AGY_FRAME_TOO_LARGE');
+  if (code === ACP.SPAWN_FAILED) return new LlmError('无法启动 Google Antigravity 本机进程，请检查 CLI 安装。', 'AGY_CLI_START_FAILED');
+  if (code === ACP.IO) return new LlmError('与 Google Antigravity 本机进程的通信意外中断。DSH 没有重发。', 'AGY_PROCESS_IO');
+  if (code === ACP.PROTOCOL || code === ACP.UNSUPPORTED_PROTOCOL) {
+    return new LlmError('Google Antigravity 没有返回可用的 ACP 协议消息。请检查官方 CLI 是否支持 ACP。', 'AGY_PROTOCOL_ERROR');
+  }
+  if (code === ACP.TIMEOUT) return new LlmError('Google Antigravity 长时间未响应，操作已超时。DSH 没有重发。', 'AGY_TIMEOUT');
+  if (code === ACP.PROCESS_EXIT) return new LlmError('Google Antigravity 本机进程意外退出。DSH 没有重发。', 'AGY_PROCESS_EXIT');
+  if (code === ACP.CLOSE_TIMEOUT) return new LlmError('未能确认旧的 Google Antigravity 进程已退出，请另开会话。', 'AGY_CLI_STILL_RUNNING');
+  if (code === ACP.LIMIT_EXCEEDED) return new LlmError('Google Antigravity 待处理请求或写入积压超过上限，本次操作已中止。DSH 没有重发。', 'AGY_LIMIT_EXCEEDED');
+  if (code === 'turn-too-large') return new LlmError('Google Antigravity 本轮正文和思考输出超过 32 MiB，已中止。请将任务拆成多轮。', 'AGY_TURN_TOO_LARGE');
+  if (code === 'history-too-large') return new LlmError('Google Antigravity 会话历史超过可恢复的大小。', 'AGY_HISTORY_TOO_LARGE');
+  if (error?.code === 'turn-unconfirmed') return new LlmError('Google Antigravity 未确认本轮结果；已执行的操作可能仍然生效。DSH 没有重发。', 'AGY_TURN_UNCONFIRMED');
   if (code === 'invalid-proxy') return new LlmError('Google Antigravity 的代理配置无效，请检查 google.proxy。', 'AGY_INVALID_PROXY');
   if (code === 'skill-sync-failed') return new LlmError('无法将 DSH 技能复制到当前 Gemini 会话，请检查技能目录和文件权限。', 'AGY_SKILL_SYNC_FAILED');
   return new LlmError('Google Antigravity 连接未完成。请检查网络和本机代理；DSH 没有重发。', 'AGY_CONNECTION_FAILED');
@@ -168,11 +183,11 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
   }, { global: true });
   const chats = new Map();
   const allowedMcp = config.mcp;
-  let catalog, images = false, loading, authInFlight, quotaFlight, quotaCache;
+  let catalog, catalogError, images = false, loading, authInFlight, quotaFlight, quotaCache;
   let status = 'unchecked';
   let failedAt = -Infinity;
 
-  function refresh(options, imageSupport = false, notify = true, reasoning = new Map(), emptyStatus = 'unavailable') {
+  function refresh(options, imageSupport = false, notify = true, reasoning = new Map(), emptyStatus = 'unavailable', fault) {
     const next = modelRows(options, imageSupport, reasoning);
     const nextStatus = next.length ? 'ready' : emptyStatus;
     // The native send controller checks listModels before stream(). Retain
@@ -182,6 +197,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
     const changed = status !== nextStatus || JSON.stringify(catalog) !== JSON.stringify(rows);
     if (rows === next) images = imageSupport;
     catalog = rows;
+    catalogError = fault;
     status = nextStatus;
     if (status === 'signed-out' || status === 'missing-cli') clearQuota();
     failedAt = status === 'unavailable' ? Date.now() : -Infinity;
@@ -216,9 +232,9 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
           }
           refresh(initial, session.capabilities?.promptCapabilities?.image === true, notify, reasoning);
         } catch (error) {
-          const { code } = asLocalError(error);
+          const fault = asLocalError(error);
           refresh(undefined, false, notify, undefined,
-            code === 'AGY_LOGIN_REQUIRED' ? 'signed-out' : code === 'AGY_CLI_UNAVAILABLE' ? 'missing-cli' : 'unavailable');
+            fault.code === 'AGY_LOGIN_REQUIRED' ? 'signed-out' : fault.code === 'AGY_CLI_UNAVAILABLE' ? 'missing-cli' : 'unavailable', fault);
         } finally { await session?.close().catch(() => {}); }
       })().finally(() => { loading = undefined; });
     }
@@ -280,9 +296,10 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
       try { chat.agent.inbox.remove(bg.token); } catch { /* disposed inbox */ }
     });
     const [closed] = await Promise.allSettled([session?.close(), bridge?.close()]);
-    if (confirm && closed.status === 'rejected') {
-      chat.retirementFailed = true;
-      throw closed.reason;
+    if (closed.status === 'rejected') {
+      if (confirm || localErrorCode(closed.reason) === ACP.CLOSE_TIMEOUT) chat.retirementFailed = true;
+      if (confirm) throw closed.reason;
+      return closed.reason;
     }
   }
 
@@ -455,7 +472,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
         signal.throwIfAborted();
         await inspect(false, true);
         if (status !== 'ready' || !catalog?.some(model => model.id === request.model)) {
-          throw asLocalError({ code: status === 'signed-out' ? 'auth-required' : status === 'missing-cli' ? 'missing-cli' : 'connection-failed' });
+          throw catalogError ?? asLocalError({ code: status === 'ready' ? 'model-unavailable' : 'connection-failed' });
         }
         const parts = [];
         const sys = typeof request.system === 'string' ? request.system.trim()
@@ -543,11 +560,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
             const id = previous?.id ?? `${step}:${phase}:${toolCallId}`;
             try {
               write(agent.session, AGY_TOOL_RECORD, { version: 1, turn, step: stepNumber, id, ...row });
-              if (previousCards) {
-                previousCards.delete(toolCallId);
-                previousCards.set(toolCallId, { id, row });
-                if (previousCards.size > AGY_MAX_TOOL_CALLS) previousCards.delete(previousCards.keys().next().value);
-              }
+              if (previousCards) rememberAgyTool(previousCards, toolCallId, { id, row }, card => card.row.status);
               return true;
             } catch {
               // Progress must not break the underlying chat on a partial host upgrade.
@@ -637,9 +650,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
         await inspect(false, true);
         turnSignal.throwIfAborted();
         if (status !== 'ready' || !catalog?.some(model => model.id === request.model)) {
-          const code = status === 'signed-out' ? 'auth-required' : status === 'missing-cli' ? 'missing-cli'
-            : status === 'ready' ? 'model-unavailable' : 'connection-failed';
-          throw asLocalError({ code });
+          throw catalogError ?? asLocalError({ code: status === 'ready' ? 'model-unavailable' : 'connection-failed' });
         }
         const { cwd, mode, approvalPolicy, workspaceRoot, additionalWritableRoots } = executionPolicy(agent, ctx);
         const readOnlyRefs = [];
@@ -667,10 +678,11 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
           try { tools = agyMcpTools(ctx, agent, toolSet, allowedMcp, Boolean(subagents), mode); }
           finally { toolSet.dispose(); }
         }
-        let dispatched = false, wireOpen = false;
+        let dispatched = false, wireOpen = false, setPromptBusy;
         const lease = new AbortController();
         const mcpTurn = { agent, servers: allowedMcp, modelSelection, allowSubagents: Boolean(subagents), mode,
           signal: AbortSignal.any([acpSignal, lease.signal]),
+          onMcpCount: count => setPromptBusy?.(count > 0),
           canCall: () => wireOpen && sameOwner(chat) && samePolicy() };
         const [workspaceFingerprint, proxyFingerprint] = await Promise.all([
           runtime.workspaceFingerprint?.(cwd, turnSignal), runtime.proxyFingerprint?.(turnSignal),
@@ -772,6 +784,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
               if (!enabled()) throw new LlmError('Antigravity 自动续跑已关闭。', 'AGY_CHAT_ONLY');
               if (collision || !samePolicy()) throw new Error('DSH execution context changed');
             },
+            onIdleControl(setBusy) { setPromptBusy = setBusy; },
             onDispatch() {
               writeStarted.resolve();
               exposedBinding = chat.binding;
@@ -784,12 +797,16 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
               foregroundPermission = chat.foregroundPermission = (params, control, bridge) => samePolicy()
                 ? agyLocalPermission(ctx, agent, params, control, readOnlyRefs, bridge) : cancelledPermission;
             },
-            onTerminal() { wireOpen = false; lease.abort(); chat.bridge?.clearTurn(mcpTurn); },
-            onThought: value => push('thought', value), onTool: value => {
-              if (chat.activeTools) trackAgyTool(chat.activeTools, value);
-              push('tool', value);
-            },
+            onTerminal() { wireOpen = false; setPromptBusy = undefined; lease.abort(); chat.bridge?.clearTurn(mcpTurn); },
+            onToolActivity: value => { if (chat.activeTools) trackAgyTool(chat.activeTools, value); },
+            onThought: value => push('thought', value), onTool: value => push('tool', value),
           }).then(value => { outcome = value; }, error => { failure = error; }).finally(() => {
+            if (wireOpen) {
+              wireOpen = false;
+              setPromptBusy = undefined;
+              lease.abort();
+              chat.bridge?.clearTurn(mcpTurn);
+            }
             finished = true;
             pulse.resolve();
           });
@@ -825,10 +842,12 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
       } catch (error) {
         if (signal.aborted) throw signal.reason;
         if (!steer.signal.aborted) {
-          await closeChat(chat);
-          const fault = asLocalError(error);
-          if (fault.code === 'AGY_CONNECTION_FAILED') refresh(undefined);
-          else if (fault.code === 'AGY_LOGIN_REQUIRED') refresh(undefined, false, true, undefined, 'signed-out');
+          if (localErrorCode(error) === ACP.CLOSE_TIMEOUT) chat.retirementFailed = true;
+          const cleanup = await closeChat(chat);
+          const fault = asLocalError(localErrorCode(cleanup) === ACP.CLOSE_TIMEOUT ? cleanup : error);
+          if (['AGY_CONNECTION_FAILED', 'AGY_PROCESS_EXIT', 'AGY_PROCESS_IO', 'AGY_TIMEOUT', 'AGY_CLI_START_FAILED', 'AGY_PROTOCOL_ERROR']
+            .includes(fault.code)) refresh(undefined);
+          else if (fault.code === 'AGY_LOGIN_REQUIRED') refresh(undefined, false, true, undefined, 'signed-out', fault);
           throw fault;
         }
         // Finish the native DSH step normally so it can claim nextStep. An

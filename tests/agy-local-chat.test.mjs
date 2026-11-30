@@ -4,6 +4,7 @@ import { HANDOFF_TEXT_BYTES } from '../src/agy-local-context.js';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
+import { setTimeout as delay } from 'node:timers/promises';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { agyLocalPermission, mountLocalGoogle } from '../src/agy-local-host.js';
 import { openAgyMcp } from '../src/agy-local-mcp.js';
@@ -430,6 +431,75 @@ for (const mode of ['read-only', 'workspace-write', 'danger-full-access']) test(
   await h.idle(id);
   assert.equal(end(h, id).kind, 'completed');
   assert.equal(h.acpCalls.filter(row => row.method === 'session/cancel').length, 0);
+});
+
+test('a foreground turn can wait silently for a native MCP call past its idle window', { timeout: 12_000 }, async t => {
+  const prompt = Promise.withResolvers(), started = Promise.withResolvers(), release = Promise.withResolvers();
+  const idleMs = 400;
+  const h = await fixture(t, { apis: { promptIdleMs: idleMs }, acpPrompt: prompt.resolve, async mountTools({ ctx }) {
+    ctx.tools.register(defineTool({ name: 'mcp__fixture__wait', description: 'Wait for synthetic work', parameters: {},
+      output: { schema: { type: 'string' }, render: (_args, value) => [{ type: 'text', text: value }] },
+      async execute() { started.resolve(); await release.promise; return 'work complete'; },
+    }));
+  } });
+  const id = await h.create();
+  ok(await h.select(id, selection));
+  ok(await h.prompt(id, 'Run a slow tool'));
+  const turn = await prompt.promise;
+  const server = turn.mcpServers[0];
+  const result = fetch(server.url, { method: 'POST', signal: t.signal, headers: { authorization: server.headers[0].value },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'tool_call',
+      arguments: { name: 'mcp__fixture__wait', arguments_json: '{}' } } }) }).then(response => response.json());
+  void result.catch(() => {});
+  try {
+    await Promise.race([started.promise, result.then(value => assert.fail(JSON.stringify(value)))]);
+    await delay(idleMs + 100, undefined, { signal: t.signal });
+    assert.equal(h.agent(id).status, 'running');
+    release.resolve();
+    assert.deepEqual((await result).result.content, [{ type: 'text', text: 'work complete' }]);
+    turn.update('The tool finished.'); turn.reply();
+    await h.idle(id);
+    assert.deepEqual(end(h, id), { kind: 'completed' });
+  } finally { release.resolve(); }
+});
+
+for (const [name, finish, code, message] of [
+  ['silence', () => {}, 'AGY_TIMEOUT', /长时间.*响应.*超时/],
+  ['unexpected exit', turn => turn.disconnect(), 'AGY_PROCESS_EXIT', /进程.*退出/],
+  ['peer flood', turn => {
+    for (let i = 0; i < 33; i++) turn.ask(`peer-${i}`, { toolCallId: `call-${i}`, kind: 'fetch' });
+  }, 'AGY_LIMIT_EXCEEDED', /请求.*上限/],
+  ['unconfirmed stop reason', turn => turn.reply('synthetic-unknown'), 'AGY_TURN_UNCONFIRMED', /未确认本轮/],
+]) test(`ACP ${name} reaps the old generation and rebuilds without resending`, { timeout: 12_000 }, async t => {
+  const bindings = new Map();
+  const h = await fixture(t, { bindings, apis: { promptIdleMs: 125 }, acpPrompt(turn) {
+    switch (turn.params.prompt[0].text) {
+      case 'previous good turn': turn.update('confirmed prior answer'); turn.reply(); break;
+      case 'unconfirmed turn': finish(turn); break;
+      case 'new user turn': turn.update('fresh generation answer'); turn.reply(); break;
+    }
+  } });
+  const id = await h.create();
+  ok(await h.select(id, selection));
+  ok(await h.prompt(id, 'previous good turn')); await h.idle(id);
+  const completed = bindings.get(id);
+  ok(await h.prompt(id, 'unconfirmed turn')); await h.idle(id);
+  const fault = end(h, id).error;
+  assert.equal(fault.code, code, JSON.stringify(end(h, id)));
+  assert.match(fault.message, message);
+  assert.doesNotMatch(fault.message, /网络|代理/);
+  assert.ok(h.acpExits.includes(completed.officialId));
+  assert.deepEqual(bindings.get(id), { ...completed, invalid: true });
+  ok(await h.prompt(id, 'new user turn')); await h.idle(id);
+  assert.deepEqual(end(h, id), { kind: 'completed' });
+  const sent = calls(h).map(row => row.params);
+  assert.deepEqual(sent.map(row => row.prompt[0].text), ['previous good turn', 'unconfirmed turn', 'new user turn']);
+  assert.notEqual(sent[2].sessionId, completed.officialId);
+  assert.equal(h.acpCalls.some(row => row.method === 'session/resume'), false);
+  assert.match(handoff(sent[2].prompt), /confirmed prior answer/);
+  assert.doesNotMatch(handoff(sent[2].prompt), /unconfirmed turn/);
+  assert.equal(bindings.get(id).officialId, sent[2].sessionId);
+  assert.equal(bindings.get(id).invalid, undefined);
 });
 
 for (const mode of ['queue', 'steer', 'steer-without-ack']) {

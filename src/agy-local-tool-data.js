@@ -1,6 +1,6 @@
 export const AGY_TOOL_RECORD = 'plugin:subscriptions-enhanced/agy-tool';
 export const AGY_TOOL_CARD = 'subscriptions-enhanced-agy-tool';
-export const AGY_MAX_TOOL_CALLS = 200;
+export const AGY_MAX_TOOL_CALLS = 1000;
 export const AGY_TOOL_STATUSES = Object.freeze({
   pending: '等候', in_progress: '执行中', completed: '已完成', failed: '失败', cancelled: '已取消',
 });
@@ -8,6 +8,18 @@ const record = value => value !== null && typeof value === 'object' && !Array.is
 const control = /[\p{Cc}\p{Cf}]/u;
 const kinds = new Set(['read', 'edit', 'write', 'command', 'subagent', 'mcp', 'search', 'other']);
 export const agyToolSettled = status => status === 'completed' || status === 'failed' || status === 'cancelled';
+
+/** FIFO for new tool identities, keeping active rows ahead of settled ones. */
+export function rememberAgyTool(table, id, row, status = value => value.status) {
+  if (!table.has(id) && table.size >= AGY_MAX_TOOL_CALLS) {
+    let oldest = table.keys().next().value;
+    for (const [key, prior] of table) {
+      if (agyToolSettled(status(prior))) { oldest = key; break; }
+    }
+    table.delete(oldest);
+  }
+  table.set(id, row);
+}
 
 // Cap the substring before applying regexes or encoding, then enforce actual
 // UTF-8 bytes without splitting a codepoint. Newlines survive only in details.
@@ -135,5 +147,5 @@ export function decodeAgyTool(event) {
 }
 
 export const agyToolSize = value => new TextEncoder().encode(JSON.stringify(value)).byteLength;
-export const AGY_TOOL_BYTES = 512 * 1024;
-export const AGY_TOOL_UPDATES = 800;
+export const AGY_TOOL_BYTES = 2 * 1024 * 1024;
+export const AGY_TOOL_UPDATES = 4000;
