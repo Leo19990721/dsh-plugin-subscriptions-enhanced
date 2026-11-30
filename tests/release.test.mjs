@@ -23,6 +23,11 @@ test('release preserves the upstream copyright and patch provenance', async () =
   assert.match(license, /Copyright \(c\) 2026 V1ki/);
   assert.match(notice, /0\.9\.13/);
   assert.match(notice, /V1ki\/dsh-plugin-subscriptions/);
+  assert.match(notice, /NB-Corp\/gpt-with-taste/);
+  assert.match(notice, /SpadeLushen\/pi-gpt-with-taste/);
+  const tasteLicense = await readFile(new URL('LICENSE-GPT-WITH-TASTE', root), 'utf8');
+  assert.match(tasteLicense, /Copyright \(c\) 2026 GPT with Taste contributors/);
+  assert.match(tasteLicense, /Permission is hereby granted/);
 });
 
 test('packed subscription release has no private host data or local source map paths', { skip: !process.env.RELEASE_TGZ && 'run against the packed release with RELEASE_TGZ' }, async () => {
@@ -41,10 +46,11 @@ test('packed subscription release has no private host data or local source map p
     at += 512 + Math.ceil(size / 512) * 512;
   }
   const runtime = ['client.js', 'index.js', 'upstream.json', 'subscription-quota.js', 'remote-quota-host.js', 'writing-host.js', 'writing-policy.js',
-    'agy-local-plugin.js', 'agy-local-host.js', 'agy-local-runtime.js', 'agy-local-background.js', 'agy-local-context.js', 'agy-local-progress.js', 'agy-local-tool-data.js',
+    'codex-taste-host.js', 'codex-taste-texts.json', 'agy-local-plugin.js', 'agy-local-host.js', 'agy-local-runtime.js',
+    'agy-local-background.js', 'agy-local-context.js', 'agy-local-progress.js', 'agy-local-tool-data.js',
     'agy-local-proxy.js', 'agy-local-mcp.js', 'agy-local-lineage.js', 'agy-local-schedule.js', 'agy-local-storage.js', 'agy-local-persona.js', 'agy-ingress.js', 'agy-identity.js',
     'agy-launch.js', 'agy-acp-client.js', 'agy-session.js', 'agy-turn-session.js', 'agy-turn-options.js'];
-  const expected = [...runtime.map(file => `lib/${file}`), 'package.json', 'NOTICE', 'LICENSE', 'LICENSE-DSH',
+  const expected = [...runtime.map(file => `lib/${file}`), 'package.json', 'NOTICE', 'LICENSE', 'LICENSE-DSH', 'LICENSE-GPT-WITH-TASTE',
     'README.md', 'cordis.patch.yml', 'icon.svg', 'locale/en.json', 'locale/zh.json'];
   assert.deepEqual([...files.keys()].sort(), expected.map(file => `package/${file}`).sort());
   for (const file of expected) {

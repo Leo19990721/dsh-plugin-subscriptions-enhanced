@@ -32,6 +32,12 @@
 
 模型可以调用 `subscription_quota_status` 读取本机已经缓存的额度（可按 `provider` 过滤），再配合 `list_subagent_models` 选择路线。它不触发请求、不后台轮询，也不返回账号标识、账户余额或上游错误。数据过期标记 `stale`；未查过标记 `unavailable`，可从订阅管理页刷新；GitHub Copilot 暂无数值额度，标记 `unsupported`。
 
+## Codex 回复风格
+
+插件默认内置 [GPT with Taste](https://github.com/NB-Corp/gpt-with-taste) 配方，只向 Codex 订阅和 OpenAI 的 GPT/o 系列模型加入行为指引。模型按每一步实际选用的路径判断；Gemini、Claude、Grok、DeepSeek 等模型不会收到新增的配方指引。会话里已提交的指引仍按 DSH 原生历史保留，关闭或切模型不会重写聊天记录。
+
+在插件配置里设 `codexTaste.enabled: false` 可即时关闭。`codexTaste.rootRole` 默认 `main`；设为 `independent` 后，主代理只有系统配方提示，不自动插入每轮 Steer，原生子代理仍用 `sub` 配方。
+
 ## 远程会话额度
 
 远程会话的输入框下方显示会话归属主机的额度。点胶囊可见主机名称、上次读取时间和「刷新」；另一台电脑离线时，保留并标注上次读到的数据。GitHub Copilot 显示已连接的匿名账号，暂无用量数值。

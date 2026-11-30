@@ -1,6 +1,6 @@
 {
   "name": "dsh-subscriptions-enhanced",
-  "version": "0.4.22",
+  "version": "0.4.23",
   "private": true,
   "type": "module",
   "description": "Manage DSH subscriptions and use Gemini and Claude through the local official Antigravity CLI.",
@@ -16,7 +16,7 @@
     "./icon": "./icon.svg",
     "./package.json": "./package.json"
   },
-  "files": ["lib/index.js", "lib/client.js", "lib/subscription-quota.js", "lib/remote-quota-host.js", "lib/writing-*.js", "lib/agy-local-*.js", "lib/agy-ingress.js", "lib/agy-identity.js", "lib/agy-launch.js", "lib/agy-acp-client.js", "lib/agy-session.js", "lib/agy-turn-session.js", "lib/agy-turn-options.js", "lib/upstream.json", "cordis.patch.yml", "locale", "icon.svg", "README.md", "LICENSE", "LICENSE-DSH", "NOTICE"],
+  "files": ["lib/index.js", "lib/client.js", "lib/subscription-quota.js", "lib/remote-quota-host.js", "lib/codex-taste-host.js", "lib/codex-taste-texts.json", "lib/writing-*.js", "lib/agy-local-*.js", "lib/agy-ingress.js", "lib/agy-identity.js", "lib/agy-launch.js", "lib/agy-acp-client.js", "lib/agy-session.js", "lib/agy-turn-session.js", "lib/agy-turn-options.js", "lib/upstream.json", "cordis.patch.yml", "locale", "icon.svg", "README.md", "LICENSE", "LICENSE-DSH", "LICENSE-GPT-WITH-TASTE", "NOTICE"],
   "dsh": {
     "bundle": { "patch": "./cordis.patch.yml" },
     "client": {

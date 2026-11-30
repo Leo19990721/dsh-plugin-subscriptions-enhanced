@@ -1,5 +1,10 @@
 # Subscriptions Enhanced
 
+## 0.4.23
+
+- 重做「设置 → 模型」的 Google Antigravity 卡片：连接状态和常用操作放在顶部，展开后可查看和刷新订阅额度，以及管理定时任务与 `/goal` 的开关。
+- 内置 `gpt-with-taste` Steer 引擎，默认仅为 Codex 和 OpenAI GPT/o 系列加入回复风格指引。按每一步实际选用的模型判断，不影响 Gemini、Claude 等其他模型；可用 `codexTaste.enabled: false` 即时关闭。
+
 ## 0.4.22
 
 - 普通模式可选择本机官方 Antigravity ACP 目录提供的 Claude Opus 和 Claude Sonnet。当前两款 5.5 的思考档位为 Low、Medium、High，默认 High；写作模式仍只使用 Gemini。

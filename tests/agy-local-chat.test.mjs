@@ -11,6 +11,7 @@ import { openAgyMcp } from '../src/agy-local-mcp.js';
 import { Config } from '../lib/index.js';
 import { apply as applyGoogle } from '../lib/agy-local-plugin.js';
 import * as writing from '../lib/writing-host.js';
+import * as codexTaste from '../lib/codex-taste-host.js';
 import { createTurnHost, ORDINARY_SELECTION } from './fixtures/agy-turn-host.mjs';
 
 const selection = { provider: 'antigravity', model: 'gemini-3-flash' };
@@ -669,6 +670,10 @@ const turnWire = (h, sessionId) => h.acpCalls.filter(row => row.params?.sessionI
 
 test('installed Antigravity catalog, standard Claude selection and thought-level streaming', async t => {
   const h = await fixture(t, mixedCatalog());
+  const taste = h.ctx.plugin(codexTaste, Config({}).codexTaste);
+  t.after(() => taste.dispose());
+  await taste.await();
+  assert.equal(taste.state, 2);
   const id = await h.create();
   const google = ok(await h.post('session', 'modelCatalog', {})).groups.find(row => row.id === 'antigravity');
   assert.deepEqual(google.models.map(({ id, name }) => [id, name]).sort(),
@@ -701,6 +706,18 @@ test('installed Antigravity catalog, standard Claude selection and thought-level
   assert.equal(reply.source.provider, 'antigravity');
   assert.equal(reply.source.model, opus.model);
   assert.deepEqual(reply.content, [{ type: 'text', text: '合成 Antigravity 回复' }]);
+
+  const gemini = await h.create();
+  ok(await h.select(gemini, selection));
+  ok(await h.prompt(gemini, 'Synthetic Gemini prompt'));
+  await h.idle(gemini);
+  assert.deepEqual(end(h, gemini), { kind: 'completed' });
+  assert.deepEqual(calls(h)[1].params.prompt, [{ type: 'text', text: 'Synthetic Gemini prompt' }]);
+  for (const sessionId of [id, gemini]) {
+    const events = h.events(sessionId);
+    assert.ok(!events.some(event => event.type === 'user/message' && event.data.source.kind === `plugin:${codexTaste.name}`));
+    assert.ok(!events.some(event => event.type === 'system/message' && event.data.message.content.some(block => block.text?.includes('# GPT with Taste'))));
+  }
 });
 
 test('installed Claude auxiliary stream selects the model before reading its thought levels', async t => {

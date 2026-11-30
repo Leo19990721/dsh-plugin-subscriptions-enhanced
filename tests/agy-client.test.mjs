@@ -676,6 +676,11 @@ test('Google Antigravity appears in outer connected list when ready and inside A
   const expandedRow = nodes(view).find(n => n.props?.['data-subscription-provider'] === 'antigravity');
   const body = nodes(expandedRow).find(n => n.props?.className === 'dsh-enhanced-subscription-body');
   assert.ok(body);
+  const panel = nodes(body).find(n => n.props?.className === 'dsh-agy-panel');
+  assert.deepEqual(Array.from(panel.children, child => child.props.className), ['dsh-agy-hero', 'dsh-agy-card', 'dsh-agy-card dsh-agy-switches']);
+  assert.ok(nodes(panel.children[1]).some(n => n.props?.className === 'dsh-agy-card-title' && n.children.includes('quotaSectionTitle')));
+  assert.equal(nodes(panel.children[2]).filter(n => n.type === 'input' && n.props?.role === 'switch' && n.props?.className === 'dsh-agy-switch').length, 2);
+  assert.match(source, /\.dsh-agy-switch:checked::after\s*\{\s*transform: translateX\(14px\)/);
   assert.equal(nodes(body).some(n => n.type === 'p' && n.children.includes('permissionHint')), false);
   assert.ok(nodes(body).some(n => n.type === 'button' && n.children.includes('retry')));
   const logoutBtn = nodes(body).find(n => n.type === 'button' && n.children.includes('logout'));

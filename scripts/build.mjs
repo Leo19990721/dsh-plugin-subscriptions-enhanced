@@ -25,8 +25,12 @@ function replaceOnce(source, old, next) {
 }
 host = retireAntigravityHost(host);
 host = patchSubscriptionQuota(patchCodexUltrafastHost(host, replaceOnce), replaceOnce);
-host = 'import * as writing from "./writing-host.js";\nimport * as agy from "./agy-local-plugin.js";\n' + host;
+host = 'import * as writing from "./writing-host.js";\nimport * as agy from "./agy-local-plugin.js";\nimport * as codexTaste from "./codex-taste-host.js";\n' + host;
 host = replaceOnce(host, 'const Config = z.object({', `const Config = z.object({
+	codexTaste: z.object({
+		enabled: z.boolean().default(true).volatile().description("Apply GPT with Taste only to Codex and public OpenAI GPT/o-series models."),
+		rootRole: z.union([z.const("main"), z.const("independent")]).default("main").volatile()
+	}).default({}),
 	remoteQuotaPort: z.union([z.const(0), z.number().step(1).min(1024).max(65535)]).default(REMOTE_QUOTA_DEFAULT_PORT)
 		.description("Localhost-only subscription quota port for Remote; 0 disables it."),
 	google: z.object({
@@ -38,7 +42,7 @@ host = replaceOnce(host, 'const Config = z.object({', `const Config = z.object({
 		allowGoalContinuation: z.boolean().default(true).volatile().description("允许目标模式（/goal）自动续跑。放行本机 DSH /goal 续跑，仍拦截 webhook。"),
 		mcp: z.array(z.string().pattern(/^(?:[*]|[A-Za-z0-9_-]{1,32})$/)).default(["*"]).description("* discovers enabled DSH tools; explicit names restrict the bridge to those MCP servers (remote includes native Remote tools), [] disables their bridge.")
 	}),`);
-host = replaceOnce(host, 'function apply(ctx, config) {', 'function apply(ctx, config) {\n\tctx.plugin(writing, { localGoogle: true });\n\tconst google = ctx.plugin(agy, { ...config.google, configOwner: ctx });\n\tctx.on("loader/volatile-update", () => google.ctx.emit("subscriptions-enhanced/schedule-config"));');
+host = replaceOnce(host, 'function apply(ctx, config) {', 'function apply(ctx, config) {\n\tctx.plugin(codexTaste, config.codexTaste);\n\tctx.plugin(writing, { localGoogle: true });\n\tconst google = ctx.plugin(agy, { ...config.google, configOwner: ctx });\n\tctx.on("loader/volatile-update", (paths) => {\n\t\tif (paths?.some((path) => path[0] === "google") ?? true) google.ctx.emit("subscriptions-enhanced/schedule-config");\n\t});');
 host = replaceOnce(host, 'const name = "dsh-plugin-subscriptions";', `const name = ${JSON.stringify(packageName)};`);
 // Distinguish a failed status read from a confirmed empty account list.
 host = replaceOnce(host, '\t\t\t\tbusy: false,\n\t\t\t\taccounts: [],\n\t\t\t\tdetail:', '\t\t\t\tbusy: false,\n\t\t\t\taccounts: [],\n\t\t\t\tstatusUnavailable: true,\n\t\t\t\tdetail:');
@@ -77,7 +81,7 @@ client = client.replace('//# sourceMappingURL=client.js.map', '');
 await mkdir(join(root, 'lib'), { recursive: true });
 await writeFile(join(root, 'lib/index.js'), host);
 await writeFile(join(root, 'lib/client.js'), client);
-for (const name of ['subscription-quota.js', 'remote-quota-host.js', 'writing-policy.js', 'writing-host.js', 'agy-local-plugin.js', 'agy-local-host.js', 'agy-local-runtime.js',
+for (const name of ['subscription-quota.js', 'remote-quota-host.js', 'codex-taste-host.js', 'codex-taste-texts.json', 'writing-policy.js', 'writing-host.js', 'agy-local-plugin.js', 'agy-local-host.js', 'agy-local-runtime.js',
   'agy-local-background.js', 'agy-local-context.js', 'agy-local-progress.js', 'agy-local-tool-data.js', 'agy-local-proxy.js', 'agy-local-mcp.js', 'agy-local-lineage.js', 'agy-local-schedule.js', 'agy-local-storage.js', 'agy-local-persona.js',
   'agy-ingress.js', 'agy-identity.js', 'agy-launch.js', 'agy-acp-client.js', 'agy-session.js', 'agy-turn-session.js', 'agy-turn-options.js']) {
   await copyFile(join(root, 'src', name), join(root, 'lib', name));
