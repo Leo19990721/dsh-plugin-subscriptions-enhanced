@@ -1,5 +1,11 @@
 # Subscriptions Enhanced
 
+## 0.4.25
+
+- Antigravity 保持技能和相对资源的分层覆盖；有效技能清单与现有镜像一致时跳过复制。确认 ACP 退出后回收受管镜像，下次续聊按需重建。
+- 隔离进程共用插件自管的 `_shared/npm-cache`，会话主目录、应用数据和临时目录仍相互隔离；释放会话和后台清扫时清除历史逐会话 npm 缓存。
+- 空闲 10 分钟后释放 ACP。启动后和运行期间清理无租约的冷缓存，仅在 Host 能确认会话已删除、无调度引用且超过一天宽限期时回收整棵孤儿目录。仍存在的会话保留绑定、归档和官方续聊数据。
+
 ## 0.4.24
 
 - 本机已安装插件可通过 DSH V4 原生队列，以 `source.kind: 'plugin:<name>'` 唤醒 owner 已交互过的 Antigravity 根会话，复用现有 ACP 会话及权限。`google.allowPluginReminders` 默认开启，可在插件配置中热关闭；`form: 'instructions'` 不作为提醒处理。

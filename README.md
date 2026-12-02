@@ -10,7 +10,8 @@
 - **进度和附件**：支持的 DSH 聊天界面会在当轮「过程」中实时显示 Gemini 的工具卡片：操作类别、目标、状态和耗时，展开可看短输出与文件改动摘要。可在会话历史中回看；不支持工具卡片时仍在「思考」里显示进度。卡片只记录展示信息，DSH 不会重跑 `agy` 的工具。拖入图片会发送图像；普通附件按 DSH 的实际存储路径交给 `agy` 按需读取，粘贴文件路径也可以。去掉旧版 64 KiB 文本门槛，仍受 DSH 附件限制、ACP 单帧 16 MiB 上限及模型上下文限制。
 - **续聊**：官方会话状态和对应关系保存在当前 DSH profile 的 `plugin-data/subscriptions-enhanced/agy` 下（无 profile 时在 DSH home）。重启优先恢复同一个官方会话。如果无法恢复该会话、工作目录变更、历史回滚或执行 `/compact`，就带上最近的对话或压缩摘要，新开官方会话。订阅代理切换会在下一条消息生效。第一次从其他模型切入 Gemini，或切走聊一段再回来，也会带上更新的正文；不搬历史图片、工具输出、思考或其他模型的系统提示词。从 `0.4.16` 起，交接先发送本轮原文，再按 UTF-8 字节预算附上最近历史；放不下的历史保留在只读的 `dsh-history-archive.md`，供 Gemini 按需读取。若本轮消息本身已占满交接预算，则不附内联历史。
 - **长轮次**：从 `0.4.20` 起，20 分钟是空闲时限，不是整轮上限。有 ACP 进展就重新计时，等待 DSH 工具或审批时暂停计时。真正无响应时提示 `AGY_TIMEOUT`，下一条消息会重建官方会话并带上已完成的对话，失败的消息不会自动重发。单轮正文与思考合计上限是 32 MiB；工具卡片优先保留最新执行和仍在运行的工具。
-- **规则、技能和预设**：全局与工作区根目录的 `AGENTS.md` 写入隔离的 `~/.gemini/GEMINI.md`，并加入当前自定义预设声明的 persona。全局与工作区 `.dsh/skills` 合并复制，不建链接，工作区同名优先。规则和技能的更新、删除在下一条消息前生效。
+- **规则、技能和预设**：全局与工作区根目录的 `AGENTS.md` 写入隔离的 `~/.gemini/GEMINI.md`，并加入当前自定义预设声明的 persona。用户、全局和工作区的技能及相对资源按原优先级合并，工作区同名优先。技能清单和现有镜像都一致时跳过复制；规则和技能的更新、删除在下一条消息前生效。技能只复制到当前会话的插件私有目录，不与其他会话或 AI 工具共享可写文件。
+- **本机磁盘**：隔离会话共用插件目录下的 `_shared/npm-cache`；各自的用户主目录、应用数据和临时目录继续隔离。ACP 在会话关闭或空闲 10 分钟后退出，进程确认退出才回收受管技能镜像和旧会话的 npm 缓存，下次打开按需重建。插件启动后和运行期间也会扫除冷缓存，保留 `binding.json`、对话归档和官方续聊状态。只有 Host 确认会话已从实时和持久列表消失、没有调度引用且已冷却至少一天，才回收整棵孤儿目录；查询失败时只清理可重建缓存。
 - **MCP 和原生工具**：默认发现当前 DSH 会话启用的工具，包括新装的市场插件和原生插件管理。仅在由 Gemini 提供等效能力时对基础工具去重；用 PTC 专有执行器提供的 `run_code` 不属于此桥接。生图、子代理、问答和额度查询等少量常用工具直接声明；其他工具用 `tool_catalog` 查找和读取参数定义，再用 `tool_call` 按原名调用。启用 Windows「电脑控制」后，调用 `windows_desktop` 展开的工具同回合即可查找和使用。桥接仅在本机运行，执行沿用 DSH 权限和审批。子代理通过 DSH 投递消息和结案结果；后台工具通知及重启后的原生回调不会让已授权的聊天树失去信任。跨模型派活需在 **设置 → 内置插件 → 子代理** 允许目标模型。
 
 插件默认从 `%LOCALAPPDATA%\agy\bin\agy.exe` 找 CLI；用[官方 CLI](https://antigravity.google/docs/getting-started?tab=cli)登录，不需要 Google API Key。登录之后回到 **设置 → 模型 → Google Antigravity 接入状态**，点「重新检查」。Gemini 继续接受经 DSH 认证的会话消息。本机 DSH 的定时任务和目标模式可以自动续跑；webhook 仍拦截。
@@ -67,4 +68,4 @@
 
 Node.js 24、pnpm。执行 `pnpm install --ignore-scripts`、`pnpm build`、`pnpm test`。构建检查上游 Host/Client 的实际补丁接点，并记录输入版本和 SHA-256。Desktop 集成测试使用已安装的 Electron Node 模式读取 ASAR；合成测试不需要真实账号或模型连接。
 
-Windows 执行 `pwsh -NoProfile -File scripts/pack.ps1` 自动构建、测试和打包。`-NodePath`、`-PnpmPath` 可指定已安装的运行时。产物在 `.local-install`。安装包不包含 CLI 可执行文件、密钥、登录缓存或聊天记录。原作者版权及修改见 [LICENSE](./LICENSE) 和 [NOTICE](./NOTICE)。
+Windows 执行 `pwsh -NoProfile -File scripts/pack.ps1` 自动构建、测试和打包。`-NodePath`、`-PnpmPath` 可指定已安装的运行时。产物在 `.local-install`。如果本机已登录官方 CLI，可另跑 `node scripts/smoke-agy-storage-windows.mjs "<agy.exe 路径>" "<npm-cli.js 路径>"`，在 Windows Temp 中验证两路真实对话、续聊、技能与 npm 缓存回收；测试会发送少量真实请求并清理测试目录。安装包不包含 CLI 可执行文件、密钥、登录缓存或聊天记录。原作者版权及修改见 [LICENSE](./LICENSE) 和 [NOTICE](./NOTICE)。

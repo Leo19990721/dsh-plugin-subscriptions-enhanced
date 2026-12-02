@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { constants, createWriteStream } from 'node:fs';
-import { lstat, mkdir, mkdtemp, open, readdir, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, relative, isAbsolute, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
@@ -39,7 +39,20 @@ async function ordinaryEntry(path, type) {
     if (!skippableFsError(error)) throw error;
   }
 }
-const ordinary = async (path, type) => Boolean(await ordinaryEntry(path, type));
+export const ordinaryAgyDirectory = async path => Boolean(await ordinaryEntry(path, 'dir'));
+export const ordinaryAgyFile = async path => Boolean(await ordinaryEntry(path, 'file'));
+const ordinary = (path, type) => type === 'dir' ? ordinaryAgyDirectory(path) : ordinaryAgyFile(path);
+
+export async function ensureAgyDirectory(path) {
+  if (!isLocalAgyPath(path)) throw new Error('Unsafe Antigravity data directory');
+  if (!await lstat(path).catch(error => { if (!absent(error)) throw error; })) {
+    const parent = dirname(path);
+    if (parent === path) throw new Error('Antigravity data directory unavailable');
+    await ensureAgyDirectory(parent);
+    await mkdir(path).catch(error => { if (error.code !== 'EEXIST') throw error; });
+  }
+  if (!await ordinaryAgyDirectory(path)) throw new Error('Unsafe Antigravity data directory');
+}
 const compareNames = (a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0;
 const entriesOf = async path => {
   try { return (await readdir(path, { withFileTypes: true })).sort(compareNames); }
@@ -130,7 +143,6 @@ export async function inventoryAgyWorkspace({ cwd, agentsFile, globalSkills, age
     .flatMap(([file, scope]) => file ? [{ ...file, scope }] : []);
   const hash = createHash('sha256');
   const record = value => hash.update(JSON.stringify(value) + '\n');
-  for (const file of rules) record(['rules', file]);
   const skills = [];
   for (const skill of [...merged.values()].sort(compareNames)) {
     signal?.throwIfAborted();
@@ -142,7 +154,9 @@ export async function inventoryAgyWorkspace({ cwd, agentsFile, globalSkills, age
     skills.push({ name: skill.name, entries });
   }
   signal?.throwIfAborted();
-  return { rules, skills, fingerprint: hash.digest('hex') };
+  const skillsFingerprint = hash.copy().digest('hex');
+  for (const file of rules) record(['rules', file]);
+  return { rules, skills, skillsFingerprint, fingerprint: hash.digest('hex') };
 }
 
 async function useSourceFile({ path, stamp: expected }, use) {
@@ -180,28 +194,62 @@ async function renameWithRetry(from, to) {
   }
 }
 
+const entryAt = path => lstat(path).catch(error => { if (!absent(error)) throw error; });
+const mirrorOwned = dir => ordinaryAgyFile(join(dir, mirrorMarker));
+
+async function officialSkillsAlias(legacy, migrated) {
+  if (!(await entryAt(legacy))?.isSymbolicLink() || !await ordinaryAgyDirectory(dirname(migrated))) return false;
+  const target = await realpath(legacy).catch(error => { if (!skippableFsError(error)) throw error; });
+  return Boolean(target && sameAgyPath(target, migrated));
+}
+
+// Stamp the mirror itself as well as its source manifest. A locally altered or
+// incomplete mirror must be regenerated even if the source hasn't changed.
+async function mirrorFingerprint(dir, signal) {
+  const hash = createHash('sha256');
+  async function visit(parent) {
+    for (const entry of (await readdir(parent, { withFileTypes: true })).sort(compareNames)) {
+      signal.throwIfAborted();
+      if (parent === dir && entry.name === mirrorMarker) continue;
+      const path = join(parent, entry.name), name = relative(dir, path);
+      if (entry.isDirectory() && await ordinaryAgyDirectory(path)) {
+        hash.update(JSON.stringify([name]) + '\n');
+        if (!await visit(path)) return false;
+      } else if (entry.isFile()) {
+        const file = await fileEntry(path);
+        if (!file) return false;
+        hash.update(JSON.stringify([name, file.stamp]) + '\n');
+      } else return false;
+    }
+    return true;
+  }
+  if (await visit(dir)) return hash.digest('hex');
+}
+
 /** Materialize the inventory in the private agy home before the CLI scans it. */
 export async function syncAgySkills(inventory, settingsDir, signal) {
-  if (!await ordinary(settingsDir, 'dir')) throw new Error('Unsafe Antigravity settings directory');
-  let targetParent = settingsDir;
-  let skills = join(settingsDir, 'skills');
-  let existing = await lstat(skills).catch(error => { if (!absent(error)) throw error; });
-  if (existing && !await ordinary(skills, 'dir')) {
-    // Newer agy CLI migrates .gemini/antigravity-cli/skills -> .gemini/config/skills
-    // and leaves a compatibility junction/symlink inside the same isolated home.
-    const migratedParent = join(dirname(settingsDir), 'config');
-    const migratedSkills = join(migratedParent, 'skills');
-    const resolved = existing.isSymbolicLink() ? await realpath(skills).catch(() => undefined) : undefined;
-    if (!resolved || !sameAgyPath(resolved, migratedSkills)
-      || !await ordinary(migratedParent, 'dir') || !await ordinary(migratedSkills, 'dir')) {
-      throw new Error('Unsafe Antigravity skills directory');
+  if (!await ordinaryAgyDirectory(settingsDir)) throw new Error('Unsafe Antigravity settings directory');
+  const legacy = join(settingsDir, 'skills'), migrated = join(dirname(settingsDir), 'config', 'skills');
+  const legacyEntry = await entryAt(legacy), migratedEntry = await entryAt(migrated);
+  if (migratedEntry && !await ordinaryAgyDirectory(migrated)) throw new Error('Unsafe Antigravity skills directory');
+  const alias = legacyEntry?.isSymbolicLink() && await officialSkillsAlias(legacy, migrated);
+  if (legacyEntry && !alias && !await ordinaryAgyDirectory(legacy)) throw new Error('Unsafe Antigravity skills directory');
+  const skills = alias || (!legacyEntry && migratedEntry) ? migrated : legacy;
+  const targetParent = dirname(skills), existing = skills === legacy ? legacyEntry : migratedEntry;
+  const owned = existing && await mirrorOwned(skills);
+  if (owned) {
+    let marker;
+    try { marker = JSON.parse(await readFile(join(skills, mirrorMarker), 'utf8')); }
+    catch (error) { if (!(error instanceof SyntaxError) && !absent(error)) throw error; }
+    if (marker?.source === inventory.skillsFingerprint && typeof marker.mirror === 'string'
+      && marker.mirror === await mirrorFingerprint(skills, signal).catch(error => { if (!skippableFsError(error)) throw error; })) {
+      signal.throwIfAborted();
+      return;
     }
-    targetParent = migratedParent;
-    skills = migratedSkills;
-    existing = await lstat(skills);
   }
   const stage = await mkdtemp(join(targetParent, '.dsh-skills-'));
   try {
+    await writeFile(join(stage, mirrorMarker), '', { flag: 'wx' });
     for (const skill of inventory.skills) {
       signal.throwIfAborted();
       const target = join(stage, skill.name);
@@ -215,9 +263,10 @@ export async function syncAgySkills(inventory, settingsDir, signal) {
       }
     }
     signal.throwIfAborted();
-    await writeFile(join(stage, mirrorMarker), '', { flag: 'wx' });
+    await writeFile(join(stage, mirrorMarker), JSON.stringify({ source: inventory.skillsFingerprint,
+      mirror: await mirrorFingerprint(stage, signal) }) + '\n');
+    signal.throwIfAborted();
     const previous = existing ? join(targetParent, `.dsh-skills-previous-${randomUUID()}`) : undefined;
-    const owned = existing && await ordinary(join(skills, mirrorMarker), 'file');
     // Keep an unowned existing directory as a reversible backup, never recursively delete it.
     if (previous) await renameWithRetry(skills, previous);
     try { await renameWithRetry(stage, skills); }
@@ -225,9 +274,37 @@ export async function syncAgySkills(inventory, settingsDir, signal) {
       if (previous) await renameWithRetry(previous, skills);
       throw error;
     }
-    if (owned) await rm(previous, { recursive: true, force: true });
+    if (owned) await rm(previous, { recursive: true, force: true, maxRetries: 2 });
   } finally {
     await rm(stage, { recursive: true, force: true });
+  }
+}
+
+export async function removeAgySessionCaches(root) {
+  if (!await ordinaryAgyDirectory(root)) return;
+  const gemini = join(root, 'home', '.gemini');
+  const settings = join(gemini, 'antigravity-cli'), config = join(gemini, 'config');
+  const legacy = join(settings, 'skills'), migrated = join(config, 'skills');
+  const local = join(root, 'local');
+  const removeDir = path => rm(path, { recursive: true, force: true, maxRetries: 2 });
+  if (await ordinaryAgyDirectory(local)) {
+    const cache = join(local, 'npm-cache');
+    const entry = await entryAt(cache);
+    if (entry?.isSymbolicLink()) await unlink(cache).catch(error => { if (!absent(error)) throw error; });
+    else if (entry?.isDirectory() && await ordinaryAgyDirectory(cache)) await removeDir(cache);
+  }
+  for (const parent of [settings, config]) {
+    if (!await ordinaryAgyDirectory(parent)) continue;
+    const skills = join(parent, 'skills');
+    if (await ordinaryAgyDirectory(skills) && await mirrorOwned(skills)) {
+      if (parent === config && await ordinaryAgyDirectory(settings) && await officialSkillsAlias(legacy, migrated)) await unlink(legacy);
+      await removeDir(skills);
+    }
+    for (const entry of await entriesOf(parent)) {
+      if (!entry.isDirectory() || !/^\.dsh-skills-(?:[A-Za-z0-9]{6}|previous-[0-9a-f-]{36})$/u.test(entry.name)) continue;
+      const staged = join(parent, entry.name);
+      if (await ordinaryAgyDirectory(staged) && await mirrorOwned(staged)) await removeDir(staged);
+    }
   }
 }
 

@@ -21,6 +21,9 @@ const NO_RETRY = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'Google s
 // DSH-side budget; the ACP model selector does not advertise context windows.
 const DSH_CONTEXT_BUDGET = 1_000_000;
 const CATALOG_RETRY_MS = 5_000;
+const ACP_IDLE_MS = 10 * 60_000;
+const GC_START_DELAY_MS = 30_000;
+const GC_INTERVAL_MS = 60 * 60_000;
 const WRITING_PERSONA = '你是一名中文写作助手，帮助用户起草、修改和整理文字材料。';
 const effortOrder = ['low', 'medium', 'high', 'xhigh'];
 const effortNames = ['Low', 'Medium', 'High', 'Extra'];
@@ -90,6 +93,7 @@ function asLocalError(error) {
   }
   if (code === ACP.TIMEOUT) return new LlmError('Google Antigravity 长时间未响应，操作已超时。DSH 没有重发。', 'AGY_TIMEOUT');
   if (code === ACP.PROCESS_EXIT) return new LlmError('Google Antigravity 本机进程意外退出。DSH 没有重发。', 'AGY_PROCESS_EXIT');
+  if (code === 'session-in-use') return new LlmError('当前会话的 Google Antigravity 进程正在使用其隔离目录，请稍后再试。', 'AGY_BUSY');
   if (code === ACP.CLOSE_TIMEOUT) return new LlmError('未能确认旧的 Google Antigravity 进程已退出，请另开会话。', 'AGY_CLI_STILL_RUNNING');
   if (code === ACP.LIMIT_EXCEEDED) return new LlmError('Google Antigravity 待处理请求或写入积压超过上限，本次操作已中止。DSH 没有重发。', 'AGY_LIMIT_EXCEEDED');
   if (code === 'turn-too-large') return new LlmError('Google Antigravity 本轮正文和思考输出超过 32 MiB，已中止。请将任务拆成多轮。', 'AGY_TURN_TOO_LARGE');
@@ -298,6 +302,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
     return chat.bg === bg && !bg.sealed ? bg : undefined;
   }
   async function closeChat(chat, confirm = false) {
+    clearTimeout(chat.idleTimer);
     const { session, bridge, bg } = chat;
     chat.epoch = chat.bg = chat.policy = chat.activeTools = chat.toolCards = chat.refs = chat.armedModel = undefined;
     chat.foregroundPermission = chat.armedScheduled = chat.armedPluginReminder = undefined;
@@ -558,6 +563,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
       if (chat.running) throw new LlmError('请等本轮 Google 回复完成。', 'AGY_BUSY');
       if (chat.retirementFailed) throw new LlmError('旧的 Google Antigravity 进程未确认退出，请另开会话。', 'AGY_CLI_STILL_RUNNING');
       if (chat.attemptedStep === step) throw new LlmError('这条消息已交给 Antigravity，DSH 不会重复发送。', 'AGY_NO_RESEND');
+      clearTimeout(chat.idleTimer);
       chat.running = true;
       chat.runningScheduled = scheduled;
       chat.runningGoal = goal;
@@ -747,7 +753,12 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
                   if (event) ensureBackgroundWave(chat, epoch, event);
                 },
                 onBackgroundPermission: params => ensureBackgroundWave(chat, epoch)?.permission(params) ?? cancelledPermission,
-                onDisconnect() { if (chat.epoch === epoch) { chat.armed = false; chat.bg?.finish(); } },
+                onDisconnect() {
+                   if (chat.epoch !== epoch) return;
+                   chat.armed = false;
+                   chat.bg?.finish();
+                   if (!chat.running && !chat.bg) abandon(chat);
+                 },
                 nativeSubagents: tools.has('subagent'), nativeQuestions: tools.has('ask_user_question'),
                 nativeSchedules, mcpServers: bridge?.servers,
                 async onPermission(params, control) {
@@ -900,6 +911,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
         chat.running = false;
         chat.runningScheduled = chat.runningGoal = chat.runningPluginReminder = undefined;
         chat.cancel = undefined;
+        armIdleRetirement(chat);
         if (retirementError) throw asLocalError(retirementError);
       }
     }
@@ -909,6 +921,14 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
   function disposeChat(id) {
     const chat = chats.get(id);
     if (chat) { chats.delete(id); chat.cancel?.(); return Promise.allSettled([chat.rollback, closeChat(chat)]); }
+  }
+  function armIdleRetirement(chat) {
+    clearTimeout(chat.idleTimer);
+    if (!chat.session || chat.bg || chat.running || lifetime.signal.aborted) return;
+    const current = chat.session;
+    chat.idleTimer = setTimeout(() => {
+      if (chat.session === current && !chat.running && !chat.bg) abandon(chat);
+    }, ACP_IDLE_MS).unref();
   }
   function abandon(chat) { void retireBackground(chat).catch(() => ctx.logger.warn('Antigravity background process did not close cleanly.')); }
   ctx.on('agent/inbox/discarded', ({ agent, message }) => {
@@ -949,6 +969,15 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
   }, { global: true });
   ctx.on('session/disposed', session => { void disposeChat(session.id); }, { global: true });
   ctx.on('agent/disposed', ({ agent }) => { void disposeChat(agent.id); }, { global: true });
+  ctx.effect(() => {
+    const collect = () => runtime.collectGarbage?.(() => ({
+      sessionQuery: ctx.get('sessionQuery'), sessionPersistence: ctx.get('sessionPersistence'),
+      sessions: ctx.get('sessions'), schedule: ctx.get('schedule'), storageDomain: ctx.get('storageDomain'),
+    }));
+    const startup = setTimeout(collect, GC_START_DELAY_MS).unref();
+    const recurring = setInterval(collect, GC_INTERVAL_MS).unref();
+    return () => { clearTimeout(startup); clearInterval(recurring); };
+  }, 'Antigravity storage GC');
   ctx.effect(() => async () => {
     lifetime.abort();
     await Promise.allSettled([...chats.values()].map(closeChat));

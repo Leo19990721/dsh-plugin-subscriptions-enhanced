@@ -23,7 +23,7 @@ async function fixture(t, { send, timing, onBinding, ...options } = {}) {
     async mountSubscription({ scope, makeSession }) {
       apply(scope, { mcp: ['*'], backgroundTiming: { shortMs: 12, longMs: 1500, ...timing } }, () => ({
         async open(signal, { cwd, officialId, ...hooks } = {}) {
-          const session = makeSession({ signal, cwd, ...hooks }); await session.open(officialId); sessions.add(session);
+          const session = makeSession({ signal, cwd, captureHistory: false, ...hooks }); await session.open(officialId); sessions.add(session);
           return session;
         }, readBinding: id => bindings.get(id), async writeBinding(id, row, signal) { bindings.set(id, row); await onBinding?.(row, signal); },
         async dispose() { await Promise.all([...sessions].map(s => s.close())); },
@@ -170,6 +170,26 @@ for (const decision of ['allowed-once', 'rejected']) test(`permission-first wake
   assert.deepEqual(await replied.promise, { outcome: 'selected', optionId: decision === 'allowed-once' ? 'allow' : 'deny' });
   turn.update('permission settled'); turn.delta(usage); await h.idle(id);
   assert.equal(asks, 1); assert.equal(notices(h, id).length, 1); assert.equal(prompts(h).length, 1);
+});
+
+test('idle retirement reaps ACP and the next native turn resumes the same official ID', { timeout: 10000 }, async t => {
+  const arm = globalThis.setTimeout, cancelled = Promise.withResolvers();
+  let expire;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
+    if (ms === 10 * 60_000) expire = fn;
+    return arm(fn, ms, ...args);
+  });
+  const h = await fixture(t, { apis: { onCancel: cancelled.resolve } });
+  const first = await start(h);
+  assert.equal(h.bindings.get(h.id).invalid, undefined);
+  assert.equal(typeof expire, 'function');
+  expire();
+  await cancelled.promise;
+  ok(await h.prompt(h.id, 'continue after idle cleanup'));
+  await h.idle(h.id);
+  assert.ok(h.acpExits.includes(first.sessionId));
+  assert.equal(h.turns[1].sessionId, first.sessionId);
+  assert.equal(h.acpCalls.filter(row => row.method === 'session/resume').at(-1).params.sessionId, first.sessionId);
 });
 
 test('a new ordinary prompt leaves detached ACP work alone on the same route', { timeout: 10000 }, async t => {

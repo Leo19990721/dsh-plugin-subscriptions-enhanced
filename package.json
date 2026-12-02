@@ -1,6 +1,6 @@
 {
   "name": "dsh-subscriptions-enhanced",
-  "version": "0.4.24",
+  "version": "0.4.25",
   "private": true,
   "type": "module",
   "description": "Manage DSH subscriptions and use Gemini and Claude through the local official Antigravity CLI.",

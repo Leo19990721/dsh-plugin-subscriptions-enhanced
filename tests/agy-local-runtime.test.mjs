@@ -383,11 +383,12 @@ test('private CLI homes copy user DSH skills with resources; refresh updates and
           category: 'model', currentValue: 'gemini-fixture', options: [{ value: 'gemini-fixture', name: 'Fixture' }] }] }; } };
     } };
   const runtime = createLocalAgy({ dataDir: join(root, 'data') }, mkdirDep);
-  const talk = id => runtime.open(signal, { id, cwd: root }).then(session => session.close());
+  t.after(() => runtime.dispose());
+  const talk = id => runtime.open(signal, { id, cwd: root });
   const dest = ({ HOME }) => join(HOME, '.gemini', 'antigravity-cli', 'skills');
   await (await runtime.open(signal)).close();
   await assert.rejects(lstat(dest(spawns[0])), { code: 'ENOENT' });
-  await talk('first');
+  const original = await talk('first');
   const first = dest(spawns[1]);
   assert.equal(await readFile(join(first, 'bundle', 'SKILL.md'), 'utf8'), 'original');
   assert.equal(await readFile(join(first, 'bundle', 'references', 'remove-me.md'), 'utf8'), 'reference');
@@ -398,21 +399,23 @@ test('private CLI homes copy user DSH skills with resources; refresh updates and
   assert.equal((await lstat(join(first, 'bundle'))).isSymbolicLink(), false);
   await writeFile(join(first, 'bundle', 'SKILL.md'), 'changed private copy');
   assert.equal(await readFile(join(source, 'SKILL.md'), 'utf8'), 'original');
+  await original.close();
   await writeFile(join(source, 'SKILL.md'), 'updated');
   await rm(join(source, 'references', 'remove-me.md'));
   await rm(join(skills, 'flat.md'));
-  await talk('first');
+  const refreshed = await talk('first');
   assert.equal(await readFile(join(first, 'bundle', 'SKILL.md'), 'utf8'), 'updated');
   await assert.rejects(lstat(join(first, 'bundle', 'references', 'remove-me.md')), { code: 'ENOENT' });
   await assert.rejects(lstat(join(first, 'flat')), { code: 'ENOENT' });
-  await talk('second');
+  const other = await talk('second');
   const second = dest(spawns.at(-1));
   assert.notEqual(second, first);
   assert.equal(await readFile(join(second, 'bundle', 'SKILL.md'), 'utf8'), 'updated');
+  await refreshed.close();
   await rename(skills, join(dshHome, 'skills-removed'));
-  await talk('first');
+  const empty = await talk('first');
   await assert.rejects(lstat(join(first, 'bundle')), { code: 'ENOENT' });
-  await runtime.dispose();
+  await Promise.all([other.close(), empty.close()]);
 });
 
 test('cwd context merges ordinary local rules and skills, and fingerprints only effective inputs', async t => {
@@ -914,6 +917,31 @@ test('installAgyLineage rejects callbacks without a sealed inbox decision after 
   // Foreign child from another tree is still strictly rejected!
   const spoofed = { id: 'm5', source: { kind: 'subagent-settled', form: 'notice', senderSessionId: 'child-other-tree' } };
   assert.equal(authorize(rootAgent, [spoofed], { step: 4 }), false);
+});
+
+test('managed skills reuse the effective inventory, checking the actual mirror and ignoring rules-only changes', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-agy-skill-fingerprint-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const globalSkills = join(root, 'source'), agentsFile = join(root, 'AGENTS.md');
+  const settings = join(root, 'home', '.gemini', 'antigravity-cli');
+  const source = join(globalSkills, 'test', 'references'), mirror = join(settings, 'skills', 'test', 'references', 'note.md');
+  await Promise.all([source, settings].map(path => mkdir(path, { recursive: true })));
+  await writeFile(join(source, '..', 'SKILL.md'), 'definition');
+  await writeFile(join(source, 'note.md'), 'resource');
+  await writeFile(agentsFile, 'rule one');
+  const inventory = () => inventoryAgyWorkspace({ globalSkills, agentsFile, signal });
+  const first = await inventory();
+  await syncAgySkills(first, settings, signal);
+  const original = await lstat(mirror, { bigint: true });
+  await writeFile(agentsFile, 'new rules only');
+  const rulesChanged = await inventory();
+  assert.notEqual(rulesChanged.fingerprint, first.fingerprint);
+  await syncAgySkills(rulesChanged, settings, signal);
+  const unchanged = await lstat(mirror, { bigint: true });
+  assert.deepEqual([unchanged.ino, unchanged.mtimeNs], [original.ino, original.mtimeNs]);
+  await writeFile(mirror, 'modified');
+  await syncAgySkills(rulesChanged, settings, signal);
+  assert.equal(await readFile(mirror, 'utf8'), 'resource');
 });
 
 test('syncAgySkills follows official agy migration junction to sibling .gemini/config/skills while rejecting outside links', async t => {
