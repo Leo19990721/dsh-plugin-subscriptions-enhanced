@@ -334,7 +334,11 @@ test('real cwd, stable home and official ID survive CLI upgrade and policy chang
   assert.equal(spawns[1].env.HOME, home);
   assert.equal(spawns[1].permissionMode, 'sandbox');
   assert.equal(spawns[1].timeoutMs, 17);
-  assert.equal(await rules(), '## Global instructions (AGENTS.md)\n\n# Synthetic local rules', 'ordinary mode removes persona while preserving global rules');
+  const readOnlyRules = await rules();
+  assert.match(readOnlyRules, /^## Global instructions \(AGENTS\.md\)\n\n# Synthetic local rules\n\n/u);
+  assert.doesNotMatch(readOnlyRules, /合成写作人设/u);
+  assert.match(readOnlyRules, /`read-only`.*`run_command`.*Do not create, edit, or delete files.*No DSH terminal tools are available.*reply/su);
+  assert.doesNotMatch(readOnlyRules, /mcp_/u);
   const deny = ['command(*)', 'unsandboxed(*)', 'execute_url(*)'];
   assert.deepEqual(await settings(), { useG1Credits: false, agentMode: '', toolPermission: 'request-review',
     allowNonWorkspaceAccess: false, enableTerminalSandbox: true, permissions: { deny: [...deny, 'write_file(*)'] } });
@@ -467,7 +471,7 @@ test('cwd context merges ordinary local rules and skills, and fingerprints only 
     },
   });
   t.after(() => runtime.dispose());
-  const open = (dir, id) => runtime.open(signal, { id, cwd: dir, persona: 'preset persona' });
+  const open = (dir, id) => runtime.open(signal, { id, cwd: dir, mode: 'full', persona: 'preset persona' });
   const output = (...parts) => join(spawns.at(-1).env.HOME, '.gemini', ...parts);
   const rules = () => readFile(output('GEMINI.md'), 'utf8');
   const skills = (...parts) => output('antigravity-cli', 'skills', ...parts);
@@ -750,7 +754,7 @@ test('reasoning and tool progress are display-only with final status and a tool-
   assert.equal(view.hasAnswer, false);
 });
 
-test('non-catalog sessions block AGY built-in async subagent tools via PreToolUse hook and guide to DSH native subagents', async t => {
+test('non-catalog sessions generate scoped PreToolUse denials and DSH tool guidance', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-agy-hooks-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const dataDir = join(root, 'data'), cwd = join(root, 'work');
@@ -852,6 +856,44 @@ test('non-catalog sessions block AGY built-in async subagent tools via PreToolUs
   assert.equal(JSON.parse(await readFile(join(cfg1, 'hooks.json'), 'utf8'))['dsh-native-questions-only'], undefined);
   assert.doesNotMatch(await readFile(join(spawns.at(-1).env.HOME, '.gemini', 'GEMINI.md'), 'utf8'), /mcp_dsh0123456789abcdef01234567_ask_user_question/);
   await unbridged.close();
+
+  const prefix = `mcp_${mcpServers[0].name}_`;
+  const denyFile = 'dsh-deny-restricted-tools.json';
+  for (const [mode, terminalTools, expected] of [
+    ['workspace-write', { shell: ['pwsh'] }, ['run_command', 'manage_task']],
+    ['read-only', { persistent: true }, ['run_command', 'manage_task', 'write_file', 'edit_file']],
+  ]) {
+    const session = await runtime.open(signal, { id: 'chat-sub', cwd, mode, mcpServers, terminalTools });
+    assert.equal(spawns.at(-1).env.HOME, sharedHome);
+    const hook = JSON.parse(await readFile(join(cfg1, 'hooks.json'), 'utf8'))['dsh-restricted-tools'].PreToolUse[0];
+    assert.deepEqual(hook.hooks, [{ type: 'command', command: `${process.platform === 'win32' ? 'type' : 'cat'} ${denyFile}`, timeout: 5 }]);
+    const matches = new RegExp(hook.matcher);
+    assert.deepEqual(['run_command', 'manage_task', 'write_file', 'edit_file', 'read_file', `${prefix}pwsh`, 'run_command_extra'].filter(name => matches.test(name)), expected);
+    const rules = await readFile(join(sharedHome, '.gemini', 'GEMINI.md'), 'utf8');
+    const payload = JSON.parse(await readFile(join(cfg1, denyFile), 'utf8'));
+    assert.equal(payload.decision, 'deny');
+    assert.match(payload.reason, /DSH .*policy blocked.*user did not deny/su);
+    for (const text of [rules, payload.reason]) {
+      assert.ok(text.includes(`\`${mode}\``));
+      assert.match(text, /Continue.*reply/su);
+      assert.ok(text.includes(`${prefix}tool_catalog`) && text.includes(`${prefix}tool_call`));
+      assert.ok(!text.includes(`${prefix}bash`));
+      if (mode === 'workspace-write') {
+        assert.ok(text.includes(`${prefix}pwsh`));
+        assert.doesNotMatch(text, /Do not create, edit, or delete files/u);
+      } else {
+        assert.match(text, /Do not create, edit, or delete files/u);
+        assert.match(text, /`terminal_open` and `terminal_send`/u);
+        assert.ok(!text.includes(`${prefix}pwsh`));
+      }
+    }
+    await session.close();
+  }
+  const review = await runtime.open(signal, { id: 'chat-sub', cwd, mode: 'review', mcpServers });
+  assert.equal(JSON.parse(await readFile(join(cfg1, 'hooks.json'), 'utf8'))['dsh-restricted-tools'], undefined);
+  await assert.rejects(lstat(join(cfg1, denyFile)), { code: 'ENOENT' });
+  assert.doesNotMatch(await readFile(join(sharedHome, '.gemini', 'GEMINI.md'), 'utf8'), /run_command|mcp_[^ ]+_pwsh/u);
+  await review.close();
 });
 
 test('installAgyLineage rejects callbacks without a sealed inbox decision after restart', async () => {

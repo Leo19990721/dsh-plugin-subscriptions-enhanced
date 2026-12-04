@@ -10,8 +10,11 @@ import { Script } from 'node:vm';
 import test from 'node:test';
 import { Context } from '@deepseek-ai/cordis';
 import { AGY_API, AGY_METHOD } from '../lib/agy-ingress.js';
+import { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy';
+import { setApprovalPolicy } from '@deepseek-ai/dsh-user-approval';
 import { apply as applyGoogle } from '../lib/agy-local-plugin.js';
-import { agyMcpTools, mcpToolResult } from '../lib/agy-local-mcp.js';
+import { agyMcpDeclarations, agyMcpTerminalTools, agyMcpTools, mcpToolResult } from '../lib/agy-local-mcp.js';
+import { mountLocalGoogle } from '../lib/agy-local-host.js';
 import { AGY_TOOL_CARD, AGY_TOOL_RECORD } from '../lib/agy-local-tool-data.js';
 import { agyToolDefinition } from '../src/agy-tool-cards-client.js';
 import { createTurnHost, ORDINARY_SELECTION } from './fixtures/agy-turn-host.mjs';
@@ -211,7 +214,7 @@ test('default discovery honors native scope and bridges single-call Host tools, 
   const offered = [...required, 'windows_desktop', 'windows_mcp_doctor', 'brand_new_marketplace_tool', 'get_goal', 'subscription_quota_status',
     'plugin_manager', 'cordis_inspect_list', 'cordis_inspect_query'];
   const confined = ['read', 'write', 'grep', 'bash', 'pwsh', 'terminal_open'];
-  const defs = [...offered, ...confined, 'web_search', 'run_code', 'tool_call'].map(name => ({ name }));
+  const defs = [...offered, ...confined, 'web_search', 'run_code', 'tool_call'].map(name => ({ name, parameters: {} }));
   const agent = {}, toolSet = {};
   let withdrawn = 'office_convert';
   const ctx = { tools: { definitions(owner, set) { assert.equal(owner, agent); assert.equal(set, toolSet); return defs; },
@@ -219,10 +222,84 @@ test('default discovery honors native scope and bridges single-call Host tools, 
   assert.deepEqual([...agyMcpTools(ctx, agent, toolSet).keys()], offered.filter(name => name !== withdrawn));
   withdrawn = '';
   assert.deepEqual([...agyMcpTools(ctx, agent, toolSet, ['*']).keys()], offered);
-  for (const mode of ['workspace-write', 'read-only']) {
-    assert.deepEqual([...agyMcpTools(ctx, agent, toolSet, ['*'], false, mode).keys()], [...offered, ...confined]);
+  for (const mode of ['full', 'review', 'workspace-write', 'read-only']) {
+    const tools = agyMcpTools(ctx, agent, toolSet, ['*'], false, mode);
+    const restricted = mode === 'workspace-write' || mode === 'read-only';
+    assert.deepEqual([...tools.keys()], restricted ? [...offered, ...confined] : offered);
+    const shells = agyMcpDeclarations(tools, agyMcpTerminalTools(tools)).filter(tool => confined.includes(tool.name));
+    assert.deepEqual(shells.map(tool => tool.name), restricted ? ['bash', 'pwsh'] : []);
+    assert.ok(shells.every(tool => tool._meta['antigravity/alwaysLoad'] === true));
   }
   for (const prefixes of [[], ['remote'], ['office']]) assert.equal(agyMcpTools(ctx, agent, toolSet, prefixes).size, 0);
+});
+
+test('Desktop permission switches replace the ACP bridge and expose the installed shell only in restricted turns', { timeout: 25_000 }, async t => {
+  let prompting;
+  const h = await createTurnHost(t, { releasedReader: true, desktopRequests: true, nativeWorkingDirectory: true, withWorkingDirectory: true,
+    acpPrompt: turn => prompting.resolve(turn),
+    mountSubscription({ scope, makeSession }) {
+      let saved;
+      mountLocalGoogle(scope, {}, {
+        async open(signal, params = {}) {
+          const session = makeSession({ ...params, signal, captureHistory: false });
+          await session.open(params.officialId);
+          return session;
+        },
+        readBinding: () => saved,
+        async writeBinding(_id, binding) { saved = binding; },
+        async dispose() {},
+      });
+    },
+    async mountTools({ mount, cwd, root }) {
+      const [policy, approval, subprocess, sandbox, shell, shellEnv, pwsh] = await Promise.all([
+        'dsh-sandbox-policy', 'dsh-user-approval', 'dsh-subprocess-local', 'dsh-sandbox-local', 'dsh-pwsh-sandbox', 'dsh-shell-env', 'dsh-tool-pwsh',
+      ].map(name => import(`@deepseek-ai/${name}`)));
+      await mount(policy.default, { mode: 'danger-full-access', workspaceRoot: cwd });
+      await mount(approval.default, { policy: 'never' });
+      await mount(subprocess.default);
+      await mount(sandbox.default);
+      await mount(shell.default, { cwd });
+      await mount(shellEnv, { dshHome: root });
+      await mount(pwsh);
+    },
+  });
+  const id = await h.create(), session = h.agent(id).session;
+  ok(await h.select(id, selection));
+  const servers = [], officialIds = new Set();
+  for (const [sandbox, approval, direct] of [
+    ['danger-full-access', 'never', false], ['danger-full-access', 'ask', false],
+    ['workspace-write', 'ask', true], ['read-only', 'ask', true], ['danger-full-access', 'never', false],
+  ]) {
+    setSandboxMode(session, sandbox);
+    setApprovalPolicy(session, approval);
+    prompting = Promise.withResolvers();
+    ok(await h.prompt(id, `Check ${sandbox} with ${approval} approvals`));
+    const turn = await Promise.race([prompting.promise, h.idle(id).then(() => assert.fail('ACP prompt was not dispatched'))]);
+    const server = turn.mcpServers[0];
+    officialIds.add(turn.sessionId);
+    const rpc = async (method, params) => (await fetch(server.url, { method: 'POST', signal: t.signal,
+      headers: { authorization: server.headers[0].value },
+      body: JSON.stringify({ jsonrpc: '2.0', id: randomUUID(), method, params }) })).json();
+    try {
+      const previous = servers.at(-1);
+      if (previous) {
+        assert.notEqual(server.name, previous.name);
+        assert.equal(h.acpExits.at(-1), turn.sessionId, 'previous ACP process closed before dispatch');
+      }
+      servers.push(server);
+      const { tools } = (await rpc('tools/list')).result;
+      assert.equal(tools.some(tool => tool.name === 'pwsh' && tool._meta['antigravity/alwaysLoad']), direct);
+      assert.ok(!tools.some(tool => tool.name === 'bash'));
+      if (sandbox === 'read-only' && process.platform === 'win32') {
+        const args = { description: 'Read the confined PowerShell language mode', command: '$ExecutionContext.SessionState.LanguageMode' };
+        const response = await rpc('tools/call', { name: 'pwsh', arguments: args });
+        assert.equal(response.result?.isError, false, JSON.stringify(response));
+        assert.match(response.result.content[0].text, /^ConstrainedLanguage(?:\r?\n|$)/u);
+      }
+    } finally { turn.update('Checked'); turn.reply(); await h.idle(id); }
+  }
+  assert.equal(officialIds.size, 1);
+  assert.equal(h.acpCalls.filter(call => call.method === 'session/resume').length, 4);
 });
 
 test('MCP conversion preserves ordered text, raster bytes, and reviewed structured values without leaking presentationMeta', async () => {

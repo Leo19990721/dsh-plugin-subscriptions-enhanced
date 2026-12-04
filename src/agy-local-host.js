@@ -4,7 +4,7 @@ import { isAgyReadOnlyRefPath, matchesAgyReadOnlyRef, withinAgyWritableRoots } f
 import { LlmAdapter, LlmError, createUserMessage, resolveRetryPolicy, isAgentLoopRequest } from '@deepseek-ai/dsh-llm';
 import { backgroundSummary, currentGoalContext, isBackgroundNotice, prepareLocalHistory, localPrompt, localSubmissions, readCurrentGoal } from './agy-local-context.js';
 import { backgroundEvent, backgroundWave, trackAgyTool } from './agy-local-background.js';
-import { agyMcpDeclarations, agyMcpTools, openAgyMcp } from './agy-local-mcp.js';
+import { agyMcpDeclarations, agyMcpTerminalTools, agyMcpTools, openAgyMcp } from './agy-local-mcp.js';
 import { isAgyClaudeModel, isLocalAgyModel } from './agy-identity.js';
 import { normalizeGoogleQuota, peekGoogleQuota } from './subscription-quota.js';
 import { redactRemoteGoogleQuota, remoteGoogleQuotaView } from './remote-quota-host.js';
@@ -719,13 +719,13 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
           runtime.workspaceFingerprint?.(cwd, turnSignal), runtime.proxyFingerprint?.(turnSignal),
         ]);
         const compaction = agent.session.snapshotEvents().findLast(event => event.type === 'compaction/summary' && event.seq < step)?.seq ?? -1;
-        // On-demand capabilities always use the current lease; only the
-        // eagerly cached declarations (or a bridge appearing/disappearing)
-        // require reopening the official conversation.
-        const declarations = agyMcpDeclarations(tools);
+        // On-demand calls use the current lease. Reopen when the bridge,
+        // cached declarations or restricted-mode instructions must change.
+        const terminalTools = mode === 'workspace-write' || mode === 'read-only' ? agyMcpTerminalTools(tools) : undefined;
+        const declarations = agyMcpDeclarations(tools, terminalTools);
         const nativeSchedules = tools.has('schedule_create') || tools.has('schedule_edit');
         const routeKey = (workspace, proxy) => JSON.stringify([mode, approvalPolicy, workspaceRoot, additionalWritableRoots,
-          preset, persona, workspace, proxy, compaction, useMcp, nativeSchedules, declarations]);
+          preset, persona, workspace, proxy, compaction, useMcp, nativeSchedules, terminalTools, declarations]);
         const createdAt = agent.session.header.createdAt;
         const stored = chat.binding ?? await runtime.readBinding?.(id);
         const binding = stored?.createdAt === createdAt ? stored : undefined;
@@ -760,7 +760,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
                    if (!chat.running && !chat.bg) abandon(chat);
                  },
                 nativeSubagents: tools.has('subagent'), nativeQuestions: tools.has('ask_user_question'),
-                nativeSchedules, mcpServers: bridge?.servers,
+                nativeSchedules, terminalTools, mcpServers: bridge?.servers,
                 async onPermission(params, control) {
                   if (chat.epoch !== epoch || !chat.foregroundPermission) return cancelledPermission;
                   epoch.approvals++;

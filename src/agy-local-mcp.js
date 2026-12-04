@@ -7,11 +7,18 @@ const serverPrefix = name => name === 'remote' ? ['remote_', 'mcp__remote__'] : 
 const nativeSubagentTools = new Set(['subagent', 'send_message', 'list_agents', 'wait_agent', 'list_subagent_models']);
 const isSubagentTool = name => nativeSubagentTools.has(name) || name === 'subagent_fork' || name === 'interrupt_agent';
 const imageGenerateTools = new Set(['image_generate', 'dsh_subscriptions_image_generate']);
+const shellTools = ['bash', 'pwsh'];
 // DSH's registry exposes scoped definitions, not a built-in/plugin origin flag.
 const dshFileAndTerminalTools = new Set([
   'read', 'write', 'edit', 'apply_patch', 'str_replace_editor', 'glob', 'grep', 'read_image',
-  'bash', 'pwsh', 'terminal_open', 'terminal_send', 'terminal_read', 'terminal_signal', 'terminal_close', 'terminal_list',
+  ...shellTools, 'terminal_open', 'terminal_send', 'terminal_read', 'terminal_signal', 'terminal_close', 'terminal_list',
 ]);
+
+/** Shell routes are derived from the same live tool set as the catalog. */
+export const agyMcpTerminalTools = tools => ({
+  shell: shellTools.filter(name => tools.has(name)),
+  persistent: tools.has('terminal_open') && tools.has('terminal_send'),
+});
 const agyOverlaps = new Set([...dshFileAndTerminalTools, 'web_search', 'web_fetch']);
 const isExecutorTransport = name => name === 'run_code'; // PTC's transport is not a native registry call.
 // Structured values are opt-in; dynamically bridged tools keep their public
@@ -57,7 +64,7 @@ const gatewayTools = prefix => [
 ];
 
 /** The CLI may cache declarations on open; re-open if a direct schema changes. */
-export const agyMcpDeclarations = tools => [...tools.values()].filter(tool => directTool(tool.name))
+export const agyMcpDeclarations = (tools, { shell = [] } = {}) => [...tools.values()].filter(tool => directTool(tool.name) || shell.includes(tool.name))
   .sort((a, b) => a.name < b.name ? -1 : a.name === b.name ? 0 : 1)
   .map(tool => ({ ...wireTool(tool), _meta: eager }));
 

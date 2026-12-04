@@ -11,7 +11,7 @@ import { agyWindowsEnv, discoverAgyExecutable } from '../lib/agy-launch.js';
 import { createLocalAgy } from '../lib/agy-local-runtime.js';
 
 await import('./runtime-hook.mjs');
-const [{ agyLocalPermission }, { agyMcpDeclarations, agyMcpTools, openAgyMcp }, { Context }, { ToolsService, projectToolSchema }, { SystemPrompt }] = await Promise.all([
+const [{ agyLocalPermission }, { agyMcpDeclarations, agyMcpTerminalTools, agyMcpTools, openAgyMcp }, { Context }, { ToolsService, projectToolSchema }, { SystemPrompt }] = await Promise.all([
   import('../lib/agy-local-host.js'), import('../lib/agy-local-mcp.js'), import('@deepseek-ai/cordis'), import('@deepseek-ai/dsh-tools'), import('@deepseek-ai/dsh-system-prompt'),
 ]);
 
@@ -139,8 +139,9 @@ try {
   const modelSelection = { provider: 'antigravity', model: 'synthetic' };
   async function turns(permissionMode, officialId, modes) {
     const toolSet = await ctx.tools.resolve({ modelSelection, signal: controller.signal });
-    const tools = agyMcpTools(ctx, undefined, toolSet, ['*'], true);
-    bridge = await openAgyMcp(ctx, { declarations: agyMcpDeclarations(tools) });
+    const tools = agyMcpTools(ctx, undefined, toolSet, ['*'], true, permissionMode);
+    const terminalTools = agyMcpTerminalTools(tools);
+    bridge = await openAgyMcp(ctx, { declarations: agyMcpDeclarations(tools, terminalTools) });
     bridgePrefix = `mcp_${bridge.servers[0].name}_`;
     const services = new Map([
       ['sandboxPolicy', { resolve: () => ({ mode: permissionMode, workspaceRoot: cwd }) }],
@@ -151,7 +152,7 @@ try {
     const permissions = [];
     try {
       session = await runtime.open(controller.signal, { id: `local-session-${permissionMode}`, cwd, mode: permissionMode, officialId,
-        mcpServers: bridge.servers, nativeSubagents: true, nativeQuestions: true,
+        mcpServers: bridge.servers, terminalTools, nativeSubagents: true, nativeQuestions: true,
         async onPermission(params, signal) {
           const { toolCall, options } = params;
           const decision = await agyLocalPermission(ctx, agent, params, signal, [], bridge);
@@ -164,7 +165,8 @@ try {
         simulate = { mode };
         const beforeTurn = later.length;
         const lease = new AbortController();
-        const mcpTurn = { tools, toolSet, signal: AbortSignal.any([controller.signal, lease.signal]), canCall: () => wireOpen };
+        const mcpTurn = { agent, mode: permissionMode, modelSelection, servers: ['*'], allowSubagents: true,
+          signal: AbortSignal.any([controller.signal, lease.signal]), canCall: () => wireOpen };
         bridge.setTurn(mcpTurn);
         const beforePermissions = permissions.length;
         await session.prepare({ model: session.options.model.currentValue }, controller.signal);

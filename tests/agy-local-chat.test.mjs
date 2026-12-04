@@ -234,6 +234,7 @@ for (const [mode, kind, relativePaths, decision, expected, approval = 'ask', nat
   ['workspace-write', 'fetch', [], undefined, 'allow', 'never'],
   ['read-only', 'read', ['note.txt'], undefined, 'allow', 'never'],
   ['read-only', 'edit', ['note.txt'], undefined, 'deny', 'never'],
+  ['read-only', 'execute', [], undefined, 'deny'],
   ['danger-full-access', 'execute', [], 'allowed-always', 'always', 'ask', false],
   ['danger-full-access', 'execute', [], 'allowed-always', 'allow', 'ask', false, false],
   ['read-only', 'edit', ['note.txt'], undefined, 'deny'],
