@@ -13,7 +13,7 @@ function agyDockRoute(model) {
 
 // The original badge remembers its last subscription for unrecognized providers.
 // Do not mount it at all on Antigravity: no fallback Codex pill or legacy polling.
-function ComposerSubscriptionUsage({ rpc, currentModel, t, agyT, quotaState, sessionId, remoteQuotaClient, useAgyDockModel }) {
+function ComposerSubscriptionUsage({ rpc, remote, currentModel, t, agyT, quotaState, sessionId, remoteQuotaClient, useAgyDockModel }) {
   const model = useAgyDockModel(readAgyDockModel);
   const legacySelection = react.useState();
   const ownership = react.useSyncExternalStore(remoteQuotaClient.subscribe, remoteQuotaClient.getSnapshot);
@@ -28,7 +28,7 @@ function ComposerSubscriptionUsage({ rpc, currentModel, t, agyT, quotaState, ses
   }
   const route = agyDockRoute(model);
   if (route === 'hidden') return null;
-  if (route === 'antigravity') return react.createElement(AgyUsageBadge, { key: sessionId, rpc, t, agyT, quotaState });
+  if (route === 'antigravity') return react.createElement(AgyUsageBadge, { key: sessionId, rpc, remote, t, agyT, quotaState });
   return react.createElement(SubscriptionUsageBadge, { rpc, currentModel, t, legacySelection });
 }
 
@@ -86,10 +86,70 @@ const agyDockCss = `
 }
 `;
 
-function AgyUsageBadge({ rpc, t = fallbackTranslate, agyT = fallbackAgyTranslate, quotaState }) {
+const AGY_QUOTA_DOCK_MAX_AGE_MS = 10 * 60_000;
+
+function watchAgyDockQuota(rpc, quotaState, remote) {
+  let timer, unsubscribe, offModels, statusRequest;
+  const options = { maxAgeMs: AGY_QUOTA_DOCK_MAX_AGE_MS };
+  const stopRefresh = () => {
+    clearTimeout(timer);
+    unsubscribe?.();
+    unsubscribe = undefined;
+  };
+  const schedule = () => {
+    clearTimeout(timer);
+    const dueAt = quotaState.nextRefreshAt(options.maxAgeMs);
+    if (dueAt !== Infinity) timer = setTimeout(check, Math.max(AGY_QUOTA_MIN_RETRY_MS, dueAt - Date.now()));
+  };
+  function check() {
+    if (document.visibilityState === 'hidden') return;
+    void quotaState.query(rpc, options);
+    schedule();
+  }
+  async function readStatus() {
+    stopRefresh();
+    statusRequest?.abort();
+    const request = new AbortController();
+    statusRequest = request;
+    const { signal } = request;
+    // During recovery the native model directory retains the last routable IDs for sending.
+    let result;
+    try { result = await rpc.call('/api', agySection, { action: 'status' }, signal); }
+    catch { return; }
+    if (signal.aborted || document.visibilityState === 'hidden' || normalizeAgyResult(result).status !== 'ready') return;
+    unsubscribe = quotaState.subscribe(schedule);
+    check();
+  }
+  const stopWatching = () => {
+    offModels?.();
+    offModels = undefined;
+    statusRequest?.abort();
+    stopRefresh();
+  };
+  const onVisibility = () => {
+    if (document.visibilityState === 'hidden') stopWatching();
+    else {
+      offModels ??= remote?.$on?.('llm/models-updated', provider => {
+        if (provider === 'antigravity') void readStatus();
+      });
+      void readStatus();
+    }
+  };
+  document.addEventListener('visibilitychange', onVisibility);
+  onVisibility();
+  return () => {
+    document.removeEventListener('visibilitychange', onVisibility);
+    stopWatching();
+  };
+}
+
+function AgyUsageBadge({ rpc, remote, t = fallbackTranslate, agyT = fallbackAgyTranslate, quotaState }) {
   const mode = useUsageBadgeMode();
   const { quota, busy, failed } = react.useSyncExternalStore(quotaState.subscribe, quotaState.getSnapshot);
   const visible = mode !== 'hidden' && !!rpc;
+  react.useEffect(() => {
+    if (visible) return watchAgyDockQuota(rpc, quotaState, remote);
+  }, [visible, rpc, quotaState, remote]);
   return AgyUsageBadgeView({ visible, t, agyT, quota, busy, failed, stale: failed,
     refresh: () => quotaState.query(rpc, { force: true }), read: () => quotaState.query(rpc, { maxAgeMs: AGY_QUOTA_VIEW_MAX_AGE_MS }) });
 }

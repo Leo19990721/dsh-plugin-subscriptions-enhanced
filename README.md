@@ -20,7 +20,7 @@
 - **目标模式**：在 Gemini 会话使用 `/goal`，或让它使用 `create_goal`、`get_goal`、`update_goal`。每次对话都能看到当前未完成目标；自动续跑由 DSH 原生队列和轮次上限管理。自 `0.4.19` 起，目标轮同样复用普通对话的 ACP 会话、沿用当前 DSH 会话权限与审批，并支持中途插话。在同一管理页关闭「允许目标模式（/goal）自动续跑」即可立即停止，也可以设置 `google.allowGoalContinuation: false`。默认开启；重新开启后可在 DSH 恢复目标。
 - **本机插件事件**：已安装插件可用 `source.kind: 'plugin:<name>'` 通过 DSH 原生队列唤醒用户已交互过的根会话，复用当前 ACP 会话和权限；`form: 'instructions'` 不是提醒。默认开启，在插件配置里设 `google.allowPluginReminders: false` 可热关闭。
 
-选用 Google Antigravity 时，**聊天输入框下方的订阅用量胶囊**显示本机缓存。打开用量弹窗或展开 **设置 → 模型 → Google Antigravity → 管理**时，沿用 5 分钟内且未跨重置时间的结果，过期则按需查询；也可点「刷新」。多个窗口同时查询会合并为一次，不在后台定时查询。
+从 `0.4.28` 起，在本机会话选用已连接的 Google Antigravity 时，**聊天输入框下方的订阅用量胶囊**会自动加载额度。胶囊可见且页面在前台时，每 10 分钟或跨过额度重置时间自动刷新。打开用量弹窗或展开 **设置 → 模型 → Google Antigravity → 管理**时，共享 5 分钟内且未跨重置时间的缓存，过期则自动查询。也可点「刷新」，多个窗口同时查询会合并为一次，不弹终端。
 
 可以在插件的 `google` 配置里覆盖 `executable`、`dataDir` 和 `agentsFile`（为空则不加载全局规则）。`proxy` 默认 `auto`：先用已启用的订阅代理，再看代理环境变量，最后走 Windows 当前用户的系统代理；可填明确的代理地址，填 `direct` 或空字符串则直连。订阅代理支持 SOCKS5 和 SOCKS5h。省略 `mcp` 时自动发现；可填写服务器名限定范围（`remote` 也包含原生 Remote 工具），`[]` 不转接这些工具。原生子代理工具是否可用由当前 DSH 预设决定，不受此 MCP 服务器名单影响。
 

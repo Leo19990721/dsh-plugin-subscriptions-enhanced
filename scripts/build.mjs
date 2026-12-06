@@ -63,6 +63,7 @@ client = replaceOnce(client, `			currentModel: createCurrentModelReader(models, 
 		})
 	}, SubscriptionUsageBadge));`, `			currentModel: createCurrentModelReader(models, sessionId),
 			sessionId, agyT, quotaState, remoteQuotaClient,
+			remote: ctx.get('remote'),
 			hooks: { agyDockModel: agyDockModelStore(models, sessionId) }
 		})
 	}, ComposerSubscriptionUsage));`);

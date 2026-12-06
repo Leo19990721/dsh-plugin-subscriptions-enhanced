@@ -611,6 +611,9 @@ function EnhancedGoogleRow({ sectionId, state, open, toggle, t, agyT, rpc }) {
         : agyT(status);
   const expanded = open || busy === 'login';
   const checkQuota = state.checkQuota;
+  react.useEffect(() => {
+    if (expanded && connected) checkQuota(false);
+  }, [expanded, connected, checkQuota]);
   const quotaEnabled = connected && !checking && !busy;
   const errorText = state.error === true ? agyT('authFailed') : state.error;
 

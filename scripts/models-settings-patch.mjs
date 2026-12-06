@@ -70,10 +70,7 @@ export function patchModelsSettings(client, replaceOnce) {
 	const attempts = react.useSyncExternalStore(loginState.subscribe, loginState.getSnapshot);
 	const statusGeneration = react.useRef(0);
 	const googleStatus = useEnhancedGoogleStatus(rpc, props.quotaState, props.remote);
-	const toggleGoogle = () => {
-		if (openProvider !== "google-local" && googleStatus.connected) googleStatus.checkQuota(false);
-		setOpenProvider(current => current === "google-local" ? void 0 : "google-local");
-	};
+	const toggleGoogle = () => setOpenProvider(current => current === "google-local" ? void 0 : "google-local");
 	const agyT = props.agyT ?? fallbackAgyTranslate;`);
   replace('const { rpc } = props;', 'const { rpc, loginState } = props;');
   replace('\tconst [deviceCodes, setDeviceCodes] = (0, react.useState)({});\n', '');

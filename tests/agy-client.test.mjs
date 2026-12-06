@@ -222,6 +222,11 @@ const available = status => ({ ok: true, value: { status, modelCount: status ===
 const agyCalls = f => f.calls.filter(c => c.args[1] === endpoint);
 
 const quotaCalls = f => agyCalls(f).filter(c => c.args[2].action === 'quota');
+const statusCalls = f => agyCalls(f).filter(c => c.args[2].action === 'status');
+async function resolveDockStatus(f, status = 'ready') {
+  statusCalls(f).at(-1).resolve(available(status));
+  await nextTick();
+}
 const dockPill = tree => nodes(tree).find(n => n.props?.className === 'dsh-subscription-usage-pill');
 const dockDialog = tree => nodes(tree).find(n => n.props?.role === 'dialog');
 const dockRefresh = tree => nodes(tree).find(n => n.props?.className === 'dsh-agy-dock-refresh');
@@ -263,7 +268,7 @@ test('the single dock entry swaps out the original badge only for Antigravity; u
   assert.equal(f.calls.length, 0);
 });
 
-test('Antigravity loads quota on open, reuses fresh cache, and refreshes when opened after expiry', async t => {
+test('Antigravity loads on mount, reuses fresh cache, and refreshes when opened after expiry', async t => {
   const f = activate('zh', Date.parse(localTime(22, 13, 40, 9)));
   f.models.set('one', selected());
   f.models.set('two', selected());
@@ -273,9 +278,11 @@ test('Antigravity loads quota on open, reuses fresh cache, and refreshes when op
   assert.equal(quotaCalls(f).length, 0, 'render itself has no side effects');
   const unmount = f.mount();
   t.after(unmount);
-  assert.equal(quotaCalls(f).length, 0, 'visible mount does not query Google');
+  await nextTick();
+  await resolveDockStatus(f);
+  assert.equal(quotaCalls(f).length, 1, 'visible and ready mount automatically loads quota');
   tree = render();
-  assert.match(dockPill(tree).props['aria-label'], /点击查看用量/);
+  assert.match(dockPill(tree).props['aria-label'], /正在查询额度/);
   const open = dockPill(tree).props.onClick;
   open(); open();
   assert.equal(quotaCalls(f).length, 1, 'opening the badge coalesces the quota request');
@@ -292,7 +299,7 @@ test('Antigravity loads quota on open, reuses fresh cache, and refreshes when op
   assert.equal(dockRefresh(tree).props['aria-disabled'], false);
   f.docEvents.get('keydown')({ key: 'Escape' });
   assert.equal(dockDialog(render()), undefined);
-  assert.equal(f.docEvents.size, 0, 'closing the panel releases its handlers');
+  assert.deepEqual([...f.docEvents.keys()], ['visibilitychange'], 'closing the panel leaves only the foreground refresh watcher');
   unmount();
   assert.equal(f.docEvents.size, 0);
   assert.equal(f.timers.size, 0);
@@ -320,6 +327,7 @@ test('failed automatic checks cool down, manual refresh can retry, and remote se
   const render = () => f.renderBadge(f.dock('one'));
   render();
   t.after(f.mount());
+  await resolveDockStatus(f);
   dockPill(render()).props.onClick();
   quotaCalls(f)[0].resolve({ ok: false });
   await nextTick();
@@ -328,12 +336,16 @@ test('failed automatic checks cool down, manual refresh can retry, and remote se
   dockPill(render()).props.onClick();
   f.advance(minute - 1);
   assert.equal(quotaCalls(f).length, 1, 'reopening during cooldown does not retry');
-  dockRefresh(render()).props.onClick();
-  assert.equal(quotaCalls(f).length, 2, 'manual refresh bypasses cooldown');
-  quotaCalls(f)[1].resolve(quotaFixture(63, new Date(f.now()).toISOString()));
-  await nextTick();
   f.advance(1);
-  assert.equal(quotaCalls(f).length, 2, 'success resets the retry timer');
+  assert.equal(quotaCalls(f).length, 2, 'the visible dock retries at the end of the cooldown');
+  quotaCalls(f)[1].resolve({ ok: false });
+  await nextTick();
+  dockRefresh(render()).props.onClick();
+  assert.equal(quotaCalls(f).length, 3, 'manual refresh bypasses cooldown');
+  quotaCalls(f)[2].resolve(quotaFixture(63, new Date(f.now()).toISOString()));
+  await nextTick();
+  f.advance(minute);
+  assert.equal(quotaCalls(f).length, 3, 'success returns to the ordinary refresh cadence');
   f.models.set('dsh-peer:["host-1","session","s1"]', selected());
   assert.equal(f.dock('dsh-peer:["host-1","session","s1"]'), null);
   f.models.set('dsh-peer:["host-1","session","s1"]', selected('codex'));
@@ -496,28 +508,111 @@ test('stock global Remote is fail-closed until confirmed; fast 404 restores the 
   assert.equal(f.dock(peer('s1')), null);
 });
 
-test('parking a ready Google composer never schedules quota checks, even at a reset or on focus', async t => {
+test('visible dock refreshes every ten minutes and pauses when hidden or switched away', async () => {
+  const f = activate('zh', Date.parse(localTime(22, 13, 40, 9)));
+  f.models.set('one', selected());
+  const render = () => f.renderBadge(f.dock('one'));
+  const resolveLatest = async () => {
+    quotaCalls(f).at(-1).resolve(quotaFixture(63, new Date(f.now()).toISOString()));
+    await nextTick();
+  };
+  f.setVisibility('hidden');
+  render();
+  const unmount = f.mount();
+  assert.equal(statusCalls(f).length, 0);
+  f.setVisibility('visible');
+  await resolveDockStatus(f);
+  assert.equal(quotaCalls(f).length, 1);
+  await resolveLatest();
+  f.advance(10 * minute - 1);
+  assert.equal(quotaCalls(f).length, 1);
+  f.advance(1);
+  assert.equal(quotaCalls(f).length, 2);
+  f.setVisibility('hidden');
+  await resolveLatest();
+  assert.equal(f.timers.size, 0, 'an in-flight result cannot reschedule the hidden page');
+  f.modelsUpdated('antigravity');
+  assert.equal(statusCalls(f).length, 1, 'hidden page unsubscribes from model updates');
+  f.advance(11 * minute);
+  assert.equal(quotaCalls(f).length, 2);
+  f.setVisibility('visible');
+  await resolveDockStatus(f);
+  assert.equal(quotaCalls(f).length, 3, 'returning to the foreground catches up');
+  await resolveLatest();
+  f.setBadgeMode('hidden');
+  assert.equal(render(), null);
+  assert.equal(f.timers.size, 0);
+  assert.equal(f.docEvents.size, 0);
+  f.advance(11 * minute);
+  f.modelsUpdated('antigravity');
+  assert.equal(statusCalls(f).length, 2);
+  f.setBadgeMode('recent');
+  render();
+  await resolveDockStatus(f);
+  assert.equal(quotaCalls(f).length, 4);
+  f.models.set('one', selected('codex'));
+  assert.equal(f.dock('one').type.name, 'SubscriptionUsageBadge');
+  unmount();
+  await resolveLatest();
+  assert.equal(f.timers.size, 0, 'a late response cannot restart an unmounted timer');
+  assert.equal(f.docEvents.size, 0);
+});
+
+test('the dock catches each reset once, including one crossed in the background', async t => {
   const f = activate('zh', Date.parse(localTime(22, 13, 40, 9)));
   f.models.set('one', selected());
   const render = () => f.renderBadge(f.dock('one'));
   render();
   t.after(f.mount());
-  f.setVisibility('hidden');
-  f.advance(11 * minute);
-  f.setVisibility('visible');
-  assert.equal(quotaCalls(f).length, 0);
-  assert.equal(f.timers.size, 0);
-  dockPill(render()).props.onClick();
-  quotaCalls(f)[0].resolve(quotaFixture(63, new Date(f.now()).toISOString(), new Date(f.now() + minute).toISOString()));
-  await nextTick();
-  f.advance(11 * minute);
-  f.setVisibility('hidden');
-  f.setVisibility('visible');
+  await resolveDockStatus(f);
+  const firstReset = new Date(f.now() + 2 * minute).toISOString();
+  const resolveLatest = async resetAt => {
+    quotaCalls(f).at(-1).resolve(quotaFixture(63, new Date(f.now()).toISOString(), resetAt));
+    await nextTick();
+  };
+  await resolveLatest(firstReset);
+  f.advance(2 * minute - 1);
   assert.equal(quotaCalls(f).length, 1);
-  assert.equal(f.timers.size, 0);
+  f.advance(1);
+  assert.equal(quotaCalls(f).length, 2, 'refreshes at reset without waiting ten minutes');
+  await resolveLatest(firstReset);
+  f.advance(5 * minute - 1);
   dockPill(render()).props.onClick();
-  dockPill(render()).props.onClick();
-  assert.equal(quotaCalls(f).length, 2, 'opening a stale cache refreshes on demand');
+  assert.equal(quotaCalls(f).length, 2, 'a past reset in a new sample does not invalidate the cache');
+  f.advance(5 * minute + 1);
+  assert.equal(quotaCalls(f).length, 3);
+  await resolveLatest(new Date(f.now() + minute).toISOString());
+  f.setVisibility('hidden');
+  f.advance(minute);
+  assert.equal(quotaCalls(f).length, 3);
+  f.setVisibility('visible');
+  await resolveDockStatus(f);
+  assert.equal(quotaCalls(f).length, 4, 'a reset invalidates a still-young sample on return');
+});
+
+test('a routable saved Google model starts watching only while actual status is ready', async t => {
+  const f = activate('zh');
+  f.models.set('one', selected());
+  f.renderBadge(f.dock('one'));
+  t.after(f.mount());
+  await resolveDockStatus(f, 'signed-out');
+  for (const status of ['missing-cli', 'unavailable']) {
+    f.modelsUpdated('antigravity');
+    await resolveDockStatus(f, status);
+    f.advance(11 * minute);
+    assert.equal(quotaCalls(f).length, 0);
+    assert.equal(f.timers.size, 0);
+  }
+  f.modelsUpdated('antigravity');
+  await resolveDockStatus(f);
+  quotaCalls(f)[0].resolve(quotaFixture(63, new Date(f.now()).toISOString()));
+  await nextTick();
+  assert.equal(f.timers.size, 1);
+  f.modelsUpdated('antigravity');
+  assert.equal(f.timers.size, 0, 'status changes suspend the existing timer before rechecking');
+  await resolveDockStatus(f, 'unavailable');
+  f.advance(11 * minute);
+  assert.equal(quotaCalls(f).length, 1, 'retained model IDs do not keep querying while unavailable');
 });
 
 test('settings and dock share quota, one in-flight refresh, and reset invalidates stale replies', async t => {
@@ -531,11 +626,13 @@ test('settings and dock share quota, one in-flight refresh, and reset invalidate
   const page = () => nodes(f.render());
   const dock = () => f.renderBadge(f.dock('one'));
   page().find(n => n.props?.id?.endsWith('-manage')).props.onClick();
+  assert.equal(quotaCalls(f).length, 0, 'the toggle only changes expansion');
   page();
   assert.equal(quotaCalls(f).length, 1, 'expanding Manage automatically starts a query');
-  const shownDock = dock();
+  dock();
   t.after(f.mount());
-  dockPill(shownDock).props.onClick();
+  await resolveDockStatus(f);
+  dockPill(dock()).props.onClick();
   assert.equal(quotaCalls(f).length, 1, 'settings and composer join the same request');
   quotaCalls(f)[0].resolve(quotaFixture());
   await nextTick();
