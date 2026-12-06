@@ -86,49 +86,10 @@ const agyDockCss = `
 }
 `;
 
-const AGY_QUOTA_DOCK_MAX_AGE_MS = 10 * 60_000;
-
-function watchAgyDockQuota(rpc, quotaState) {
-  let timer, unsubscribe;
-  const options = { maxAgeMs: AGY_QUOTA_DOCK_MAX_AGE_MS };
-  const clearTimer = () => clearTimeout(timer);
-  const schedule = () => {
-    clearTimer();
-    if (document.visibilityState === 'hidden') return;
-    const dueAt = quotaState.nextRefreshAt(options.maxAgeMs);
-    if (dueAt === Infinity) return; // The pending result will reschedule us.
-    timer = setTimeout(check, Math.max(AGY_QUOTA_MIN_RETRY_MS, dueAt - Date.now()));
-  };
-  function check() {
-    if (document.visibilityState !== 'hidden') void quotaState.query(rpc, options);
-    schedule();
-  }
-  const onVisibility = () => {
-    if (document.visibilityState === 'hidden') {
-      clearTimer();
-      unsubscribe?.();
-      unsubscribe = undefined;
-    } else {
-      unsubscribe ??= quotaState.subscribe(schedule);
-      check();
-    }
-  };
-  document.addEventListener('visibilitychange', onVisibility);
-  onVisibility();
-  return () => {
-    document.removeEventListener('visibilitychange', onVisibility);
-    unsubscribe?.();
-    clearTimer();
-  };
-}
-
 function AgyUsageBadge({ rpc, t = fallbackTranslate, agyT = fallbackAgyTranslate, quotaState }) {
   const mode = useUsageBadgeMode();
   const { quota, busy, failed } = react.useSyncExternalStore(quotaState.subscribe, quotaState.getSnapshot);
   const visible = mode !== 'hidden' && !!rpc;
-  react.useEffect(() => {
-    if (visible) return watchAgyDockQuota(rpc, quotaState);
-  }, [visible, rpc, quotaState]);
   return AgyUsageBadgeView({ visible, t, agyT, quota, busy, failed, stale: failed,
     refresh: () => quotaState.query(rpc, { force: true }), read: () => quotaState.query(rpc, { maxAgeMs: AGY_QUOTA_VIEW_MAX_AGE_MS }) });
 }

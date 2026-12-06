@@ -97,6 +97,7 @@ test('Models footer waits for its native declaration and exposes existing RPC wi
   const events = new Map();
   const slot = {};
   const ctx = {
+    get: () => undefined,
     on(name, fn) { events.set(name, fn); },
     effect(create) { effects.push(create()); },
     slots: {

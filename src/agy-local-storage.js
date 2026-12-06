@@ -226,10 +226,12 @@ async function mirrorFingerprint(dir, signal) {
   if (await visit(dir)) return hash.digest('hex');
 }
 
+const skillMirrorPaths = settingsDir => [join(settingsDir, 'skills'), join(dirname(settingsDir), 'config', 'skills')];
+
 /** Materialize the inventory in the private agy home before the CLI scans it. */
 export async function syncAgySkills(inventory, settingsDir, signal) {
   if (!await ordinaryAgyDirectory(settingsDir)) throw new Error('Unsafe Antigravity settings directory');
-  const legacy = join(settingsDir, 'skills'), migrated = join(dirname(settingsDir), 'config', 'skills');
+  const [legacy, migrated] = skillMirrorPaths(settingsDir);
   const legacyEntry = await entryAt(legacy), migratedEntry = await entryAt(migrated);
   if (migratedEntry && !await ordinaryAgyDirectory(migrated)) throw new Error('Unsafe Antigravity skills directory');
   const alias = legacyEntry?.isSymbolicLink() && await officialSkillsAlias(legacy, migrated);
@@ -284,7 +286,7 @@ export async function removeAgySessionCaches(root) {
   if (!await ordinaryAgyDirectory(root)) return;
   const gemini = join(root, 'home', '.gemini');
   const settings = join(gemini, 'antigravity-cli'), config = join(gemini, 'config');
-  const legacy = join(settings, 'skills'), migrated = join(config, 'skills');
+  const [legacy, migrated] = skillMirrorPaths(settings);
   const local = join(root, 'local');
   const removeDir = path => rm(path, { recursive: true, force: true, maxRetries: 2 });
   if (await ordinaryAgyDirectory(local)) {
@@ -326,6 +328,21 @@ function permissionPath(value, cwd) {
   if (path.split(process.platform === 'win32' ? /[\\/]/u : '/').includes('..')) return;
   const absolute = resolve(cwd, path);
   if (isLocalAgyPath(absolute)) return absolute;
+}
+
+/** Resolve only this session's managed mirror, including the CLI's known migration alias. */
+export async function agySkillMirrorAccess(settingsDir, value, cwd, read) {
+  const path = permissionPath(value, cwd);
+  if (!path) return;
+  const [legacy, migrated] = skillMirrorPaths(settingsDir);
+  const spelling = [legacy, migrated].find(root => encloses(root, path));
+  if (!spelling) return;
+  if (!read) return false;
+  try {
+    const root = spelling === legacy && await officialSkillsAlias(legacy, migrated) ? migrated : spelling;
+    const part = relative(spelling, path);
+    return !sameAgyPath(part, mirrorMarker) && await mirrorOwned(root) && await ordinaryAgyFile(join(root, part));
+  } catch { return false; }
 }
 
 /** Capture an exact, ordinary local file identity; neither directories nor aliases create grants. */

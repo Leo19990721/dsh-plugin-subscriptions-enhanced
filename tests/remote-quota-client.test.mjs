@@ -31,11 +31,14 @@ function fixture() {
     watch: (id, target) => cache.watch(service, id, owners[id], target), latest: () => calls.at(-1) };
 }
 
-test('empty or stale remote target reads first, starts a scoped refresh, and polls to a fresh snapshot', async () => {
+test('remote Google quota reads the cache and follows only a requested refresh', async () => {
   const f = fixture(), watch = f.watch('s1', agy);
   assert.equal(f.latest().action, 'read');
   f.latest().reply(snapshot({ used: 32 }));
   await tick();
+  assert.equal(f.calls.length, 1, 'opening a session does not query Google');
+  assert.equal(f.timers.size, 0);
+  watch.refresh();
   assert.deepEqual(f.latest().options, agy);
   f.latest().reply(snapshot({ percent: 41, stale: true, refreshing: true }));
   await tick();

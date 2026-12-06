@@ -107,8 +107,15 @@ function activate(lang, now = Date.now(), { stockStatus } = {}) {
     calls.push({ args, ...reply });
     return reply.promise;
   } } };
+  const modelUpdates = new Set();
+  const remote = { $on(event, fn) {
+    assert.equal(event, 'llm/models-updated');
+    modelUpdates.add(fn);
+    return () => modelUpdates.delete(fn);
+  } };
   exports.apply({
     get(name) {
+      if (name === 'remote') return remote;
       if (name === 'modelDirectories') return { directoryFor: id => ({ store: { getSnapshot: () => models.get(id) } }) };
       assert.equal(name, 'connection'); return connection;
     },
@@ -149,6 +156,7 @@ function activate(lang, now = Date.now(), { stockStatus } = {}) {
   }
   return {
     slots, locales, calls, models, timers, events, docEvents, stockCalls,
+    modelsUpdated(provider) { for (const fn of modelUpdates) fn(provider); },
     now: () => now,
     setBadgeMode(mode) { badgeMode = mode; },
     setQuotaMode(mode) { quotaMode = mode; },
@@ -255,7 +263,7 @@ test('the single dock entry swaps out the original badge only for Antigravity; u
   assert.equal(f.calls.length, 0);
 });
 
-test('Antigravity loads on mount, reuses quota under five minutes, and refreshes stale data on open', async t => {
+test('Antigravity loads quota on open, reuses fresh cache, and refreshes when opened after expiry', async t => {
   const f = activate('zh', Date.parse(localTime(22, 13, 40, 9)));
   f.models.set('one', selected());
   f.models.set('two', selected());
@@ -265,12 +273,12 @@ test('Antigravity loads on mount, reuses quota under five minutes, and refreshes
   assert.equal(quotaCalls(f).length, 0, 'render itself has no side effects');
   const unmount = f.mount();
   t.after(unmount);
-  assert.equal(quotaCalls(f).length, 1, 'visible mount automatically loads quota');
+  assert.equal(quotaCalls(f).length, 0, 'visible mount does not query Google');
   tree = render();
-  assert.match(dockPill(tree).props['aria-label'], /正在查询额度/);
+  assert.match(dockPill(tree).props['aria-label'], /点击查看用量/);
   const open = dockPill(tree).props.onClick;
   open(); open();
-  assert.equal(quotaCalls(f).length, 1, 'an open on initial load joins the pending check');
+  assert.equal(quotaCalls(f).length, 1, 'opening the badge coalesces the quota request');
   tree = render();
   assert.equal(dockRefresh(tree).props['aria-disabled'], true);
   assert.ok(nodes(tree).some(n => n.props?.role === 'status' && n.children.includes('正在查询额度…')));
@@ -284,7 +292,7 @@ test('Antigravity loads on mount, reuses quota under five minutes, and refreshes
   assert.equal(dockRefresh(tree).props['aria-disabled'], false);
   f.docEvents.get('keydown')({ key: 'Escape' });
   assert.equal(dockDialog(render()), undefined);
-  assert.deepEqual([...f.docEvents.keys()], ['visibilitychange'], 'closing the panel releases its handlers');
+  assert.equal(f.docEvents.size, 0, 'closing the panel releases its handlers');
   unmount();
   assert.equal(f.docEvents.size, 0);
   assert.equal(f.timers.size, 0);
@@ -488,94 +496,28 @@ test('stock global Remote is fail-closed until confirmed; fast 404 restores the 
   assert.equal(f.dock(peer('s1')), null);
 });
 
-test('visible dock refreshes every ten minutes, pauses in the background and cleans up on hide or route switch', async () => {
+test('parking a ready Google composer never schedules quota checks, even at a reset or on focus', async t => {
   const f = activate('zh', Date.parse(localTime(22, 13, 40, 9)));
   f.models.set('one', selected());
   const render = () => f.renderBadge(f.dock('one'));
-  const resolveLatest = async () => {
-    quotaCalls(f).at(-1).resolve(quotaFixture(63, new Date(f.now()).toISOString()));
-    await nextTick();
-  };
-  f.setVisibility('hidden');
   render();
-  const unmount = f.mount();
+  t.after(f.mount());
+  f.setVisibility('hidden');
+  f.advance(11 * minute);
+  f.setVisibility('visible');
   assert.equal(quotaCalls(f).length, 0);
   assert.equal(f.timers.size, 0);
-  f.setVisibility('visible');
-  assert.equal(quotaCalls(f).length, 1);
-  await resolveLatest();
-  assert.equal(f.timers.size, 1);
-  f.advance(10 * minute - 1);
-  assert.equal(quotaCalls(f).length, 1);
-  f.advance(1);
-  assert.equal(quotaCalls(f).length, 2);
-  await resolveLatest();
-  f.setVisibility('hidden');
-  assert.equal(f.timers.size, 0);
-  f.advance(11 * minute);
-  assert.equal(quotaCalls(f).length, 2);
-  f.setVisibility('visible');
-  assert.equal(quotaCalls(f).length, 3, 'returning to the foreground catches up');
-  await resolveLatest();
-  f.setBadgeMode('hidden');
-  assert.equal(render(), null);
-  assert.equal(f.timers.size, 0);
-  assert.equal(f.docEvents.size, 0);
-  f.advance(11 * minute);
-  assert.equal(quotaCalls(f).length, 3);
-  f.setBadgeMode('recent');
-  render();
-  assert.equal(quotaCalls(f).length, 4);
-  f.models.set('one', selected('codex'));
-  assert.equal(f.dock('one').type.name, 'SubscriptionUsageBadge');
-  unmount();
-  await resolveLatest();
-  assert.equal(f.timers.size, 0, 'a late response cannot restart an unmounted timer');
-  assert.equal(f.docEvents.size, 0);
-  f.setVisibility('hidden');
-  f.advance(11 * minute);
-  f.setVisibility('visible');
-  assert.equal(quotaCalls(f).length, 4);
-});
-
-test('a reset triggers one catch-up even if the server keeps reporting a past reset', async t => {
-  const f = activate('zh', Date.parse(localTime(22, 13, 40, 9)));
-  f.models.set('one', selected());
-  const render = () => f.renderBadge(f.dock('one'));
-  render();
-  t.after(f.mount());
-  const resetAt = new Date(f.now() + 2 * minute).toISOString();
-  const resolveLatest = async () => {
-    quotaCalls(f).at(-1).resolve(quotaFixture(63, new Date(f.now()).toISOString(), resetAt));
-    await nextTick();
-  };
-  await resolveLatest();
-  f.advance(2 * minute - 1);
-  assert.equal(quotaCalls(f).length, 1);
-  f.advance(1);
-  assert.equal(quotaCalls(f).length, 2, 'refreshes at reset without waiting ten minutes');
-  await resolveLatest();
-  f.advance(2 * minute);
   dockPill(render()).props.onClick();
-  assert.equal(quotaCalls(f).length, 2, 'old reset does not trigger another refresh on open');
-  f.advance(8 * minute - 1);
-  assert.equal(quotaCalls(f).length, 2, 'old reset does not trigger another timer');
-  f.advance(1);
-  assert.equal(quotaCalls(f).length, 3, 'normal ten-minute cadence resumes');
-});
-
-test('returning to the foreground catches a reset while the cached quota is still young', async t => {
-  const f = activate('zh', Date.parse(localTime(22, 13, 40, 9)));
-  f.models.set('one', selected());
-  f.renderBadge(f.dock('one'));
-  t.after(f.mount());
   quotaCalls(f)[0].resolve(quotaFixture(63, new Date(f.now()).toISOString(), new Date(f.now() + minute).toISOString()));
   await nextTick();
+  f.advance(11 * minute);
   f.setVisibility('hidden');
-  f.advance(minute);
-  assert.equal(quotaCalls(f).length, 1);
   f.setVisibility('visible');
-  assert.equal(quotaCalls(f).length, 2);
+  assert.equal(quotaCalls(f).length, 1);
+  assert.equal(f.timers.size, 0);
+  dockPill(render()).props.onClick();
+  dockPill(render()).props.onClick();
+  assert.equal(quotaCalls(f).length, 2, 'opening a stale cache refreshes on demand');
 });
 
 test('settings and dock share quota, one in-flight refresh, and reset invalidates stale replies', async t => {
@@ -659,8 +601,17 @@ test('Google Antigravity appears in outer connected list when ready and inside A
   assert.equal(method, endpoint);
   assert.equal(JSON.stringify(request), '{"action":"status"}');
 
-  // Resolve as ready: Google Antigravity moves straight into the outer connected list.
-  statusCall.resolve(available('ready'));
+  statusCall.resolve(available('unavailable'));
+  await nextTick();
+  f.modelsUpdated('codex');
+  await nextTick();
+  assert.equal(agyCalls(f).length, 1);
+  f.modelsUpdated('antigravity');
+  await nextTick();
+  const recovered = agyCalls(f).at(-1);
+  assert.notEqual(recovered, statusCall);
+  assert.equal(recovered.args[2].action, 'status');
+  recovered.resolve(available('ready'));
   await nextTick();
   view = f.render();
   const connectedRow = nodes(view).find(n => n.props?.['data-subscription-provider'] === 'antigravity');

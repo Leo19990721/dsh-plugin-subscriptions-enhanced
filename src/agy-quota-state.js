@@ -1,5 +1,4 @@
 const AGY_QUOTA_VIEW_MAX_AGE_MS = 5 * 60_000;
-const AGY_QUOTA_MIN_RETRY_MS = 1_000;
 const AGY_QUOTA_FAILURE_RETRY_MS = 60_000;
 
 function agyQuotaDueAt(quota, maxAgeMs) {
@@ -27,11 +26,8 @@ export function createAgyQuotaState(endpoint) {
     snapshot = next;
     for (const notify of listeners) notify();
   };
-  const nextRefreshAt = (maxAgeMs = Infinity) => pending ? Infinity
-    : Math.max(agyQuotaDueAt(snapshot.quota, maxAgeMs), retryAt);
   return {
     getSnapshot: () => snapshot,
-    nextRefreshAt,
     subscribe(notify) {
       listeners.add(notify);
       return () => listeners.delete(notify);
@@ -43,7 +39,7 @@ export function createAgyQuotaState(endpoint) {
       publish(empty);
     },
     async query(rpc, { force = false, maxAgeMs } = {}) {
-      if (!rpc || pending || (!force && Date.now() < nextRefreshAt(maxAgeMs))) return;
+      if (!rpc || pending || (!force && Date.now() < Math.max(agyQuotaDueAt(snapshot.quota, maxAgeMs), retryAt))) return;
       const request = new AbortController();
       pending = request;
       publish({ ...snapshot, busy: true, failed: false });
@@ -56,7 +52,7 @@ export function createAgyQuotaState(endpoint) {
       } catch { /* Keep the previous successful result and show a localized error. */ }
       if (pending !== request) return;
       pending = undefined;
-      retryAt = Date.now() + (quota ? AGY_QUOTA_MIN_RETRY_MS : AGY_QUOTA_FAILURE_RETRY_MS);
+      retryAt = quota ? -Infinity : Date.now() + AGY_QUOTA_FAILURE_RETRY_MS;
       publish({ quota: quota ?? snapshot.quota, busy: false, failed: !quota });
     },
   };

@@ -1,8 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { stat } from 'node:fs/promises';
-import { isAgyReadOnlyRefPath, matchesAgyReadOnlyRef, withinAgyWritableRoots } from './agy-local-storage.js';
+import { agyReadOnlyRef, isAgyReadOnlyRefPath, matchesAgyReadOnlyRef, withinAgyWritableRoots } from './agy-local-storage.js';
 import { LlmAdapter, LlmError, createUserMessage, resolveRetryPolicy, isAgentLoopRequest } from '@deepseek-ai/dsh-llm';
-import { backgroundSummary, currentGoalContext, isBackgroundNotice, prepareLocalHistory, localPrompt, localSubmissions, readCurrentGoal } from './agy-local-context.js';
+import { backgroundSummary, currentGoalContext, isBackgroundNotice, prepareLocalHistory, localPrompt, localSubmissions,
+  previousLocalAttachments, readCurrentGoal, verifyLocalAttachment } from './agy-local-context.js';
 import { backgroundEvent, backgroundWave, trackAgyTool } from './agy-local-background.js';
 import { agyMcpDeclarations, agyMcpTerminalTools, agyMcpTools, openAgyMcp } from './agy-local-mcp.js';
 import { isAgyClaudeModel, isLocalAgyModel } from './agy-identity.js';
@@ -21,6 +22,7 @@ const NO_RETRY = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'Google s
 // DSH-side budget; the ACP model selector does not advertise context windows.
 const DSH_CONTEXT_BUDGET = 1_000_000;
 const CATALOG_RETRY_MS = 5_000;
+const RECOVERY_CHECK_MS = 3_000;
 const ACP_IDLE_MS = 10 * 60_000;
 const GC_START_DELAY_MS = 30_000;
 const GC_INTERVAL_MS = 60 * 60_000;
@@ -115,7 +117,7 @@ function executionPolicy(agent, ctx) {
     ?? ctx.get('workingDirectory'))?.get(agent.session) ?? agent.session.header.cwd ?? sandbox?.workspaceRoot };
 }
 
-export async function agyLocalPermission(ctx, agent, params, signal, readOnlyRefs, bridge) {
+export async function agyLocalPermission(ctx, agent, params, signal, readOnlyAccess, bridge) {
   const policy = executionPolicy(agent, ctx);
   const { toolCall, options } = params;
   if (signal.aborted || !Array.isArray(options) || !options.length || options.length > 16) return cancelledPermission;
@@ -153,11 +155,9 @@ export async function agyLocalPermission(ctx, agent, params, signal, readOnlyRef
     if (!paths.length || paths.length > 32) return selected(deny);
     permittedPaths = async () => {
       for (const subject of paths) {
-        const grant = readOnlyRefs.find(ref => isAgyReadOnlyRefPath(subject, policy.cwd, ref));
-        if (grant) {
-          if (toolCall.kind !== 'read' || !await matchesAgyReadOnlyRef(subject, policy.cwd, grant)) return false;
-        } else if (!await withinAgyWritableRoots(subject, policy.cwd, policy.workspaceRoot,
-          policy.mode === 'workspace-write' ? policy.additionalWritableRoots : [])) return false;
+        const access = await readOnlyAccess?.(subject, policy.cwd, toolCall.kind === 'read', signal);
+        if (access === false || (access === undefined && !await withinAgyWritableRoots(subject, policy.cwd, policy.workspaceRoot,
+          policy.additionalWritableRoots))) return false;
       }
       return true;
     };
@@ -165,8 +165,9 @@ export async function agyLocalPermission(ctx, agent, params, signal, readOnlyRef
   }
   if (signal.aborted) return cancelledPermission;
   if (!samePolicy()) return selected(deny);
-  // A no-prompt session may proceed with operations already inside its policy.
-  if (policy.approvalPolicy === 'never') return selected(allow ?? deny);
+  // Host-validated reads are already within the session's scope. A read
+  // approval must never promote to a persistent ACP grant.
+  if ((restricted && toolCall.kind === 'read') || policy.approvalPolicy === 'never') return selected(allow ?? deny);
   if (!policy.approval) return selected(deny);
   const reason = String(toolCall.title ?? toolCall.kind ?? '工具操作').replace(/[\p{Cc}\p{Cf}]/gu, ' ').slice(0, 1000);
   const approvalSignal = AbortSignal.any([signal, AbortSignal.timeout(120_000)]);
@@ -204,9 +205,36 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
   let catalog, catalogError, images = false, loading, authInFlight, quotaFlight, quotaCache;
   let remoteQuota, remoteQuotaFailed = false;
   let status = 'unchecked';
-  let failedAt = -Infinity;
+  let failedAt = -Infinity, failedProxyFingerprint, observation, recoveryTimer;
 
-  function refresh(options, imageSupport = false, notify = true, reasoning = new Map(), emptyStatus = 'unavailable', fault) {
+  function stopRecovery() {
+    clearTimeout(recoveryTimer);
+    recoveryTimer = undefined;
+  }
+
+  const proxyChanged = fingerprint => fingerprint !== undefined && fingerprint !== failedProxyFingerprint;
+
+  function watchRecovery() {
+    if (!runtime.recoveryFingerprint || recoveryTimer || loading || status !== 'unavailable' || lifetime.signal.aborted) return;
+    recoveryTimer = setTimeout(async () => {
+      recoveryTimer = undefined;
+      try {
+        const fingerprint = await observeRecovery();
+        if (!loading && status === 'unavailable' && !lifetime.signal.aborted && proxyChanged(fingerprint)) {
+          await probeCatalog(true, fingerprint);
+        }
+      } finally { watchRecovery(); }
+    }, RECOVERY_CHECK_MS).unref();
+  }
+
+  function observeRecovery() {
+    observation ??= Promise.resolve().then(() => runtime.recoveryFingerprint?.(lifetime.signal)).catch(() => {
+      if (!lifetime.signal.aborted) ctx.logger.warn('Could not read the Antigravity local network state.');
+    }).finally(() => { observation = undefined; });
+    return observation;
+  }
+
+  function refresh(options, { imageSupport = false, notify = true, reasoning = new Map(), emptyStatus = 'unavailable', fault, fingerprint } = {}) {
     const next = modelRows(options, imageSupport, reasoning);
     const nextStatus = next.length ? 'ready' : emptyStatus;
     // The native send controller checks listModels before stream(). Retain
@@ -219,43 +247,70 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
     catalogError = fault;
     status = nextStatus;
     if (status === 'signed-out' || status === 'missing-cli') clearQuota();
-    failedAt = status === 'unavailable' ? Date.now() : -Infinity;
+    if (status === 'unavailable') {
+      failedAt = Date.now();
+      failedProxyFingerprint = fingerprint;
+      watchRecovery();
+    } else {
+      failedAt = -Infinity;
+      failedProxyFingerprint = undefined;
+      stopRecovery();
+    }
     if (notify && changed && !lifetime.signal.aborted) ctx.emit('llm/models-updated', GOOGLE);
   }
 
-  async function inspect(force = false, forSend = false) {
-    const retry = status === 'unavailable' && Date.now() - failedAt >= CATALOG_RETRY_MS;
-    const sendRetry = forSend && (status === 'unavailable' || !catalog?.length)
-      && status !== 'signed-out' && status !== 'missing-cli';
-    if (!loading && (force || sendRetry || retry || !catalog) && !lifetime.signal.aborted) {
-      const notify = force || status !== 'unchecked';
-      loading = (async () => {
-        let session;
-        try {
-          session = await runtime.open(lifetime.signal);
-          const initial = session.options;
-          const reasoning = new Map([[initial.model.currentValue, reasoningOf(initial.thoughtLevel)]]);
-          const probe = AbortSignal.any([lifetime.signal, AbortSignal.timeout(5_000)]);
-          // The catalog uses an isolated session. Model setters only, no inference.
-          for (const { value } of initial.model.options) {
-            if (probe.aborted) break;
-            if (!isLocalAgyModel(value) || reasoning.has(value)) continue;
-            try {
-              const selected = await session.prepare({ model: value }, probe);
-              reasoning.set(value, reasoningOf(selected.thoughtLevel));
-            } catch {
-              // Real failures fence this session. Preserve the initial catalog
-              // and use the known fallback for unconfirmed models.
-              if (!session.options) break;
-            }
+  function probeCatalog(force, fingerprint) {
+    if (loading || lifetime.signal.aborted) return loading;
+    stopRecovery();
+    const notify = force || status !== 'unchecked';
+    return loading = (async () => {
+      let session;
+      // Remember what was in use at the start: changes while ACP is opening
+      // must still be detectable if that attempt fails.
+      fingerprint ??= await observeRecovery();
+      if (lifetime.signal.aborted) return;
+      try {
+        session = await runtime.open(lifetime.signal);
+        const initial = session.options;
+        const reasoning = new Map([[initial.model.currentValue, reasoningOf(initial.thoughtLevel)]]);
+        const probe = AbortSignal.any([lifetime.signal, AbortSignal.timeout(5_000)]);
+        // The catalog uses an isolated session. Model setters only, no inference.
+        for (const { value } of initial.model.options) {
+          if (probe.aborted) break;
+          if (!isLocalAgyModel(value) || reasoning.has(value)) continue;
+          try {
+            const selected = await session.prepare({ model: value }, probe);
+            reasoning.set(value, reasoningOf(selected.thoughtLevel));
+          } catch {
+            // Real failures fence this session. Preserve the initial catalog
+            // and use the known fallback for unconfirmed models.
+            if (!session.options) break;
           }
-          refresh(initial, session.capabilities?.promptCapabilities?.image === true, notify, reasoning);
-        } catch (error) {
+        }
+        if (!lifetime.signal.aborted) refresh(initial, {
+          imageSupport: session.capabilities?.promptCapabilities?.image === true, notify, reasoning, fingerprint,
+        });
+      } catch (error) {
+        if (!lifetime.signal.aborted) {
           const fault = asLocalError(error);
-          refresh(undefined, false, notify, undefined,
-            fault.code === 'AGY_LOGIN_REQUIRED' ? 'signed-out' : fault.code === 'AGY_CLI_UNAVAILABLE' ? 'missing-cli' : 'unavailable', fault);
-        } finally { await session?.close().catch(() => {}); }
-      })().finally(() => { loading = undefined; });
+          const emptyStatus = fault.code === 'AGY_LOGIN_REQUIRED' ? 'signed-out' : fault.code === 'AGY_CLI_UNAVAILABLE' ? 'missing-cli' : 'unavailable';
+          refresh(undefined, { notify, emptyStatus, fault, fingerprint });
+        }
+      } finally { await session?.close().catch(() => {}); }
+    })().finally(() => { loading = undefined; watchRecovery(); });
+  }
+
+  async function inspect(force = false, forSend = false) {
+    const pending = loading;
+    if (pending) await pending;
+    if (!loading && !lifetime.signal.aborted) {
+      const unavailable = status === 'unavailable';
+      if (!pending && (force || !catalog || (unavailable && (forSend || Date.now() - failedAt >= CATALOG_RETRY_MS)))) {
+        probeCatalog(force);
+      } else if (unavailable) {
+        const fingerprint = await observeRecovery();
+        if (status === 'unavailable' && proxyChanged(fingerprint)) probeCatalog(force, fingerprint);
+      }
     }
     await loading;
     return { status, modelCount: catalog?.length ?? 0 };
@@ -684,7 +739,29 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
           throw catalogError ?? asLocalError({ code: status === 'ready' ? 'model-unavailable' : 'connection-failed' });
         }
         const { cwd, mode, approvalPolicy, workspaceRoot, additionalWritableRoots } = executionPolicy(agent, ctx);
-        const readOnlyRefs = [];
+        const readOnlyRefs = new Map();
+        const attachments = ctx.get('attachments');
+        const restricted = mode === 'workspace-write' || mode === 'read-only';
+        const previousAttachments = restricted ? previousLocalAttachments(agent.session, step, attachments) : undefined;
+        const archivePath = runtime.historyArchivePath?.(id);
+        const archiveRef = archivePath && { path: archivePath };
+        const addReadOnlyRef = ref => readOnlyRefs.set(ref.path, ref);
+        const readOnlyAccess = async (subject, from, read, signal) => {
+          const skill = await chat.session?.skillMirrorAccess?.(subject, from, read);
+          if (skill !== undefined) return skill;
+          const grant = [...readOnlyRefs.values()].find(ref => isAgyReadOnlyRefPath(subject, from, ref));
+          if (grant) return read && await matchesAgyReadOnlyRef(subject, from, grant);
+          if (isAgyReadOnlyRefPath(subject, from, archiveRef)) return false;
+          for (const [path, attachment] of previousAttachments ?? []) {
+            if (!isAgyReadOnlyRefPath(subject, from, { path })) continue;
+            if (!read) return false;
+            try {
+              const verified = await verifyLocalAttachment(attachments, attachment, signal);
+              addReadOnlyRef(verified);
+              return await matchesAgyReadOnlyRef(subject, from, verified);
+            } catch { return false; }
+          }
+        };
         const preset = composedPreset(ctx, agent);
         const currentPersona = selectedPreset => resolveAgyPresetPersona(agent.ctx, { provider: GOOGLE, model: request.model })
           ?? (selectedPreset === WRITING_PRESET ? WRITING_PERSONA : undefined);
@@ -696,8 +773,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
             && JSON.stringify(current.additionalWritableRoots) === JSON.stringify(additionalWritableRoots)
             && current.cwd === cwd && composedPreset(ctx, agent) === preset && currentPersona(preset) === persona;
         };
-        const blocks = await localPrompt(inputs.flatMap(message => message.content), ctx.get('attachments'), turnSignal,
-          { onReadOnlyRef: ref => readOnlyRefs.push(ref) });
+        const blocks = await localPrompt(inputs.flatMap(message => message.content), attachments, turnSignal, { onReadOnlyRef: addReadOnlyRef });
         const toolsService = ctx.get('tools');
         // Native tools keep their own policies; sandbox mode isn't a tool allowlist.
         const subagents = agent.ctx.get('subagents') ?? ctx.get('subagents');
@@ -797,8 +873,12 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
           });
           const currentBlocks = goalText ? [...blocks, { type: 'text', text: goalText }] : blocks;
           const contextText = await prepareLocalHistory(agent.session, step, chat.binding.throughTurn, {
-            prompt: currentBlocks, throughStep: chat.binding.throughStep, archivePath: runtime.historyArchivePath?.(id), signal: turnSignal, onReadOnlyRef: ref => readOnlyRefs.push(ref),
+            prompt: currentBlocks, throughStep: chat.binding.throughStep, archivePath, signal: turnSignal,
           });
+          if (restricted && archivePath) {
+            const ref = await agyReadOnlyRef(archivePath);
+            if (ref) addReadOnlyRef(ref);
+          }
           turnSignal.throwIfAborted();
           if (chat.bg) continue;
           const writeStarted = Promise.withResolvers();
@@ -825,9 +905,9 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
               chat.armedPluginReminder = chat.armed && pluginReminder;
               chat.armedModel = model;
               chat.activeTools ??= new Set();
-              chat.policy = samePolicy; chat.refs = readOnlyRefs;
+              chat.policy = samePolicy; chat.refs = readOnlyAccess;
               foregroundPermission = chat.foregroundPermission = (params, control, bridge) => samePolicy()
-                ? agyLocalPermission(ctx, agent, params, control, readOnlyRefs, bridge) : cancelledPermission;
+                ? agyLocalPermission(ctx, agent, params, control, readOnlyAccess, bridge) : cancelledPermission;
             },
             onTerminal() { wireOpen = false; setPromptBusy = undefined; lease.abort(); chat.bridge?.clearTurn(mcpTurn); },
             onToolActivity: value => { if (chat.activeTools) trackAgyTool(chat.activeTools, value); },
@@ -878,8 +958,12 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
           const cleanup = await closeChat(chat);
           const fault = asLocalError(localErrorCode(cleanup) === ACP.CLOSE_TIMEOUT ? cleanup : error);
           if (['AGY_CONNECTION_FAILED', 'AGY_PROCESS_EXIT', 'AGY_PROCESS_IO', 'AGY_TIMEOUT', 'AGY_CLI_START_FAILED', 'AGY_PROTOCOL_ERROR']
-            .includes(fault.code)) refresh(undefined);
-          else if (fault.code === 'AGY_LOGIN_REQUIRED') refresh(undefined, false, true, undefined, 'signed-out', fault);
+            .includes(fault.code) && status === 'ready') {
+            const fingerprint = await observeRecovery();
+            if (status === 'ready' && !lifetime.signal.aborted) refresh(undefined, { fault, fingerprint });
+          } else if (fault.code === 'AGY_LOGIN_REQUIRED' && status !== 'signed-out' && !lifetime.signal.aborted) {
+            refresh(undefined, { emptyStatus: 'signed-out', fault });
+          }
           throw fault;
         }
         // Finish the native DSH step normally so it can claim nextStep. An
@@ -980,6 +1064,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
   }, 'Antigravity storage GC');
   ctx.effect(() => async () => {
     lifetime.abort();
+    stopRecovery();
     await Promise.allSettled([...chats.values()].map(closeChat));
     await runtime.dispose();
     chats.clear();

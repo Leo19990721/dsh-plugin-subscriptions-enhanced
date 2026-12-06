@@ -4,9 +4,9 @@ import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import test from 'node:test';
 import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { agyProxyEnv } from '../src/agy-local-proxy.js';
+import os, { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
+import { agyProxyEnv, windowsProxy } from '../src/agy-local-proxy.js';
 import { HANDOFF_TEXT_BYTES, localHistory, localPrompt, prepareLocalHistory } from '../src/agy-local-context.js';
 import { agentsSkillsPath, inventoryAgyWorkspace, isAgyReadOnlyRefPath, matchesAgyReadOnlyRef, syncAgySkills, withinAgyWritableRoots } from '../src/agy-local-storage.js';
 import { agyProgress } from '../src/agy-local-progress.js';
@@ -92,6 +92,37 @@ test('automatic Google proxy reads the upstream subscriptions JSON contract and 
   assert.equal((await agyProxyEnv('auto', parent, os)).HTTPS_PROXY, 'http://updated.invalid:8888');
 });
 
+test('Windows resolves static HTTPS proxies locally and invokes the original resolver only when needed', {
+  skip: process.platform !== 'win32' && 'Windows proxy registry',
+}, async () => {
+  const parent = { SystemRoot: process.env.SystemRoot };
+  const sample = ({ server = '127.0.0.1:8878', enabled = 1, bypass = '', pac = '', flags = '03' } = {}) => ({
+    settings: `\r\nHKEY_CURRENT_USER\\Internet Settings\r\n    ProxyEnable    REG_DWORD    0x${enabled}\r\n    ProxyServer    REG_SZ    ${server}\r\n    ProxyOverride    REG_SZ    ${bypass}\r\n    AutoConfigURL    REG_SZ    ${pac}\r\n`,
+    connections: `\r\n    DefaultConnectionSettings    REG_BINARY    4600000000000000${flags}000000\r\n`,
+  });
+  for (const [settings, expected, dynamic] of [
+    [{}, 'http://127.0.0.1:8878', false],
+    [{ enabled: 0 }, undefined, false],
+    [{ server: 'http=127.0.0.1:8878;https=127.0.0.1:8879' }, 'http://127.0.0.1:8879', false],
+    [{ server: 'http=127.0.0.1:8878' }, undefined, false],
+    [{ bypass: 'https://*.googleapis.com:443;<local>' }, undefined, false],
+    [{ pac: 'file:///fixture.pac', enabled: 0 }, 'http://127.0.0.1:8890/', true],
+    [{ flags: '09', enabled: 0 }, 'http://127.0.0.1:8890/', true],
+  ]) {
+    const { settings: local, connections } = sample(settings);
+    const commands = [];
+    const result = await windowsProxy(parent, async (command, args, options) => {
+      assert.equal(options.windowsHide, true);
+      commands.push(basename(command));
+      if (basename(command) === 'reg.exe') return { stdout: args.includes('DefaultConnectionSettings') ? connections : local };
+      assert.match(args.at(-1), /GetSystemWebProxy.*GetProxy/u);
+      return { stdout: 'http://127.0.0.1:8890/\r\n' };
+    });
+    assert.equal(result, expected);
+    assert.deepEqual(commands, ['reg.exe', 'reg.exe', ...(dynamic ? ['powershell.exe'] : [])]);
+  }
+});
+
 test('each ACP launch fingerprints the current exact child proxy environment', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-agy-proxy-launch-')));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -115,11 +146,23 @@ test('each ACP launch fingerprints the current exact child proxy environment', a
     },
   });
   t.after(() => runtime.dispose());
+  const card = (base = false) => ({ ...(base && { Ethernet: [{ family: 'IPv4', address: '192.0.2.5', internal: false }] }),
+    Mihomo: [{ family: 'IPv4', address: '198.18.0.1', internal: false }] });
+  const network = t.mock.method(os, 'networkInterfaces', () => ({}));
+  const offline = await runtime.recoveryFingerprint(signal);
+  network.mock.mockImplementation(() => card());
+  const tun = await runtime.recoveryFingerprint(signal);
+  assert.notEqual(tun, offline, 'TUN appears without proxy configuration');
+  network.mock.mockImplementation(() => card(true));
+  assert.notEqual(await runtime.recoveryFingerprint(signal), tun);
+  assert.equal(resolutions, 0, 'recovery never resolves a PAC or builds a child environment');
   await update('fixture1');
+  const savedRoute = await runtime.recoveryFingerprint(signal);
   const original = await runtime.proxyFingerprint(signal);
   assert.match(original, /^[a-f0-9]{64}$/u);
   assert.equal(spawns.length, 0);
   await update('fixture2');
+  assert.notEqual(await runtime.recoveryFingerprint(signal), savedRoute, 'saved proxy changes wake recovery without reading its contents');
   const session = await runtime.open(signal, { id: 'fixture', cwd: root });
   assert.equal(resolutions, 2, 'the launch does not reuse a prior observation or resolve a second time');
   assert.equal(spawns.at(-1).HTTPS_PROXY, 'http://synthetic:fixture2@proxy.invalid:3128');

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile } from 'node:fs/promises';
+import { mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
 import { HANDOFF_TEXT_BYTES } from '../src/agy-local-context.js';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -7,6 +7,7 @@ import test from 'node:test';
 import { setTimeout as delay } from 'node:timers/promises';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { agyLocalPermission, mountLocalGoogle } from '../src/agy-local-host.js';
+import { agySkillMirrorAccess, inventoryAgyWorkspace, syncAgySkills } from '../src/agy-local-storage.js';
 import { openAgyMcp } from '../src/agy-local-mcp.js';
 import { Config } from '../lib/index.js';
 import { apply as applyGoogle } from '../lib/agy-local-plugin.js';
@@ -24,13 +25,13 @@ const handoff = prompt => prompt.find(block => block.type === 'text' && block.te
 const end = (h, id) => h.events(id).findLast(e => e.type === 'turn/end')?.data.reason;
 
 async function fixture(t, options) {
-  const { bindings = new Map(), opened = [], catalogProbe, workspaceFingerprint, proxyFingerprint, archive, rawConfig, ...settings } = options;
+  const { bindings = new Map(), opened = [], catalogProbe, workspaceFingerprint, proxyFingerprint, recoveryFingerprint, archive, skillMirrorAccess, rawConfig, ...settings } = options;
   let google;
   const h = await createTurnHost(t, { releasedReader: true, withCompaction: true, withRetry: true, desktopRequests: true,
     ...settings, async mountSubscription({ scope, makeSession, root }) {
       const sessions = new Set();
       const runtime = {
-        workspaceFingerprint, proxyFingerprint,
+        workspaceFingerprint, proxyFingerprint, recoveryFingerprint,
         historyArchivePath: archive ? () => join(root, 'dsh-history-archive.md') : undefined,
         async open(signal, { cwd, officialId, mode, persona, mcpServers, onPermission } = {}) {
           opened.push({ officialId, mode, persona });
@@ -41,7 +42,7 @@ async function fixture(t, options) {
           catch (error) { await session.close(); throw error; }
           sessions.add(session);
           return { id: session.id, get options() { return session.options; }, get capabilities() { return session.capabilities; },
-            prepare: session.prepare, runTurn: session.runTurn,
+            skillMirrorAccess, prepare: session.prepare, runTurn: session.runTurn,
             async close() { try { await session.close(); } finally { sessions.delete(session); } } };
         },
         readBinding: id => bindings.get(id),
@@ -200,12 +201,76 @@ test('catalog retries transient failures after cooldown and broadcasts recovery'
   assert.deepEqual(updates, ['antigravity']);
 });
 
+test('first native send after a proxy change passes admission inside the catalog cooldown', async t => {
+  let proxy = 'offline', probes = 0;
+  const h = await fixture(t, { recoveryFingerprint: async () => proxy, catalogProbe() {
+    probes++;
+    if (proxy === 'offline') throw new Error('network down');
+  } });
+  t.mock.method(Date, 'now', () => 1000);
+  const id = await h.create();
+  assert.deepEqual(await h.ctx.llm.listModels(selection.provider), []);
+  assert.equal(probes, 1);
+  proxy = 'online';
+  ok(await h.select(id, selection)); // the installed controller calls listModels before admitting the selection
+  ok(await h.prompt(id, 'first message after reconnect'));
+  await h.idle(id);
+  assert.equal(probes, 2);
+  assert.equal(calls(h).length, 1);
+  assert.equal(end(h, id).kind, 'completed');
+});
+
+test('local recovery wakes the installed catalog on change only, and stops on ready or dispose', async t => {
+  let network = 'offline', observations = 0, probes = 0;
+  const h = await fixture(t, { recoveryFingerprint() { observations++; return network; }, catalogProbe() {
+    probes++;
+    if (network !== 'tun-online') throw new Error('network down');
+  } });
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const updates = [];
+  h.ctx.on('llm/models-updated', provider => updates.push(provider), { global: true });
+  const advance = async ms => { t.mock.timers.tick(ms); await new Promise(setImmediate); };
+  assert.deepEqual(await h.google.inspect(), { status: 'unavailable', modelCount: 0 });
+  await advance(3_000);
+  await advance(3_000);
+  assert.equal(observations, 3);
+  assert.equal(probes, 1, 'the background timer never retries merely because the cooldown elapsed');
+  assert.deepEqual(updates, []);
+  network = 'new-offline-route';
+  await advance(3_000);
+  assert.equal(probes, 2);
+  await advance(3_000);
+  assert.equal(probes, 2, 'one attempt for an unchanged failed route');
+  network = 'tun-online';
+  await advance(3_000);
+  assert.deepEqual(updates, [selection.provider]);
+  assert.equal(probes, 3);
+  const catalog = ok(await h.post('session', 'modelCatalog', {})).groups.find(row => row.id === selection.provider);
+  assert.deepEqual(catalog.models.map(row => row.id), ['gemini-3.1-pro-high', 'gemini-3-flash']);
+  const ready = observations;
+  await advance(9_000);
+  assert.equal(observations, ready, 'ready leaves no recovery monitor');
+  network = 'offline';
+  assert.equal((await h.google.inspect(true)).status, 'unavailable');
+  await h.dispose();
+  const disposed = observations;
+  network = 'tun-online';
+  await advance(9_000);
+  assert.equal(observations, disposed, 'dispose cancels the pending recovery timer');
+});
+
 for (const [name, code, status] of [['signed out', 'auth-required', 'signed-out'], ['missing CLI', 'missing-cli', 'missing-cli']]) {
   test(`catalog does not repeatedly spawn while ${name}`, async t => {
     const opened = [];
-    const h = await fixture(t, { opened, catalogProbe() { throw Object.assign(new Error('unavailable'), { code }); } });
+    let observations = 0;
+    const h = await fixture(t, { opened, recoveryFingerprint() { return ++observations; },
+      catalogProbe() { throw Object.assign(new Error('unavailable'), { code }); } });
+    t.mock.timers.enable({ apis: ['setTimeout'] });
     assert.equal((await h.google.inspect()).status, status);
     assert.equal((await h.google.inspect(false, true)).status, status);
+    t.mock.timers.tick(9_000);
+    await new Promise(setImmediate);
+    assert.equal(observations, 1);
     assert.equal(opened.length, 1);
     assert.equal((await h.google.inspect(true)).status, status);
     assert.equal(opened.length, 2);
@@ -238,10 +303,10 @@ for (const [mode, kind, relativePaths, decision, expected, approval = 'ask', nat
   ['danger-full-access', 'execute', [], 'allowed-always', 'always', 'ask', false],
   ['danger-full-access', 'execute', [], 'allowed-always', 'allow', 'ask', false, false],
   ['read-only', 'edit', ['note.txt'], undefined, 'deny'],
-  ['read-only', 'read', ['note.txt'], 'allowed-once', 'allow'],
+  ['read-only', 'read', ['note.txt'], undefined, 'allow'],
   ['danger-full-access', 'execute', [], 'rejected', 'deny'],
 ]) {
-  test(`ACP ${mode} ${kind} ${relativePaths.join(', ')} ${decision ?? 'is blocked'}`, { timeout: 10_000 }, async t => {
+  test(`ACP ${mode} ${kind} ${relativePaths.join(', ')} ${decision ?? expected}`, { timeout: 10_000 }, async t => {
     const requests = [], replies = [];
     let current;
     const h = await fixture(t, { localPermissions: { mode, approval, native, request(input) {
@@ -297,24 +362,29 @@ test('proxy changes reopen the connection; a native compaction starts fresh with
   assert.doesNotMatch(JSON.stringify(prompt.prompt), /outdated raw context/);
 });
 
-test('workspace-write admits the exact uploaded document and archive only for reading', { timeout: 15_000 }, async t => {
-  const extraRoots = [], replies = [];
-  let active, targets;
+test('workspace-write keeps uploaded files and the archive read-only across turns without repeat approval', { timeout: 15_000 }, async t => {
+  const extraRoots = [], replies = [], approvals = [];
+  let active, targets, path;
   const issue = () => {
     if (!targets.length) { active.update('file permissions checked'); active.reply(); return; }
     const [kind, path] = targets.shift();
     active.ask(`permission-${replies.length}`, { toolCallId: 'file-operation', kind, locations: [{ path }] });
   };
   const h = await fixture(t, { archive: true, localAttachments: true, localPermissions: {
-    mode: 'workspace-write', approval: 'never', additionalWritableRoots: extraRoots,
+    mode: 'workspace-write', approval: 'ask', additionalWritableRoots: extraRoots,
+    request(input) { approvals.push(input); return 'allowed-once'; },
   }, apis: { onPermissionReply(_id, result) { replies.push(result.outcome.optionId); issue(); } }, acpPrompt(turn) {
     const file = turn.params.prompt.find(block => block.type === 'resource_link');
-    if (!file) { turn.update('initial answer'); turn.reply(); return; }
     active = turn;
-    const path = fileURLToPath(file.uri);
     const archive = join(h.root, 'dsh-history-archive.md');
-    targets = [['read', path], ['edit', path], ['read', archive], ['delete', archive], ['edit', join(extraRoots[0], 'allowed.txt')]];
-    assert.match(handoff(turn.params.prompt), /dsh-history-archive\.md/);
+    if (file) {
+      path = fileURLToPath(file.uri);
+      targets = [['read', path], ['read', archive], ['edit', join(extraRoots[0], 'allowed.txt')]];
+      assert.match(handoff(turn.params.prompt), /dsh-history-archive\.md/);
+    } else {
+      assert.equal(handoff(turn.params.prompt), undefined);
+      targets = [['read', path], ['read', archive], ['edit', path], ['delete', archive], ['read', join(h.root, 'neighbour.txt')]];
+    }
     issue();
   } });
   extraRoots.push(join(h.root, 'additional'));
@@ -328,7 +398,44 @@ test('workspace-write admits the exact uploaded document and archive only for re
   assert.equal(typeof receiptId, 'string', JSON.stringify(uploaded));
   ok(await h.prompt(id, [{ type: 'text', text: 'inspect attachment' }, { type: 'file', receiptId }]));
   await h.idle(id);
-  assert.deepEqual(replies, ['allow', 'deny', 'allow', 'deny', 'allow'], JSON.stringify(end(h, id)));
+  ok(await h.prompt(id, 'read the same attachment and archive again'));
+  await h.idle(id);
+  assert.deepEqual(replies, ['allow', 'allow', 'allow', 'allow', 'allow', 'deny', 'deny', 'deny'], JSON.stringify(end(h, id)));
+  assert.equal(approvals.length, 1, 'only the edit inside the additional root requested approval');
+});
+
+test('restricted ACP can read its managed skill mirror but not edit it or follow a junction outside it', async t => {
+  let settings, mirror, active;
+  const replies = [];
+  const h = await fixture(t, { skillMirrorAccess: (...args) => agySkillMirrorAccess(settings, ...args), localPermissions: {
+    mode: 'workspace-write', approval: 'ask', request() { assert.fail('mirror and denied paths must not request approval'); },
+  }, apis: { onPermissionReply(_id, result) {
+    replies.push(result.outcome.optionId); issue();
+  } }, acpPrompt(turn) { active = turn; issue(); } });
+  settings = join(h.root, 'isolated', '.gemini', 'antigravity-cli');
+  mirror = join(settings, 'skills');
+  const source = join(h.root, 'source-skills', 'fixture');
+  await Promise.all([mkdir(settings, { recursive: true }), mkdir(join(source, 'references'), { recursive: true })]);
+  await writeFile(join(source, 'SKILL.md'), '# Fixture skill');
+  await writeFile(join(source, 'references', 'notes.md'), 'notes');
+  await syncAgySkills(await inventoryAgyWorkspace({ globalSkills: join(source, '..'), signal: t.signal }), settings, t.signal);
+  await symlink(source, join(mirror, 'outside'), 'junction');
+  const requests = [
+    ['read', join(mirror, 'fixture', 'SKILL.md')], ['read', join(mirror, 'fixture', 'references', 'notes.md')],
+    ['edit', join(mirror, 'fixture', 'SKILL.md')], ['delete', join(mirror, 'fixture', 'references', 'notes.md')],
+    ['read', join(mirror, 'outside', 'SKILL.md')],
+  ];
+  function issue() {
+    const request = requests.shift();
+    if (!request) { active.update('checked skill permissions'); active.reply(); return; }
+    const [kind, path] = request;
+    active.ask(`skill-${replies.length}`, { toolCallId: 'fixture-skill', kind, locations: [{ path }] });
+  }
+  const id = await h.create();
+  ok(await h.select(id, selection));
+  ok(await h.prompt(id, 'load the skill'));
+  await h.idle(id);
+  assert.deepEqual(replies, ['allow', 'allow', 'deny', 'deny', 'deny']);
 });
 
 test('workspace context changes reopen the same official conversation on the next message', async t => {
@@ -379,7 +486,7 @@ for (const mode of ['workspace-write', 'read-only']) {
       const agent = h.agent(id);
       const params = { toolCall: { toolCallId: 'idle-tool', name: `mcp_${idle.servers[0].name}_tool_catalog`, kind: 'other' },
         options: [{ kind: 'allow_once', optionId: 'allow' }, { kind: 'reject_once', optionId: 'deny' }] };
-      const check = () => agyLocalPermission(h.ctx, agent, params, t.signal, [], idle).then(({ outcome }) => outcome.optionId);
+      const check = () => agyLocalPermission(h.ctx, agent, params, t.signal, undefined, idle).then(({ outcome }) => outcome.optionId);
       assert.equal(await check(), 'deny');
       const lease = new AbortController();
       const idleTurn = { agent, tools: new Map(), signal: lease.signal, canCall: () => true };

@@ -193,7 +193,9 @@ test('the release archive preserves stock Client behavior and restores the upstr
   // Both enhanced bundle names use this same Loader id. Keep the user patch
   // independent of which package currently supplies that row.
   // An explicitly nonexistent fixture executable keeps even auth RPC checks offline.
-  const enhancedConfig = { ...config, google: { executable: join(f.root, process.platform === 'win32' ? 'agy.exe' : 'agy') } };
+  // This fixture rejects every listener. Exercise the real opt-out for the
+  // unrelated Remote quota endpoint; its listener is covered separately.
+  const enhancedConfig = { ...config, remoteQuotaPort: 0, google: { executable: join(f.root, process.platform === 'win32' ? 'agy.exe' : 'agy') } };
   patch.push({ id: OLD_ID, name: UPSTREAM, config }, { id: NEW_ID, config: enhancedConfig });
   await writeFile(f.patchPath, json(patch));
   const userFiles = await Promise.all([f.patchPath, f.homePatchPath, auth].map(async path => [path, await readFile(path)]));

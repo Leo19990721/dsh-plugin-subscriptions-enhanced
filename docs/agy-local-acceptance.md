@@ -14,6 +14,10 @@
 | 规则/MCP | 项目根 `AGENTS.md` 和独立 HOME 的 `.gemini/GEMINI.md` 实测生效；`.gemini/antigravity-cli/GEMINI.md` 不按同样方式自动载入。`session/new.mcpServers` 的 stdio 与 Streamable HTTP 实测可用，CLI 独立 HOME 下的 `mcp_config.json` 也可加载。成品走 ACP HTTP，本机已有 MCP 仍由 DSH 执行。 |
 | 代理 | 本机无代理环境变量时从 Windows 当前用户的系统配置解析到当前代理；没有固定端口。 |
 
+### `0.4.27` 断网启动
+
+在 Windows `0.2.2-rc.5` 用 Authenticode 有效、签名为 Google LLC 的 `agy 1.5.18` 验证。ACP 在临时 HOME、应用数据及工作目录中启动，HTTP/HTTPS 指向只接收后立即断开、不转发的本机回环端口。`initialize`、`session/new` 和 `session/close` 正常返回；可发布的模型目录为空，DSH 判为 `unavailable`，未收到 `-32000`（`AUTH_REQUIRED`）。没有发出 `authenticate` 或 `session/prompt`，不消耗线上额度。
+
 ## 成品链路
 
 [真实验收](../tests/agy-local-signed.test.mjs) 通过已安装 DSH 的原生入队、模型适配器、附件服务、会话存储及流式跟随接口。普通模型先发一轮，再切到 Gemini：用随机标记核对上文、目录内文件和全局规则；真实 `agy` 调用一项合成的 DSH Knowledge 工具；下一轮继续回忆口令，同时读普通上传、识图并写回文件；关闭并重建 Host，原官方 ID 不变，仍答回口令。真实 Windows、Playwright、Knowledge 业务动作没有逐个下发，候选包也没有装到日用桌面验收其视觉界面。

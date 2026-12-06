@@ -324,7 +324,7 @@ export function registerEnhancedModelsSettings(ctx, connection, t, component, qu
     name: 'settings.models.footer',
     id: 'subscriptions-enhanced-accounts',
     order: 10,
-    inject: () => ({ rpc: connection.rpc, t, ...(agyT ? { agyT } : {}), loginState, quotaState }),
+    inject: () => ({ rpc: connection.rpc, remote: ctx.get('remote'), t, ...(agyT ? { agyT } : {}), loginState, quotaState }),
   }, component));
 }
 

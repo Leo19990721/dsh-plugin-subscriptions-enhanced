@@ -6,7 +6,8 @@ const remoteQuotaReasons = new Set(['host-offline', 'port-not-allowed', 'service
 const remoteQuotaProviders = ['codex', 'claude', 'grok', 'copilot'];
 
 function remoteQuotaNeedsRefresh(snapshot, target, now) {
-  if (target.scope === 'antigravity') return !snapshot.antigravity.quota || snapshot.antigravity.status === 'stale';
+  // Remote Google quota stays cached until the user explicitly refreshes it.
+  if (target.scope === 'antigravity') return false;
   if (target.provider === 'copilot') return false; // There is no Copilot usage endpoint.
   const accounts = snapshot.subscriptions.providers.find(row => row.provider === target.provider)?.accounts ?? [];
   return accounts.length === 0 || accounts.some(row => row.status !== 'unsupported'

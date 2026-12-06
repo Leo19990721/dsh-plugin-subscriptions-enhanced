@@ -131,21 +131,21 @@ function normalizeAgyResult(result) {
   return valid ? { status, modelCount } : { status: 'unavailable', modelCount: 0 };
 }
 
-function useEnhancedGoogleStatus(rpc, quotaState) {
-  const [attempt, setAttempt] = react.useState(0);
+function useEnhancedGoogleStatus(rpc, quotaState, remote) {
   const [state, setState] = react.useState();
   const [busy, setBusy] = react.useState();
   const [error, setError] = react.useState();
   const quota = react.useSyncExternalStore(quotaState.subscribe, quotaState.getSnapshot);
   const actionAbort = react.useRef(null);
-
-  react.useEffect(() => {
-    if (!rpc) return;
+  const statusAbort = react.useRef(null);
+  const readStatus = react.useCallback((action = 'status') => {
+    if (!rpc || actionAbort.current) return;
+    statusAbort.current?.abort();
     const controller = new AbortController();
+    statusAbort.current = controller;
     const { signal } = controller;
     Promise.resolve().then(() => {
-      signal.throwIfAborted();
-      return rpc.call('/api', agySection, { action: attempt === 0 ? 'status' : 'inspect' }, signal);
+      if (!signal.aborted) return rpc.call('/api', agySection, { action }, signal);
     }).then(result => {
       if (signal.aborted) return;
       const next = normalizeAgyResult(result);
@@ -154,8 +154,16 @@ function useEnhancedGoogleStatus(rpc, quotaState) {
     }, () => {
       if (!signal.aborted) setState({ status: 'unavailable', modelCount: 0 });
     });
-    return () => controller.abort();
-  }, [rpc, attempt, quotaState]);
+  }, [rpc, quotaState]);
+
+  react.useEffect(() => {
+    if (!rpc) return;
+    const off = remote?.$on?.('llm/models-updated', provider => {
+      if (provider === 'antigravity') readStatus();
+    });
+    readStatus();
+    return () => { off?.(); statusAbort.current?.abort(); };
+  }, [rpc, remote, readStatus]);
 
   react.useEffect(() => () => {
     actionAbort.current?.abort();
@@ -165,12 +173,13 @@ function useEnhancedGoogleStatus(rpc, quotaState) {
   const recheck = react.useCallback(() => {
     setError(undefined);
     setState(undefined);
-    setAttempt(value => value + 1);
-  }, []);
+    readStatus('inspect');
+  }, [readStatus]);
 
   const runAction = react.useCallback(async (action) => {
     if (!rpc || actionAbort.current) return;
     const controller = new AbortController();
+    statusAbort.current?.abort();
     actionAbort.current = controller;
     setBusy(action);
     setError(undefined);
@@ -602,9 +611,6 @@ function EnhancedGoogleRow({ sectionId, state, open, toggle, t, agyT, rpc }) {
         : agyT(status);
   const expanded = open || busy === 'login';
   const checkQuota = state.checkQuota;
-  react.useEffect(() => {
-    if (expanded && connected) checkQuota(false);
-  }, [expanded, connected, checkQuota]);
   const quotaEnabled = connected && !checking && !busy;
   const errorText = state.error === true ? agyT('authFailed') : state.error;
 
