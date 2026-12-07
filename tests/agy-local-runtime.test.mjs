@@ -8,7 +8,8 @@ import os, { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { agyProxyEnv, windowsProxy } from '../src/agy-local-proxy.js';
 import { HANDOFF_TEXT_BYTES, localHistory, localPrompt, prepareLocalHistory } from '../src/agy-local-context.js';
-import { agentsSkillsPath, inventoryAgyWorkspace, isAgyReadOnlyRefPath, matchesAgyReadOnlyRef, syncAgySkills, withinAgyWritableRoots } from '../src/agy-local-storage.js';
+import { agentsSkillsPath, agySkillMirrorAccess, inventoryAgyWorkspace, isAgyReadOnlyRefPath, matchesAgyReadOnlyRef,
+  removeAgySessionCaches, syncAgySkills, withinAgyWritableRoots } from '../src/agy-local-storage.js';
 import { agyProgress } from '../src/agy-local-progress.js';
 import { createLocalAgy } from '../src/agy-local-runtime.js';
 import { installAgyLineage } from '../src/agy-local-lineage.js';
@@ -378,9 +379,8 @@ test('real cwd, stable home and official ID survive CLI upgrade and policy chang
   assert.equal(spawns[1].permissionMode, 'sandbox');
   assert.equal(spawns[1].timeoutMs, 17);
   const readOnlyRules = await rules();
-  assert.match(readOnlyRules, /^## Global instructions \(AGENTS\.md\)\n\n# Synthetic local rules\n\n/u);
+  assert.match(readOnlyRules, /^## DSH restricted mode\n\n.*`read-only`.*`run_command`.*No DSH terminal tools are available.*reply.*## Global instructions \(AGENTS\.md\)\n\n# Synthetic local rules/su);
   assert.doesNotMatch(readOnlyRules, /合成写作人设/u);
-  assert.match(readOnlyRules, /`read-only`.*`run_command`.*Do not create, edit, or delete files.*No DSH terminal tools are available.*reply/su);
   assert.doesNotMatch(readOnlyRules, /mcp_/u);
   const deny = ['command(*)', 'unsandboxed(*)', 'execute_url(*)'];
   assert.deepEqual(await settings(), { useG1Credits: false, agentMode: '', toolPermission: 'request-review',
@@ -398,7 +398,7 @@ test('real cwd, stable home and official ID survive CLI upgrade and policy chang
     const chat = await runtime.open(signal, { id, cwd: root, mode, officialId, onPermission() {} });
     assert.equal(spawns.at(-1).permissionMode, 'sandbox');
     assert.deepEqual(await settings(), { useG1Credits: false, agentMode: '', toolPermission: 'request-review',
-      allowNonWorkspaceAccess: true, enableTerminalSandbox: true, permissions: { deny: mode === 'read-only' ? [...deny, 'write_file(*)'] : deny,
+      allowNonWorkspaceAccess: false, enableTerminalSandbox: true, permissions: { deny: mode === 'read-only' ? [...deny, 'write_file(*)'] : deny,
         ask: mode === 'read-only' ? ['read_file(*)'] : ['read_file(*)', 'write_file(*)'] } });
     await chat.close();
   }
@@ -802,6 +802,7 @@ test('non-catalog sessions generate scoped PreToolUse denials and DSH tool guida
   t.after(() => rm(root, { recursive: true, force: true }));
   const dataDir = join(root, 'data'), cwd = join(root, 'work');
   await mkdir(cwd);
+  await writeFile(join(cwd, 'AGENTS.md'), '# Workspace fixture\n' + '规则'.repeat(5500));
   const spawns = [];
   const runtime = createLocalAgy({ dataDir, agentsFile: join(root, 'missing-agents.md') }, {
     parentEnv: { DSH_HOME: root, SystemRoot: process.env.SystemRoot ?? root },
@@ -906,30 +907,41 @@ test('non-catalog sessions generate scoped PreToolUse denials and DSH tool guida
     ['workspace-write', { shell: ['pwsh'] }, ['run_command', 'manage_task']],
     ['read-only', { persistent: true }, ['run_command', 'manage_task', 'write_file', 'edit_file']],
   ]) {
-    const session = await runtime.open(signal, { id: 'chat-sub', cwd, mode, mcpServers, terminalTools });
+    const session = await runtime.open(signal, { id: 'chat-sub', cwd, mode, mcpServers, terminalTools,
+      nativeSubagents: true, nativeQuestions: true, nativeSchedules: true, persona: 'A distinct persona fixture' });
     assert.equal(spawns.at(-1).env.HOME, sharedHome);
-    const hook = JSON.parse(await readFile(join(cfg1, 'hooks.json'), 'utf8'))['dsh-restricted-tools'].PreToolUse[0];
+    const hooks = JSON.parse(await readFile(join(cfg1, 'hooks.json'), 'utf8'));
+    const hook = hooks['dsh-restricted-tools'].PreToolUse[0];
     assert.deepEqual(hook.hooks, [{ type: 'command', command: `${process.platform === 'win32' ? 'type' : 'cat'} ${denyFile}`, timeout: 5 }]);
+    const fileHook = hooks['dsh-restricted-files'].PreToolUse[0];
+    const aliases = ['read_file', 'write_file', 'edit_file', 'run_command', `${prefix}read`];
+    assert.deepEqual(aliases.filter(name => new RegExp(fileHook.matcher).test(name)),
+      mode === 'workspace-write' ? aliases.slice(0, 3) : ['read_file']);
     const matches = new RegExp(hook.matcher);
     assert.deepEqual(['run_command', 'manage_task', 'write_file', 'edit_file', 'read_file', `${prefix}pwsh`, 'run_command_extra'].filter(name => matches.test(name)), expected);
     const rules = await readFile(join(sharedHome, '.gemini', 'GEMINI.md'), 'utf8');
+    const boundary = rules.indexOf('## Workspace instructions');
+    const guidance = rules.slice(0, boundary);
+    assert.ok(boundary > 0 && Buffer.byteLength(guidance) < 3500 && Buffer.byteLength(rules) > 30_000);
+    for (const required of ['tool_catalog', 'tool_call', 'arguments_json', 'subagent', 'ask_user_question', 'schedule_create', `\`${mode}\``]) {
+      assert.ok(guidance.includes(required), `${required} must survive agy's global rule limit`);
+    }
+    assert.ok(!guidance.includes('A distinct persona fixture'));
     const payload = JSON.parse(await readFile(join(cfg1, denyFile), 'utf8'));
     assert.equal(payload.decision, 'deny');
     assert.match(payload.reason, /DSH .*policy blocked.*user did not deny/su);
-    for (const text of [rules, payload.reason]) {
+    for (const text of [guidance, payload.reason]) {
       assert.ok(text.includes(`\`${mode}\``));
       assert.match(text, /Continue.*reply/su);
       assert.ok(text.includes(`${prefix}tool_catalog`) && text.includes(`${prefix}tool_call`));
       assert.ok(!text.includes(`${prefix}bash`));
-      if (mode === 'workspace-write') {
-        assert.ok(text.includes(`${prefix}pwsh`));
-        assert.doesNotMatch(text, /Do not create, edit, or delete files/u);
-      } else {
-        assert.match(text, /Do not create, edit, or delete files/u);
+      if (mode === 'workspace-write') assert.ok(text.includes(`${prefix}pwsh`));
+      else {
         assert.match(text, /`terminal_open` and `terminal_send`/u);
         assert.ok(!text.includes(`${prefix}pwsh`));
       }
     }
+    assert.equal(guidance.includes('Do not create, edit, or delete files'), mode === 'read-only');
     await session.close();
   }
   const review = await runtime.open(signal, { id: 'chat-sub', cwd, mode: 'review', mcpServers });
@@ -937,6 +949,49 @@ test('non-catalog sessions generate scoped PreToolUse denials and DSH tool guida
   await assert.rejects(lstat(join(cfg1, denyFile)), { code: 'ENOENT' });
   assert.doesNotMatch(await readFile(join(sharedHome, '.gemini', 'GEMINI.md'), 'utf8'), /run_command|mcp_[^ ]+_pwsh/u);
   await review.close();
+});
+
+test('the bundled file hook applies the same root check to agy stdin and retires with its session', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-agy-file-hook-中文 ')));
+  const cwd = join(root, 'work'), external = join(root, 'outside');
+  await Promise.all([mkdir(cwd), mkdir(external)]);
+  await symlink(external, join(cwd, 'link'), 'junction');
+  let hookEnv;
+  const runtime = createLocalAgy({ dataDir: join(root, 'runtime') }, {
+    parentEnv: { DSH_HOME: root, SystemRoot: process.env.SystemRoot ?? root },
+    verify: () => join(root, 'agy.exe'), resolveProxy: () => ({}),
+    makeTransport({ env }) {
+      hookEnv = env;
+      return { start: async () => ({}), close: async () => {}, request: async () => ({ sessionId: randomUUID(),
+        configOptions: [{ type: 'select', name: 'Model', id: 'model', category: 'model', currentValue: 'fixture',
+          options: [{ value: 'fixture', name: 'Fixture' }] }] }) };
+    },
+  });
+  t.after(async () => { await runtime.dispose(); await rm(root, { recursive: true, force: true }); });
+  const session = await runtime.open(signal, { id: 'file-hook', cwd, mode: 'workspace-write' });
+  const hook = async (name, Path) => {
+    const child = spawn(hookEnv.DSH_AGY_HOOK_NODE, [hookEnv.DSH_AGY_HOOK_SCRIPT], {
+      env: { ...process.env, ...hookEnv }, stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true,
+    });
+    const exited = once(child, 'close');
+    let result = '';
+    child.stdout.setEncoding('utf8').on('data', text => { result += text; });
+    child.stdin.end(JSON.stringify({ cwd: external, toolCall: { name, args: { Path } } }));
+    assert.deepEqual(await exited, [0, null]);
+    return JSON.parse(result);
+  };
+  assert.deepEqual(await hook('write_file', '正常 文件.txt'), { decision: 'allow' });
+  if (process.platform === 'win32') {
+    const folded = join(cwd, '正常 文件.txt').replace(/^\w:/u, drive => drive.toLowerCase());
+    assert.deepEqual(await hook('write_file', folded), { decision: 'allow' });
+  }
+  for (const [name, path] of [['read_file', '../outside/secret'], ['write_file', 'link/another.txt'], ['edit_file', join(external, 'another.txt')]]) {
+    const result = await hook(name, path);
+    assert.equal(result.decision, 'deny');
+    assert.match(result.reason, /workspace-write.*policy blocks/u);
+  }
+  await session.close();
+  assert.equal((await hook('read_file', '合法路径.txt')).decision, 'deny');
 });
 
 test('installAgyLineage rejects callbacks without a sealed inbox decision after restart', async () => {
@@ -1059,6 +1114,29 @@ test('syncAgySkills follows official agy migration junction to sibling .gemini/c
   await rm(join(settingsDir, 'skills'), { recursive: true, force: true });
   await symlink(outside, join(settingsDir, 'skills'), 'junction');
   await assert.rejects(syncAgySkills(inv2, settingsDir, signal), /Unsafe Antigravity skills directory/);
+});
+
+test('retiring a migrated skill mirror without an alias keeps the rebuild in config/skills', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-agy-skill-reopen-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const source = join(root, 'dsh-skills', 'demo');
+  const gemini = join(root, 'home', '.gemini');
+  const settings = join(gemini, 'antigravity-cli'), config = join(gemini, 'config');
+  const legacy = join(settings, 'skills'), migrated = join(config, 'skills');
+  await Promise.all([source, settings, config].map(path => mkdir(path, { recursive: true })));
+  await writeFile(join(source, 'SKILL.md'), '# Retained skill\n');
+  const inventory = await inventoryAgyWorkspace({ globalSkills: join(source, '..'), signal });
+  await syncAgySkills(inventory, settings, signal);
+  await rename(legacy, migrated);
+  await writeFile(join(config, '.migrated'), ''); // The CLI migrated the directory but could not create the return link.
+  await removeAgySessionCaches(root);
+  for (const path of [legacy, migrated]) await assert.rejects(lstat(path), { code: 'ENOENT' });
+  assert.ok((await lstat(join(config, '.migrated'))).isFile());
+  await syncAgySkills(inventory, settings, signal);
+  const skill = join(migrated, 'demo', 'SKILL.md');
+  assert.equal(await readFile(skill, 'utf8'), '# Retained skill\n');
+  assert.equal(await agySkillMirrorAccess(settings, skill, root, true), true);
+  await assert.rejects(lstat(legacy), { code: 'ENOENT' });
 });
 
 test('inventoryAgyWorkspace discovers all DSH skill roots in exact precedence order and handles user/ grouping safely', async t => {

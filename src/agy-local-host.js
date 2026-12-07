@@ -117,6 +117,15 @@ function executionPolicy(agent, ctx) {
     ?? ctx.get('workingDirectory'))?.get(agent.session) ?? agent.session.header.cwd ?? sandbox?.workspaceRoot };
 }
 
+async function permitsAgyPaths(paths, policy, readOnlyAccess, read, signal) {
+  for (const subject of paths) {
+    const access = await readOnlyAccess?.(subject, policy.cwd, read, signal);
+    if (access === false || (access === undefined && !await withinAgyWritableRoots(subject, policy.cwd, policy.workspaceRoot,
+      policy.additionalWritableRoots))) return false;
+  }
+  return !signal.aborted;
+}
+
 export async function agyLocalPermission(ctx, agent, params, signal, readOnlyAccess, bridge) {
   const policy = executionPolicy(agent, ctx);
   const { toolCall, options } = params;
@@ -153,14 +162,7 @@ export async function agyLocalPermission(ctx, agent, params, signal, readOnlyAcc
     const rawPaths = [toolCall.rawInput?.Path, toolCall.rawInput?.path].filter(value => value !== undefined);
     const paths = [...new Set([...reported, ...rawPaths])];
     if (!paths.length || paths.length > 32) return selected(deny);
-    permittedPaths = async () => {
-      for (const subject of paths) {
-        const access = await readOnlyAccess?.(subject, policy.cwd, toolCall.kind === 'read', signal);
-        if (access === false || (access === undefined && !await withinAgyWritableRoots(subject, policy.cwd, policy.workspaceRoot,
-          policy.additionalWritableRoots))) return false;
-      }
-      return true;
-    };
+    permittedPaths = () => permitsAgyPaths(paths, policy, readOnlyAccess, toolCall.kind === 'read', signal);
     if (!await permittedPaths()) return selected(deny);
   }
   if (signal.aborted) return cancelledPermission;
@@ -824,6 +826,13 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
               previousCards = chat.toolCards = new Map();
               const bridge = chat.bridge;
               return runtime.open(turnSignal, { id, cwd, mode, officialId, persona,
+                ...(restricted && { async checkFileAccess(paths, read, signal) {
+                  const access = chat.refs;
+                  const live = () => chat.epoch === epoch && chat.refs === access && samePolicy() && (chat.foregroundPermission
+                    || (chat.armed && sameOwner(chat) && (!authorize.mayWake || authorize.mayWake(agent))));
+                  return Boolean(access && live() && await permitsAgyPaths(paths, { cwd, workspaceRoot, additionalWritableRoots },
+                    access, read, signal) && live());
+                } }),
                 onBackgroundUpdate(update) {
                   const event = backgroundEvent(update, bridge?.servers[0].name);
                   if (event) ensureBackgroundWave(chat, epoch, event);

@@ -152,7 +152,7 @@ export async function createTurnHost(t, {
       assert.equal(allocated.live, false, 'dispose the fixture Host before cleaning its files');
       assert.equal(dirname(root), parent);
       assert.ok(basename(root).startsWith(prefix) && (await lstat(root)).isDirectory());
-      await rm(root, { force: true, recursive: true });
+      await rm(root, { force: true, recursive: true, maxRetries: 3 });
       sessions.delete(root);
     });
   }

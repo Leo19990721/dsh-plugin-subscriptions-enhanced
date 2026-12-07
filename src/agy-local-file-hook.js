@@ -1,0 +1,67 @@
+import { readFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
+
+const timeoutMs = 5_000;
+
+// Private per-process preflight. This endpoint returns a decision only;
+// it neither returns file contents nor grants ACP permission.
+export async function openAgyFileHook({ readOnly, reason }, check) {
+  const key = randomUUID();
+  const server = createServer(async (req, res) => {
+    if (req.method !== 'POST' || req.url !== `/${key}`) { res.writeHead(403).end(); return; }
+    const ended = new AbortController();
+    res.on('close', () => ended.abort());
+    const signal = AbortSignal.any([ended.signal, AbortSignal.timeout(timeoutMs - 1_000)]);
+    try {
+      let bytes = 0;
+      const parts = [];
+      for await (const part of req) {
+        if ((bytes += part.length) > 128 * 1024) { res.writeHead(413).end(); return; }
+        parts.push(part);
+      }
+      const { read, paths } = JSON.parse(Buffer.concat(parts));
+      const allowed = (read === true || read === false && !readOnly) && Array.isArray(paths) && paths.length >= 1 && paths.length <= 2
+        && paths.every(path => typeof path === 'string') && await check(paths, read, signal);
+      if (!res.destroyed) res.writeHead(allowed && !signal.aborted ? 204 : 403).end();
+    } catch { if (!res.destroyed) res.writeHead(403).end(); }
+  });
+  await new Promise((resolve, reject) => {
+    server.once('error', reject);
+    server.listen(0, '127.0.0.1', resolve);
+  });
+  server.unref();
+  return {
+    // Let the shell expand trusted child-only values, not paths interpolated into
+    // cmd syntax. The bundled module can run under Desktop's Electron as Node.
+    command: process.platform === 'win32' ? '"%DSH_AGY_HOOK_NODE%" "%DSH_AGY_HOOK_SCRIPT%"'
+      : '"$DSH_AGY_HOOK_NODE" "$DSH_AGY_HOOK_SCRIPT"',
+    timeout: timeoutMs / 1_000,
+    env: {
+      DSH_AGY_HOOK_NODE: process.execPath,
+      DSH_AGY_HOOK_SCRIPT: import.meta.filename,
+      DSH_AGY_HOOK_URL: `http://127.0.0.1:${server.address().port}/${key}`,
+      DSH_AGY_HOOK_REASON: reason,
+      ...(process.versions.electron && { ELECTRON_RUN_AS_NODE: '1' }),
+    },
+    close() { return new Promise(resolve => { server.close(resolve); server.closeAllConnections(); }); },
+  };
+}
+
+if (process.argv[1] === import.meta.filename) {
+  let allowed = false;
+  try {
+    const { toolCall } = JSON.parse(readFileSync(0, 'utf8'));
+    const { name, args } = toolCall;
+    if (['read_file', 'write_file', 'edit_file'].includes(name)) {
+      const paths = [args.Path, args.path].filter(path => path !== undefined);
+      const response = await fetch(process.env.DSH_AGY_HOOK_URL, {
+        method: 'POST', body: JSON.stringify({ read: name === 'read_file', paths }),
+        signal: AbortSignal.timeout(timeoutMs - 1_500), redirect: 'error',
+      });
+      allowed = response.status === 204;
+    }
+  } catch { /* An unavailable preflight must not allow a built-in file tool. */ }
+  console.log(JSON.stringify(allowed ? { decision: 'allow' } : { decision: 'deny', reason: process.env.DSH_AGY_HOOK_REASON
+    ?? 'DSH file preflight is unavailable. Use DSH native tools and continue with a reply.' }));
+}

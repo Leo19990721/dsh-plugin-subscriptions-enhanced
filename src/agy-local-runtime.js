@@ -8,7 +8,8 @@ import { agyWindowsEnv, discoverAgyExecutable, isLocalAgyPath, sameAgyPath, veri
 import { LOCAL_FRAME_BYTES } from './agy-local-context.js';
 import { agyProxyEnv, agyProxySnapshot, agyRecoveryFingerprint } from './agy-local-proxy.js';
 import { agentsSkillsPath, agySkillMirrorAccess, dshHomePath, ensureAgyDirectory, inventoryAgyWorkspace, ordinaryAgyDirectory,
-  readAgyRules, retireAgyLegacyBrowserCaches, syncAgySkills } from './agy-local-storage.js';
+  readAgyRules, retireAgyLegacyBrowserCaches, syncAgySkills, withinAgyWritableRoots } from './agy-local-storage.js';
+import { openAgyFileHook } from './agy-local-file-hook.js';
 import { agyStateKey, createAgyStorageLifecycle } from './agy-local-lifecycle.js';
 import { isAgySessionId } from './agy-session.js';
 import { createAgyTurnSession } from './agy-turn-session.js';
@@ -24,39 +25,33 @@ function restrictedToolsFor(mode, bridgeName, { shell = [], persistent = false }
   const readOnly = mode === 'read-only';
   if (readOnly) blocked.push('write_file', 'edit_file');
   const alias = name => `\`mcp_${bridgeName}_${name}\``;
-  const routes = [];
-  if (bridgeName && shell.length) routes.push(`For commands, use ${shell.map(alias).join(' or ')} directly (or look up and invoke the original tool name through ${alias('tool_catalog')} and ${alias('tool_call')}).`);
-  else if (bridgeName && persistent) routes.push(`For commands, look up and invoke \`terminal_open\` and \`terminal_send\` through ${alias('tool_catalog')} and ${alias('tool_call')}.`);
-  else routes.push('No DSH terminal tools are available. Work without a terminal.');
+  const bridge = bridgeName && `${alias('tool_catalog')} and ${alias('tool_call')}`;
   const files = readOnly
-    ? 'Use built-in `read_file` only in the workspace, authorised extra folders, or for approved attachments, skills and the conversation archive.'
-    : 'Keep built-in `read_file`, `write_file` and `edit_file` within the workspace or authorised extra folders. Approved attachments, skills and the conversation archive are read-only. Save drafts in the workspace when the desktop is outside the writable folders.';
-  const outsideFiles = bridgeName && `For any outside file operation, prefer DSH's native ${readOnly ? '`read` tool' : '`read`, `write` or `edit` tools'} if enabled, via ${alias('tool_catalog')} and ${alias('tool_call')}; follow DSH permissions.`;
-  const next = [
-    readOnly && 'Do not create, edit, or delete files in read-only mode.',
-    files, outsideFiles, ...routes,
-    'Continue the task and reply with the result, even when no tool is needed.',
-  ].filter(Boolean).join(' ');
+    ? 'Do not create, edit, or delete files. Use built-in `read_file` only in the workspace, authorised extra folders, or for approved attachments, skills and the conversation archive.'
+    : 'Use built-in `read_file`, `write_file` and `edit_file` in the workspace or authorised extra folders. Approved attachments, skills and the conversation archive are read-only. Save drafts in the workspace if Desktop is outside the writable folders.';
+  const outside = bridge ? `For outside files, use DSH native ${readOnly ? '`read`' : '`read`, `write` or `edit`'} via ${bridge}, subject to DSH permissions.`
+    : 'Keep file operations within the allowed paths.';
+  const commands = bridge && shell.length ? `Run commands with ${shell.map(alias).join(' or ')} or look up the native shell via ${bridge}.`
+    : bridge && persistent ? `Use \`terminal_open\` and \`terminal_send\` via ${bridge}.`
+      : 'No DSH terminal tools are available.';
+  const reply = 'Continue and reply with the result.';
   return {
     matcher: `^(${blocked.join('|')})$`,
-    guidance: `## DSH restricted mode\n\nDSH is running in \`${mode}\` mode. DSH policy disables the built-in Antigravity tools ${blocked.map(name => `\`${name}\``).join(', ')}. ${next}`,
-    deny: { decision: 'deny', reason: `DSH \`${mode}\` policy blocked this built-in Antigravity tool; the user did not deny it. ${next}` },
+    fileMatcher: readOnly ? '^read_file$' : '^(read_file|write_file|edit_file)$',
+    guidance: `## DSH restricted mode\n\n\`${mode}\` blocks built-in ${blocked.map(name => `\`${name}\``).join(', ')}. ${files} ${outside} ${commands} ${reply}`,
+    deny: { decision: 'deny', reason: `DSH \`${mode}\` policy blocked this built-in tool; the user did not deny it. ${outside} ${commands} ${reply}` },
+    fileReason: `DSH \`${mode}\` policy blocks built-in file tools outside their authorised scope. ${outside} ${reply}`,
   };
 }
 const DSH_MCP_GUIDANCE = '## DeepSeek Harness tools\n'
-  + '- Use a direct `mcp_dsh_*` function when declared. For other DSH tools (including Playwright), use `mcp_dsh_tool_catalog`: search by capability or pass the exact DSH tool name to get its full input schema. Run it with `mcp_dsh_tool_call`, passing that exact `name` and its JSON argument object encoded as `arguments_json`. Do not use Antigravity `call_mcp_tool` for this bridge.';
+  + 'Use declared `mcp_dsh_*` functions directly. Otherwise find the exact DSH name and schema with `mcp_dsh_tool_catalog`, then call `mcp_dsh_tool_call` with `name` and an object encoded as `arguments_json`. Do not use built-in `call_mcp_tool` for DSH.';
 const DSH_QUESTION_GUIDANCE = '## DeepSeek Harness questions\n'
-  + '- Use `mcp_dsh_ask_user_question` (set `multi_select: true` when several choices are allowed), '
-  + 'or use the DSH catalog and call `ask_user_question` by its exact name if the direct function is unavailable. '
-  + 'It opens the user-facing DSH question panel; the Antigravity terminal is not visible.';
+  + 'Use `mcp_dsh_ask_user_question` (`multi_select: true` for multiple choices), or call `ask_user_question` via the catalog. The Antigravity terminal is not visible.';
 const denyQuestion = { decision: 'deny', reason: 'Use mcp_dsh_ask_user_question (or look up ask_user_question with mcp_dsh_tool_catalog and invoke it with mcp_dsh_tool_call). Antigravity terminal questions are not visible.' };
 const DSH_SCHEDULE_GUIDANCE = '## DeepSeek Harness scheduled tasks\n'
-  + '- Use DSH native `schedule_create`, `schedule_list`, `schedule_view`, and `schedule_edit` via the DSH tool catalog. Never use Antigravity’s built-in `schedule`. Only create or modify scheduled tasks at the user’s explicit request; prior explicit user authorization for the running scheduled task remains valid.';
-const NATIVE_SUBAGENT_GUIDANCE = [
-  '## DeepSeek Harness Subagent & Background Rules',
-  '- Never call Antigravity built-in `invoke_subagent`, `define_subagent`, `manage_subagents`, `send_message`, `swarm`, `run_workflow`, or `schedule` tools; their background callbacks are invisible to DeepSeek Harness and dropped after the turn ends.',
-  '- To delegate work to subagents, ALWAYS use the DeepSeek Harness native tools (`mcp_dsh_subagent`, `mcp_dsh_send_message`, `mcp_dsh_list_agents`, `mcp_dsh_wait_agent`, `mcp_dsh_list_subagent_models`). If a direct function is missing, look up and invoke its exact DSH name through `mcp_dsh_tool_catalog` and `mcp_dsh_tool_call`. After delegating, finish your turn cleanly so DSH displays the running subagents and wakes you automatically when they complete.',
-].join('\n');
+  + 'Use native `schedule_create`, `schedule_list`, `schedule_view` and `schedule_edit` via the catalog. Create or modify tasks only at the user’s explicit request; prior explicit user authorization for the running scheduled task remains valid.';
+const NATIVE_SUBAGENT_GUIDANCE = '## DeepSeek Harness subagents\n'
+  + 'Use `mcp_dsh_subagent`, `mcp_dsh_send_message`, `mcp_dsh_list_agents`, `mcp_dsh_wait_agent` and `mcp_dsh_list_subagent_models`, or their exact catalog names. Built-in subagent, swarm, workflow and schedule callbacks cannot reach DSH. Finish the turn after delegating; DSH wakes you on completion.';
 
 const denyPayloadFor = nativeSubagents => ({
   decision: 'deny',
@@ -65,27 +60,30 @@ const denyPayloadFor = nativeSubagents => ({
     : 'In DeepSeek Harness, Antigravity built-in subagent/swarm/workflow/schedule tools are disabled because their background callbacks are invisible to DSH and dropped after turn end. Complete the task directly in this turn.',
 });
 
-function hooksFor(nativeQuestions, restricted, platform = process.platform) {
-  const read = (matcher, file) => ({ matcher, hooks: [{ type: 'command',
-    command: platform === 'win32' ? `type ${file}` : `cat ${file}`, timeout: 5 }] });
+function hooksFor(nativeQuestions, restricted, fileHook) {
+  const run = (matcher, command, timeout = 5) => ({ matcher, hooks: [{ type: 'command', command, timeout }] });
+  // The CLI runs global command hooks in the directory containing hooks.json.
+  const read = (matcher, file) => run(matcher, `${process.platform === 'win32' ? 'type' : 'cat'} ${file}`);
   return {
     'dsh-native-subagents-only': { PreToolUse: [read(BLOCKED_AGY_ASYNC_TOOLS_MATCHER, DSH_DENY_SUBAGENT_FILE)] },
     ...(nativeQuestions ? { 'dsh-native-questions-only': { PreToolUse: [read('^ask_question$', DSH_DENY_QUESTION_FILE)] } } : {}),
-    ...(restricted ? { 'dsh-restricted-tools': { PreToolUse: [read(restricted.matcher, DSH_DENY_RESTRICTED_FILE)] } } : {}),
+    ...(restricted ? {
+      'dsh-restricted-tools': { PreToolUse: [read(restricted.matcher, DSH_DENY_RESTRICTED_FILE)] },
+      'dsh-restricted-files': { PreToolUse: [run(restricted.fileMatcher, fileHook.command, fileHook.timeout)] },
+    } : {}),
   };
 }
 
 const settingsFor = (mode, hostFileReview = false) => {
   const restricted = restrictedMode(mode);
-  // With a DSH permission handler, permit requests (not access) for external
-  // paths. Explicit Ask rules take precedence over the CLI workspace/preset
-  // defaults, so the Host must check the exact paths before each approval.
+  // With allowNonWorkspaceAccess enabled, agy can auto-read external files
+  // even with an explicit Ask rule. Keep it off so external reads reach ACP.
   const ask = [...(hostFileReview ? ['read_file(*)'] : []), ...(mode === 'workspace-write' ? ['write_file(*)'] : [])];
   return {
     useG1Credits: false,
     agentMode: '', // Override agy's default Auto mode; DSH owns the requested tool policy.
     toolPermission: mode === 'full' ? 'always-proceed' : 'request-review',
-    allowNonWorkspaceAccess: !restricted || hostFileReview,
+    allowNonWorkspaceAccess: !restricted,
     enableTerminalSandbox: restricted,
     // The CLI sandbox is not the DSH Windows ACL sandbox. The PreToolUse
     // hook explains policy denials; keep the static rules and Host approval fence.
@@ -262,7 +260,9 @@ export function createLocalAgy({ executable, proxy, dataDir, agentsFile } = {}, 
     } finally { await rm(temporary, { force: true }); }
   }
 
-  async function open(signal, { id, cwd: requestedCwd, mode = 'read-only', officialId, mcpServers = [], onPermission, onBackgroundUpdate, onBackgroundPermission, onDisconnect, persona, nativeSubagents = false, nativeQuestions = false, nativeSchedules = false, terminalTools, ephemeral = false } = {}) {
+  async function open(signal, { id, cwd: requestedCwd, mode = 'read-only', officialId, mcpServers = [], onPermission, checkFileAccess,
+    onBackgroundUpdate, onBackgroundPermission, onDisconnect, persona, nativeSubagents = false, nativeQuestions = false,
+    nativeSchedules = false, terminalTools, ephemeral = false } = {}) {
     if (disposed) throw fault('closed');
     signal.throwIfAborted();
     const binary = await resolveBinary();
@@ -274,9 +274,14 @@ export function createLocalAgy({ executable, proxy, dataDir, agentsFile } = {}, 
     const useIsolatedWork = catalog || ephemeral;
     if (!useIsolatedWork && !isAgySessionId(id)) throw fault('invalid-session');
     const lease = useIsolatedWork ? undefined : await storage.acquire(id);
-    let close, released, ownsAuxiliaryRoot = false;
-    const releaseStorage = () => released ??= lease ? lease.release() : ownsAuxiliaryRoot
-      ? rm(root, { recursive: true, force: true, maxRetries: 2 }).catch(error => warnSkillSync('auxiliary cleanup', error)) : Promise.resolve();
+    let close, fileHook, released, ownsAuxiliaryRoot = false;
+    const releaseStorage = () => released ??= (async () => {
+      await fileHook?.close();
+      if (lease) await lease.release();
+      else if (ownsAuxiliaryRoot) {
+        await rm(root, { recursive: true, force: true, maxRetries: 2 }).catch(error => warnSkillSync('auxiliary cleanup', error));
+      }
+    })();
     try {
       const areas = Object.fromEntries(['home', 'local', 'roaming', 'scratch'].map(name => [name, join(root, name)]));
       const geminiDir = join(areas.home, '.gemini');
@@ -295,23 +300,29 @@ export function createLocalAgy({ executable, proxy, dataDir, agentsFile } = {}, 
       const bridgeName = !useIsolatedWork && mcpServers[0]?.name;
       const bridgeQuestions = Boolean(bridgeName && nativeQuestions);
       const bridgeGuidance = text => text.replaceAll('mcp_dsh_', `mcp_${bridgeName}_`);
-      const restricted = !useIsolatedWork && restrictedMode(mode) ? restrictedToolsFor(mode, bridgeName, terminalTools) : undefined;
+      const effectiveMode = ephemeral ? 'read-only' : mode;
+      const restricted = !catalog && restrictedMode(effectiveMode) ? restrictedToolsFor(effectiveMode, bridgeName, terminalTools) : undefined;
+      if (restricted) fileHook = await openAgyFileHook({ reason: restricted.fileReason, readOnly: effectiveMode === 'read-only' }, checkFileAccess ?? (async paths => {
+        for (const path of paths) if (!await withinAgyWritableRoots(path, cwd, cwd)) return false;
+        return true;
+      }));
       await finishSetup([
-        writeFile(join(settingsDir, 'settings.json'), JSON.stringify(settingsFor(ephemeral ? 'read-only' : mode, !useIsolatedWork && typeof onPermission === 'function'))),
-        writeFile(join(geminiDir, 'GEMINI.md'), [...(workspace?.rules ?? []), !useIsolatedWork && persona,
-          bridgeName && bridgeGuidance(DSH_MCP_GUIDANCE),
+        writeFile(join(settingsDir, 'settings.json'), JSON.stringify(settingsFor(effectiveMode, !useIsolatedWork && typeof onPermission === 'function'))),
+        // agy truncates this file at its global rule limit: keep the DSH protocol in the prefix.
+        writeFile(join(geminiDir, 'GEMINI.md'), [bridgeName && bridgeGuidance(DSH_MCP_GUIDANCE),
           bridgeName && nativeSubagents && bridgeGuidance(NATIVE_SUBAGENT_GUIDANCE),
           bridgeQuestions && bridgeGuidance(DSH_QUESTION_GUIDANCE),
-          !useIsolatedWork && nativeSchedules && DSH_SCHEDULE_GUIDANCE, restricted?.guidance].filter(Boolean).join('\n\n')),
+          !useIsolatedWork && nativeSchedules && DSH_SCHEDULE_GUIDANCE, restricted?.guidance,
+          ...(workspace?.rules ?? []), !useIsolatedWork && persona].filter(Boolean).join('\n\n')),
         ...(!catalog ? [
           writeFile(join(configDir, DSH_DENY_SUBAGENT_FILE), JSON.stringify({ decision: 'deny', reason: bridgeGuidance(denyPayloadFor(Boolean(bridgeName && nativeSubagents)).reason) })),
-          writeFile(join(configDir, 'hooks.json'), JSON.stringify(hooksFor(bridgeQuestions, restricted))),
+          writeFile(join(configDir, 'hooks.json'), JSON.stringify(hooksFor(bridgeQuestions, restricted, fileHook))),
           restricted ? writeFile(join(configDir, DSH_DENY_RESTRICTED_FILE), JSON.stringify(restricted.deny))
             : rm(join(configDir, DSH_DENY_RESTRICTED_FILE), { force: true }),
           ...(bridgeQuestions ? [writeFile(join(configDir, DSH_DENY_QUESTION_FILE), JSON.stringify({ ...denyQuestion, reason: bridgeGuidance(denyQuestion.reason) }))] : []),
         ] : []),
       ]);
-      const env = await childEnv(areas, proxySnapshot.env);
+      const env = { ...await childEnv(areas, proxySnapshot.env), ...fileHook?.env };
       signal.throwIfAborted();
       if (disposed) throw fault('closed');
       const session = createAgyTurnSession({ cwd, mcpServers, onPermission, onBackgroundUpdate, onBackgroundPermission, onDisconnect, captureHistory: false,

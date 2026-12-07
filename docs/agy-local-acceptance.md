@@ -14,6 +14,21 @@
 | 规则/MCP | 项目根 `AGENTS.md` 和独立 HOME 的 `.gemini/GEMINI.md` 实测生效；`.gemini/antigravity-cli/GEMINI.md` 不按同样方式自动载入。`session/new.mcpServers` 的 stdio 与 Streamable HTTP 实测可用，CLI 独立 HOME 下的 `mcp_config.json` 也可加载。成品走 ACP HTTP，本机已有 MCP 仍由 DSH 执行。 |
 | 代理 | 本机无代理环境变量时从 Windows 当前用户的系统配置解析到当前代理；没有固定端口。 |
 
+### `0.4.29` 受限模式回归
+
+Windows 11、DSH Desktop `0.2.2-rc.5`、Google LLC 签名的 `agy 1.5.18`。仅用含空格和中文的临时 HOME、工作区和合成文件。
+
+| 实测 | 结果 |
+| --- | --- |
+| 30,800 字节的 `AGENTS.md` | `acp-server-20261207_112602-8700.log:139` 报出 `32737 → 24014`；1,898 字节的 DSH 引导位于开头，正文准确返回桥接、子代理、问答、计划任务和受限模式指令。相同类型的对照探针放在尾部时被裁掉。 |
+| `workspace-write` | `run_command` 和越界的 `read_file`、`write_file`、`edit_file`（包括指向外部目录的 junction）由 `PreToolUse` 拒绝，模型收到具体原因并正常结束；越界调用没有发出 ACP 审批。工作区内读取完成，写入经 `allow_once` 后落盘（同一日志第 149 行）。额外授权目录可写；批准附件、技能和历史归档仍可读，附件编辑被拒绝。 |
+| `read-only` | 工作区内改写和越界读取在审批前被拒绝，工作区内读取正常，整轮返回正文。 |
+| 技能重开 | 同一日志第 27–28 行记录回指 symlink 因 Windows 权限失败、`.migrated` 仍创建；关闭进程后两个镜像目录均消失。用同一官方会话 ID 重开后，实际读取 `config/skills`，并返回仅在新技能正文中的标记。 |
+
+最终构建还用已安装的 DSH Host 跑了一条受限会话：ACP 只为用户批准的附件读取和工作区写入发出请求，写入进入一次原生 DSH 审批，越界读写均没有审批请求；DSH 记录正文和 `turn/end: completed`。
+
+`PreToolUse` 的 stdin 使用 `toolCall.name`、`toolCall.args.Path`；全局 hook 进程的 `cwd` 是 `hooks.json` 所在目录。相对 `type` 命令和带引号的 Desktop Node 调用均通过实测。用拒绝所有动作的隔离探针确认 `manage_task`、`ask_question`、内置子代理工具、`swarm`、`run_workflow` 和 `schedule` 的 matcher 可命中，且没有实际执行这些动作。对照中，`allowNonWorkspaceAccess: true` 会跳过越界读的 ACP 审批，即使配置 `read_file(*)`；受限模式保留 `false`，由 Host 再核准例外。实际触发 Host `reject_once` 仍会被上游取消（`acp-server-20261207_105340-25188.log:135–136`），用户拒绝的语义不变。参见 [官方 hook 协议](https://antigravity.google/docs/hooks/)。
+
 ### `0.4.27` 断网启动
 
 在 Windows `0.2.2-rc.5` 用 Authenticode 有效、签名为 Google LLC 的 `agy 1.5.18` 验证。ACP 在临时 HOME、应用数据及工作目录中启动，HTTP/HTTPS 指向只接收后立即断开、不转发的本机回环端口。`initialize`、`session/new` 和 `session/close` 正常返回；可发布的模型目录为空，DSH 判为 `unavailable`，未收到 `-32000`（`AUTH_REQUIRED`）。没有发出 `authenticate` 或 `session/prompt`，不消耗线上额度。
