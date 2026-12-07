@@ -96,7 +96,7 @@ function asLocalError(error) {
   if (code === ACP.TIMEOUT) return new LlmError('Google Antigravity 长时间未响应，操作已超时。DSH 没有重发。', 'AGY_TIMEOUT');
   if (code === ACP.PROCESS_EXIT) return new LlmError('Google Antigravity 本机进程意外退出。DSH 没有重发。', 'AGY_PROCESS_EXIT');
   if (code === 'session-in-use') return new LlmError('当前会话的 Google Antigravity 进程正在使用其隔离目录，请稍后再试。', 'AGY_BUSY');
-  if (code === ACP.CLOSE_TIMEOUT) return new LlmError('未能确认旧的 Google Antigravity 进程已退出，请另开会话。', 'AGY_CLI_STILL_RUNNING');
+  if (code === ACP.CLOSE_TIMEOUT) return new LlmError('旧的 Google Antigravity 进程仍未退出，请稍后在当前会话重试。', 'AGY_CLI_STILL_RUNNING');
   if (code === ACP.LIMIT_EXCEEDED) return new LlmError('Google Antigravity 待处理请求或写入积压超过上限，本次操作已中止。DSH 没有重发。', 'AGY_LIMIT_EXCEEDED');
   if (code === 'turn-too-large') return new LlmError('Google Antigravity 本轮正文和思考输出超过 32 MiB，已中止。请将任务拆成多轮。', 'AGY_TURN_TOO_LARGE');
   if (code === 'history-too-large') return new LlmError('Google Antigravity 会话历史超过可恢复的大小。', 'AGY_HISTORY_TOO_LARGE');
@@ -374,7 +374,6 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
     });
     const [closed] = await Promise.allSettled([session?.close(), bridge?.close()]);
     if (closed.status === 'rejected') {
-      if (confirm || localErrorCode(closed.reason) === ACP.CLOSE_TIMEOUT) chat.retirementFailed = true;
       if (confirm) throw closed.reason;
       return closed.reason;
     }
@@ -618,7 +617,6 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
       const enabled = () => (!scheduled || config.scheduleEnabled?.() !== false) && (!goal || config.goalEnabled?.() !== false)
         && (!pluginReminder || config.pluginRemindersEnabled?.() !== false);
       if (chat.running) throw new LlmError('请等本轮 Google 回复完成。', 'AGY_BUSY');
-      if (chat.retirementFailed) throw new LlmError('旧的 Google Antigravity 进程未确认退出，请另开会话。', 'AGY_CLI_STILL_RUNNING');
       if (chat.attemptedStep === step) throw new LlmError('这条消息已交给 Antigravity，DSH 不会重复发送。', 'AGY_NO_RESEND');
       clearTimeout(chat.idleTimer);
       chat.running = true;
@@ -699,7 +697,10 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
         }
       }
       try {
-        await chat.retiring;
+        await chat.retiring?.catch(error => {
+          // Runtime.open rechecks the exact process and lease from this retirement.
+          if (localErrorCode(error) !== ACP.CLOSE_TIMEOUT) throw error;
+        });
         await chat.rollback;
         signal.throwIfAborted();
         if (!inputs.length) {
@@ -963,7 +964,6 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
       } catch (error) {
         if (signal.aborted) throw signal.reason;
         if (!steer.signal.aborted) {
-          if (localErrorCode(error) === ACP.CLOSE_TIMEOUT) chat.retirementFailed = true;
           const cleanup = await closeChat(chat);
           const fault = asLocalError(localErrorCode(cleanup) === ACP.CLOSE_TIMEOUT ? cleanup : error);
           if (['AGY_CONNECTION_FAILED', 'AGY_PROCESS_EXIT', 'AGY_PROCESS_IO', 'AGY_TIMEOUT', 'AGY_CLI_START_FAILED', 'AGY_PROTOCOL_ERROR']

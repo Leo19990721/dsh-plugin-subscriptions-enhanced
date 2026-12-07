@@ -14,6 +14,7 @@ const sessionId = 'synthetic-session';
 const argv = ['--mode=default', 'acp', '--sandbox', '--disable-telemetry'];
 // Synthetic children never see this test runner's environment or actual profile.
 const env = { SYNTHETIC_AGY_TEST: '1' };
+const closeTimeouts = { eof: 250, term: 250, kill: 500 };
 const cancelled = { outcome: { outcome: 'cancelled' } };
 const fakeInfo = { name: 'Antigravity ACP Server', version: '1.5.12' };
 const expected = code => error => {
@@ -36,7 +37,7 @@ function childFor(t, mode, options = {}) {
   const exit = deferred();
   let child, invocations = 0, exposedOptions;
   const client = new AgyAcpClient({
-    executable: process.execPath, cwd, env, timeoutMs: 4_000, ...options,
+    executable: process.execPath, cwd, env, timeoutMs: 4_000, closeTimeouts, ...options,
     onClosed(error) {
       closed.push(error);
       return options.onClosed?.(error);
@@ -64,6 +65,8 @@ class FakeChild extends EventEmitter {
   stdin = new EventEmitter();
   onWrite;
   ended = false;
+  exitCode = null;
+  signalCode = null;
   unrefed = false;
   killOn = 'SIGTERM';
   initializeResult = { protocolVersion: 1, agentInfo: fakeInfo };
@@ -115,7 +118,7 @@ function mockClock(t) {
 }
 
 function mockClient(t, child, options = {}) {
-  const client = new AgyAcpClient({ executable: process.execPath, cwd, env, timeoutMs: 4_000,
+  const client = new AgyAcpClient({ executable: process.execPath, cwd, env, timeoutMs: 4_000, closeTimeouts,
     spawnFactory: () => child, ...options });
   t.after(async () => { try { await client.close(); } catch (error) { expected(C.CLOSE_TIMEOUT)(error); } });
   return client;
@@ -941,15 +944,35 @@ test('close reaps a stubborn real synthetic child, escalates if required, and re
     assert.deepEqual(child.kills, ['SIGTERM', 'SIGKILL']);
     assert.equal(child.unrefed, false);
   });
-  await t.test('unconfirmed exit', async t => {
+  for (const [field, value] of [['exitCode', 0], ['signalCode', 'SIGKILL']]) await t.test(field, async t => {
     const child = new FakeChild();
     const closed = [];
+    let exits = 0;
     child.killOn = null;
-    const client = mockClient(t, child, { onClosed: error => { closed.push(error); } });
+    const client = mockClient(t, child, { closeTimeouts: { eof: 5, term: 5, kill: 5 },
+      onClosed: error => { closed.push(error); }, onExit: () => { exits++; } });
     await client.start();
-    await assert.rejects(client.close(), expected(C.CLOSE_TIMEOUT));
-    assert.deepEqual(child.kills, ['SIGTERM', 'SIGKILL']);
-    assert.equal(child.unrefed, true);
-    expected(C.CLOSE_TIMEOUT)(closed[0]);
+    if (field === 'exitCode') {
+      child[field] = value;
+      await client.close();
+      assert.equal(child.ended, false);
+      assert.deepEqual(child.kills, []);
+      assert.equal(child.unrefed, false);
+      assert.deepEqual(closed, [undefined]);
+    } else {
+      const closing = client.close();
+      await assert.rejects(closing, expected(C.CLOSE_TIMEOUT));
+      assert.deepEqual(child.kills, ['SIGTERM', 'SIGKILL']);
+      assert.equal(child.unrefed, true);
+      expected(C.CLOSE_TIMEOUT)(closed[0]);
+      assert.equal(await client.waitForExit(5), false);
+      assert.equal(exits, 0);
+      child[field] = value;
+      assert.equal(await client.waitForExit(5), true);
+      assert.equal(client.close(), closing);
+    }
+    child.emit('exit');
+    child.emit('close');
+    assert.equal(exits, 1);
   });
 });

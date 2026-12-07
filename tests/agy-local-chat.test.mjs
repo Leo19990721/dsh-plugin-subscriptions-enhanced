@@ -1,5 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { lstat, mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
+import { AgyAcpClient } from '../src/agy-acp-client.js';
+import { agyStateKey } from '../src/agy-local-lifecycle.js';
+import { createLocalAgy } from '../src/agy-local-runtime.js';
 import { HANDOFF_TEXT_BYTES } from '../src/agy-local-context.js';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -199,6 +204,79 @@ test('catalog retries transient failures after cooldown and broadcasts recovery'
   assert.ok((await h.google.inspect()).modelCount > 0);
   assert.equal(probes, 2);
   assert.deepEqual(updates, ['antigravity']);
+});
+
+test('idle ACP retirement waits for the real child and lease before resuming the same chat', { timeout: 20_000 }, async t => {
+  const cli = fileURLToPath(new URL('./fixtures/fake-agy.mjs', import.meta.url));
+  const children = [];
+  const timedOut = Promise.withResolvers();
+  let runtime, dataDir, retire;
+  const schedule = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+    if (ms === 600_000) { retire = callback; ms = 2_147_483_647; }
+    return schedule(callback, ms, ...args);
+  });
+  const h = await createTurnHost(t, { releasedReader: true, desktopRequests: true,
+    mountSubscription({ scope, root }) {
+      dataDir = join(root, 'agy');
+      const dshHome = join(root, 'dsh-home');
+      runtime = createLocalAgy({ dataDir }, {
+        verify: () => process.execPath, resolveProxy: () => ({}),
+        parentEnv: { DSH_HOME: dshHome, SystemRoot: process.env.SystemRoot ?? root },
+        makeTransport(options) {
+          const catalog = options.env.HOME === join(dataDir, 'catalog', 'home');
+          const stuck = !catalog && !children.length;
+          return new AgyAcpClient({ ...options, closeTimeouts: { eof: 80, term: 30, kill: 30 },
+            onClosed(error) { options.onClosed?.(error); if (stuck) timedOut.resolve(error?.code); },
+            spawnFactory(executable, _args, opts) {
+              const child = spawn(executable, [cli, stuck ? 'retirement-stuck' : 'retirement'], { ...opts,
+                env: { ...opts.env, ...(process.versions.electron && { ELECTRON_RUN_AS_NODE: '1' }) } });
+              if (!catalog) {
+                const kill = child.kill.bind(child);
+                const exited = once(child, 'exit');
+                children.push({ child, kill, exited });
+                if (stuck) child.kill = () => false; // Only defer the shutdown signals; Windows owns the process state.
+              }
+              return child;
+            },
+          });
+        },
+      });
+      mountLocalGoogle(scope, { mcp: [] }, runtime);
+    },
+  });
+  t.after(async () => {
+    for (const { child, kill, exited } of children) {
+      if (child.exitCode === null && child.signalCode === null) kill('SIGKILL');
+      await exited;
+    }
+  });
+  const id = await h.create();
+  const lock = join(dataDir, '_shared', 'leases', agyStateKey(id));
+  async function send(text) { ok(await h.prompt(id, text)); await h.idle(id); return end(h, id); }
+  ok(await h.select(id, selection));
+  assert.equal((await send('before idle retirement')).kind, 'completed');
+  const officialId = (await runtime.readBinding(id)).officialId;
+  retire();
+  assert.equal(await timedOut.promise, 'CLOSE_TIMEOUT');
+  assert.equal((await send('while old CLI is still running')).error?.code, 'AGY_CLI_STILL_RUNNING');
+  assert.equal(children.length, 1);
+  assert.equal(children[0].child.exitCode, null);
+  assert.ok((await lstat(lock)).isDirectory());
+
+  children[0].kill('SIGKILL');
+  await children[0].exited;
+  assert.equal((await send('resume after delayed exit')).kind, 'completed');
+  assert.equal(children.length, 2);
+  assert.equal((await runtime.readBinding(id)).officialId, officialId);
+
+  retire();
+  await children[1].exited;
+  assert.equal((await send('resume after normal retirement')).kind, 'completed');
+  assert.equal(children.length, 3);
+  assert.equal((await runtime.readBinding(id)).officialId, officialId);
+  await h.dispose();
+  await assert.rejects(lstat(lock), { code: 'ENOENT' });
 });
 
 test('first native send after a proxy change passes admission inside the catalog cooldown', async t => {

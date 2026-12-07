@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { isAbsolute, parse } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { TextDecoder } from 'node:util';
@@ -64,9 +65,9 @@ const MAX_WRITE_BYTES = 8 * 1024 * 1024;
 const MAX_PENDING = 128;
 const MAX_PEER_REQUESTS = 32;
 const DRAIN_MS = 250;
-const EOF_GRACE_MS = 250;
-const TERM_GRACE_MS = 250;
-const KILL_WAIT_MS = 500;
+const EOF_GRACE_MS = 2_000;
+const TERM_GRACE_MS = 1_000;
+const KILL_WAIT_MS = 3_000;
 const EMPTY = Buffer.alloc(0);
 const METHOD_NOT_FOUND = Object.freeze({ code: -32601, message: 'Method not found' });
 const CANCELLED = Object.freeze({ outcome: Object.freeze({ outcome: 'cancelled' }) });
@@ -141,6 +142,7 @@ export class AgyAcpClient {
   #env;
   #spawn;
   #timeoutMs;
+  #closeTimeouts;
   #allowAuthentication;
   #allowMcpServers;
   #permissionMode;
@@ -160,9 +162,7 @@ export class AgyAcpClient {
   #startPromise;
   #closePromise;
   #child;
-  #exited = false;
-  #resolveExit;
-  #exit = new Promise(resolve => { this.#resolveExit = resolve; });
+  #exit = new AbortController();
 
   #decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
   #partial = EMPTY;
@@ -181,9 +181,10 @@ export class AgyAcpClient {
     try {
       const { executable, cwd, env, spawnFactory = spawn, timeoutMs = DEFAULT_TIMEOUT_MS,
         allowAuthentication = false, allowMcpServers = false, permissionMode = 'sandbox', maxFrameBytes = MAX_FRAME_BYTES,
+        closeTimeouts: { eof = EOF_GRACE_MS, term = TERM_GRACE_MS, kill = KILL_WAIT_MS } = {},
         onUpdate, onPermission, onClosed, onSpawn, onExit } = options;
       if (!absolute(executable) || !absolute(cwd) || !record(env) || typeof spawnFactory !== 'function'
-        || !validTimeout(timeoutMs) || typeof allowAuthentication !== 'boolean' || typeof allowMcpServers !== 'boolean'
+        || ![timeoutMs, eof, term, kill].every(validTimeout) || typeof allowAuthentication !== 'boolean' || typeof allowMcpServers !== 'boolean'
         || !['sandbox', 'review', 'full'].includes(permissionMode) || !Number.isSafeInteger(maxFrameBytes)
         || maxFrameBytes < MAX_FRAME_BYTES || maxFrameBytes > 16 * 1024 * 1024
         || [onUpdate, onPermission, onClosed, onSpawn, onExit].some(fn => fn !== undefined && typeof fn !== 'function')) {
@@ -194,6 +195,7 @@ export class AgyAcpClient {
       this.#env = { ...env }; // Explicit Host-supplied environment; no process.env fallback.
       this.#spawn = spawnFactory;
       this.#timeoutMs = timeoutMs;
+      this.#closeTimeouts = { eof, term, kill };
       this.#allowAuthentication = allowAuthentication;
       this.#allowMcpServers = allowMcpServers;
       this.#permissionMode = permissionMode;
@@ -322,6 +324,27 @@ export class AgyAcpClient {
     return this.#closePromise;
   }
 
+  /** Check the owned child, even after a timed-out close. */
+  async waitForExit(ms, signal) {
+    signal?.throwIfAborted();
+    if (this.#checkExit()) return true;
+    const deadline = new AbortController();
+    const timer = setTimeout(() => deadline.abort(), ms);
+    const control = signal ? AbortSignal.any([signal, deadline.signal]) : deadline.signal;
+    try { await once(this.#exit.signal, 'abort', { signal: control }); return true; }
+    catch (error) {
+      signal?.throwIfAborted();
+      if (!deadline.signal.aborted) throw error;
+      return this.#checkExit();
+    } finally { clearTimeout(timer); }
+  }
+
+  #checkExit() {
+    const child = this.#child;
+    if (child && (child.exitCode != null || child.signalCode != null)) this.#onExit();
+    return this.#exit.signal.aborted;
+  }
+
   #unavailable() {
     return this.#fault ?? new AgyAcpError(this.#state === 'idle' || this.#state === 'starting'
       ? C.NOT_READY : C.CLOSED);
@@ -348,9 +371,9 @@ export class AgyAcpClient {
   }
 
   #onExit() {
-    if (this.#exited) return;
-    this.#exited = true;
-    this.#resolveExit();
+    if (this.#exit.signal.aborted) return;
+    if (this.#state === 'closed') this.#child = undefined;
+    this.#exit.abort();
     const confirmed = this.#onExitConfirmed;
     this.#onExitConfirmed = undefined;
     try { void Promise.resolve(confirmed?.()).catch(noop); }
@@ -714,6 +737,7 @@ export class AgyAcpClient {
 
   async #shutdown() {
     const child = this.#child;
+    const { eof, term, kill } = this.#closeTimeouts;
     let reapError;
     try {
       if (child && this.#state === 'draining' && this.#writes.length) {
@@ -721,23 +745,22 @@ export class AgyAcpClient {
         this.#resolveDrain = undefined;
         if (!drained) this.#fail(new AgyAcpError(C.TIMEOUT));
       }
-      if (child && !this.#exited && this.#state === 'draining') {
+      if (child && !this.#checkExit() && this.#state === 'draining') {
         try { child.stdin.end(); }
         catch { this.#fail(new AgyAcpError(C.IO)); }
-        if (this.#state === 'draining') await waitBounded(this.#exit, EOF_GRACE_MS);
+        if (this.#state === 'draining') await this.waitForExit(eof);
       }
-      if (child && !this.#exited) {
+      if (child && !this.#checkExit()) {
         try { child.stdin?.destroy(); } catch { /* proceed to terminate */ }
         try { child.kill('SIGTERM'); } catch { /* allow hard termination below */ }
-        if (!(await waitBounded(this.#exit, TERM_GRACE_MS))) {
+        if (!(await this.waitForExit(term))) {
           try { child.kill('SIGKILL'); } catch { /* checked by the final reap wait */ }
-          if (!(await waitBounded(this.#exit, KILL_WAIT_MS))) reapError = new AgyAcpError(C.CLOSE_TIMEOUT);
+          if (!(await this.waitForExit(kill)) && !this.#checkExit()) reapError = new AgyAcpError(C.CLOSE_TIMEOUT);
         }
       }
     } finally {
       this.#state = 'closed';
       this.#fault ??= reapError;
-      this.#child = undefined;
       this.#env = undefined;
       this.#startPromise = undefined;
       this.#onUpdate = undefined;
@@ -747,7 +770,9 @@ export class AgyAcpClient {
         for (const pipe of ['stdin', 'stdout', 'stderr']) {
           try { child[pipe]?.destroy(); } catch { /* no raw pipe errors */ }
         }
-        if (!this.#exited) {
+        if (this.#checkExit()) this.#child = undefined;
+        else {
+          // Drop event-loop references, not the handle or its exit listener.
           try { child.unref(); } catch { /* no raw process errors */ }
         }
       }

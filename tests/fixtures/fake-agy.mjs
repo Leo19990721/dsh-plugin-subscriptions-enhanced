@@ -1,16 +1,20 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 
 // Local fixture. It uses only stdio and never accesses a profile, filesystem or network.
 const mode = process.argv[2];
+const retirement = mode.startsWith('retirement');
+const configOptions = [{ id: 'model', type: 'select', name: 'Model', category: 'model', currentValue: 'gemini-3-flash',
+  options: [{ value: 'gemini-3-flash', name: 'Gemini 3 Flash' }] }];
 const init = {
   protocolVersion: 1,
   agentInfo: { name: 'Antigravity ACP Server', version: '1.5.12' },
-  agentCapabilities: { loadSession: true },
+  agentCapabilities: { loadSession: true, ...(retirement && { sessionCapabilities: { resume: {}, close: {} } }) },
   authMethods: [],
 };
-const sessionId = 'synthetic-session';
+let sessionId = 'synthetic-session';
 const pendingPermissions = new Map();
 const seen = [];
 let promptId;
@@ -91,6 +95,11 @@ for await (const data of stdin) {
     result(id + 100_000, 'unknown id');
     result(id, 'second');
     result(seen.pop(), 'first');
+  } else if (retirement && ['session/new', 'session/resume'].includes(method)) {
+    sessionId = method === 'session/new' ? randomUUID() : params.sessionId;
+    result(id, { sessionId, configOptions });
+  } else if (retirement && method === 'session/close') {
+    result(id, {});
   } else if (method === 'session/new') {
     error(id, -32000);
   } else if (method === 'test/rpc-error') {
@@ -119,6 +128,9 @@ for await (const data of stdin) {
       }
     } else if (mode === 'permission-timeout') {
       permission('peer-permission', 'first-tool');
+    } else if (retirement) {
+      process.stdout.write(update('retirement fixture reply'));
+      result(id, { stopReason: 'end_turn' });
     } else if (mode === 'cancel') {
       pendingPermissions.set('peer-permission', message => {
         assert.deepEqual(message.result, { outcome: { outcome: 'cancelled' } });
@@ -155,7 +167,7 @@ for await (const data of stdin) {
   }
 }
 
-if (mode === 'stubborn') {
+if (mode === 'stubborn' || mode === 'retirement-stuck') {
   // Keep the real synthetic child alive after stdin EOF to exercise kill + reap.
   await new Promise(() => { setInterval(() => {}, 1000); });
 }
