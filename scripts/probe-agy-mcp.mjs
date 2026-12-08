@@ -137,11 +137,14 @@ try {
     },
   });
   const modelSelection = { provider: 'antigravity', model: 'synthetic' };
+  const createdAt = Date.now();
   async function turns(permissionMode, officialId, modes) {
+    const id = `local-session-${permissionMode}`;
+    const serverName = await runtime.mcpNamespace(id, createdAt);
     const toolSet = await ctx.tools.resolve({ modelSelection, signal: controller.signal });
     const tools = agyMcpTools(ctx, undefined, toolSet, ['*'], true, permissionMode);
     const terminalTools = agyMcpTerminalTools(tools);
-    bridge = await openAgyMcp(ctx, { declarations: agyMcpDeclarations(tools, terminalTools) });
+    bridge = await openAgyMcp(ctx, { declarations: agyMcpDeclarations(tools, terminalTools), serverName });
     bridgePrefix = `mcp_${bridge.servers[0].name}_`;
     const services = new Map([
       ['sandboxPolicy', { resolve: () => ({ mode: permissionMode, workspaceRoot: cwd }) }],
@@ -151,7 +154,7 @@ try {
     let session, wireOpen = false;
     const permissions = [];
     try {
-      session = await runtime.open(controller.signal, { id: `local-session-${permissionMode}`, cwd, mode: permissionMode, officialId,
+      session = await runtime.open(controller.signal, { id, cwd, mode: permissionMode, officialId,
         mcpServers: bridge.servers, terminalTools, nativeSubagents: true, nativeQuestions: true,
         async onPermission(params, signal) {
           const { toolCall, options } = params;
@@ -192,17 +195,20 @@ try {
         if (mode === 'reloaded') assert.match(JSON.stringify(requests.at(-1).functions), /"tools":\[\]|\\"tools\\":\[\]/);
       }
       if (officialId) assert.equal(session.id, officialId);
-      return session.id;
+      return { id: session.id, server: bridge.servers[0] };
     } finally { toolSet?.dispose(); await session?.close(); await bridge.close(); bridge = undefined; }
   }
   for (const mode of ['read-only', 'workspace-write']) {
     permitBrowser = permitImage = true;
-    const id = await turns(mode, undefined, ['direct', 'fallback']);
+    const first = await turns(mode, undefined, ['direct', 'fallback']);
     permitBrowser = permitImage = false;
-    await turns(mode, id, ['reloaded']);
+    const resumed = await turns(mode, first.id, ['reloaded']);
+    assert.equal(resumed.server.name, first.server.name);
+    assert.notEqual(resumed.server.url, first.server.url);
+    assert.ok(resumed.server.headers[0].value !== first.server.headers[0].value);
   }
   assert.deepEqual(executed, Array.from({ length: 2 }, () => [['image_generate', 'direct ACP'], [browser, 'from ACP']]).flat());
-  console.log('Official ACP and production permission handling confirmed direct and on-demand native DSH execution in both restricted modes, including session/load.');
+  console.log('Official ACP confirmed direct and on-demand native DSH calls in both restricted modes, with stable tool names across session/resume.');
 } finally {
   controller.abort();
   await runtime?.dispose();

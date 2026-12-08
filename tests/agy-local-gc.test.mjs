@@ -137,6 +137,10 @@ test('cold GC removes only owned mirrors and local cache entries without followi
 
 test('only positively classified cold orphans are deleted; incomplete Host results skip whole roots', async t => {
   const f = await fixture(t);
+  const namespace = await f.runtime.mcpNamespace('durable', 1);
+  const shared = join(f.dataDir, '_shared');
+  await age(join(shared, 'mcp-namespace-key'));
+  await age(shared);
   const ids = ['durable', 'live', 'scheduled', 'legacy-owner', 'unclassified', 'gone', 'young'];
   for (const id of ids) {
     await (await f.open(id)).close();
@@ -161,6 +165,7 @@ test('only positively classified cold orphans are deleted; incomplete Host resul
   for (const id of ids) assert.ok((await lstat(f.state(id))).isDirectory());
   await f.runtime.collectGarbage(() => ({ ...host, sessionQuery: { listSessions: async () => [session('durable', false, true), session('live', true, false)] } }));
   for (const id of ['gone', 'legacy-owner']) await missing(f.state(id));
+  assert.equal(await f.nextRuntime().mcpNamespace('durable', 1), namespace, 'session close and orphan GC preserve the persisted namespace key');
   for (const id of ['durable', 'live', 'scheduled', 'unclassified', 'young']) {
     assert.equal(await readFile(join(f.state(id), 'dsh-history-archive.md'), 'utf8'), 'continue here');
   }

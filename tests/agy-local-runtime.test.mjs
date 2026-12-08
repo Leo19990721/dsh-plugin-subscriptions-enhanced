@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { createHmac, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import test from 'node:test';
 import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
@@ -17,6 +17,78 @@ import { verifiedAgyExecutable } from '../src/agy-launch.js';
 
 const signal = new AbortController().signal;
 const text = text => ({ type: 'text', text });
+
+test('MCP session names persist across cold concurrent runtimes and isolate session identities', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-agy-mcp-key-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const dataDir = join(root, 'agy'), shared = join(dataDir, '_shared'), keyFile = join(shared, 'mcp-namespace-key');
+  const first = createLocalAgy({ dataDir }), second = createLocalAgy({ dataDir });
+  await assert.rejects(first.mcpNamespace('chat\0outside', 0), { code: 'invalid-session' });
+  for (const createdAt of [-1, 0.5, Number.MAX_SAFE_INTEGER + 1, '0']) {
+    await assert.rejects(first.mcpNamespace('chat-a', createdAt), { code: 'invalid-session' });
+  }
+  await assert.rejects(createLocalAgy({ dataDir: 'relative' }).mcpNamespace('chat-a', 0), { code: 'invalid-data-dir' });
+  await assert.rejects(lstat(keyFile), { code: 'ENOENT' }, 'only a valid namespace request may create the key');
+
+  const [name, same, other, recreated, coldPeer] = await Promise.all([
+    first.mcpNamespace('chat-a', 0), first.mcpNamespace('chat-a', 0), first.mcpNamespace('chat-b', 0),
+    first.mcpNamespace('chat-a', 1), second.mcpNamespace('chat-a', 0),
+  ]);
+  assert.match(name, /^dsh[0-9a-f]{24}$/u);
+  assert.equal(same, name);
+  assert.equal(coldPeer, name);
+  assert.equal(new Set([name, other, recreated]).size, 3);
+  assert.deepEqual(await readdir(shared), ['mcp-namespace-key']);
+  const hex = await readFile(keyFile, 'utf8');
+  assert.ok(/^[0-9a-f]{64}$/u.test(hex), 'the key has exactly 64 lowercase hex characters');
+  if (process.platform !== 'win32') assert.equal((await lstat(keyFile)).mode & 0o777, 0o600);
+  const tag = createHmac('sha256', Buffer.from(hex, 'hex')).update(['chat-a', '0'].join('\0')).digest('hex').slice(0, 24);
+  assert.equal(name, `dsh${tag}`);
+
+  await Promise.all([first.dispose(), second.dispose()]);
+  await assert.rejects(first.mcpNamespace('chat-a', 0), { code: 'closed' });
+  const restarted = createLocalAgy({ dataDir });
+  assert.equal(await restarted.mcpNamespace('chat-a', 0), name);
+  await restarted.dispose();
+});
+
+test('MCP namespace key rejects malformed storage and can retry after repair', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-agy-mcp-invalid-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const runtime = createLocalAgy({ dataDir: root });
+  t.after(() => runtime.dispose());
+  const shared = join(root, '_shared'), file = join(shared, 'mcp-namespace-key');
+  const valid = '1234567890abcdef'.repeat(4);
+  const derive = () => runtime.mcpNamespace('chat', 42);
+  await mkdir(shared);
+  await mkdir(file);
+  await assert.rejects(derive(), { code: 'invalid-mcp-namespace-key' });
+  await rm(file, { recursive: true });
+  for (const damaged of [valid.slice(1), valid.toUpperCase(), valid + '\n']) {
+    await writeFile(file, damaged, { mode: 0o600 });
+    await assert.rejects(derive(), { code: 'invalid-mcp-namespace-key' });
+    assert.ok((await readFile(file, 'utf8')) === damaged, 'invalid material is left intact');
+  }
+  await rm(file);
+  const outside = join(root, 'outside-key');
+  await writeFile(outside, valid, { mode: 0o600 });
+  await t.test('rejects a symlink even when its target contains a valid key', async t => {
+    try { await symlink(outside, file, 'file'); }
+    catch (error) {
+      if (process.platform !== 'win32' || error.code !== 'EPERM') throw error;
+      t.skip('Windows file symlink privileges are unavailable');
+      return;
+    }
+    await assert.rejects(derive(), { code: 'invalid-mcp-namespace-key' });
+    await rm(file);
+  });
+  const linkedRoot = join(root, 'linked-root');
+  await mkdir(linkedRoot);
+  await symlink(shared, join(linkedRoot, '_shared'), 'junction');
+  await assert.rejects(createLocalAgy({ dataDir: linkedRoot }).mcpNamespace('chat', 42), { code: 'mcp-namespace-key-unavailable' });
+  await writeFile(file, valid, { mode: 0o600 });
+  assert.match(await derive(), /^dsh[0-9a-f]{24}$/u);
+});
 
 test('validates an ordinary local agy.exe without pinning its contents', {
   skip: (process.platform !== 'win32' || process.arch !== 'x64') && 'Windows x64 executable validation',
@@ -278,6 +350,7 @@ test('login alone uses host LOCALAPPDATA and retires only both known legacy cata
   await runtime.authenticate(signal);
   for (const state of homes) assert.equal(await readFile(join(state, ...cacheParts, 'fixture.dat'), 'utf8'), state);
   closeError = false;
+  const namespace = await runtime.mcpNamespace('login-namespace', 1);
   const custom = createLocalAgy({ dataDir: customState }, deps);
   await custom.authenticate(signal);
   await custom.dispose();
@@ -327,6 +400,9 @@ test('login alone uses host LOCALAPPDATA and retires only both known legacy cata
   await (await runtime.open(signal)).close();
   assert.equal(calls.at(-1).env.LOCALAPPDATA, homes[1]);
   assert.equal((await readdir(homes[1])).filter(name => name.startsWith('Microsoft.dsh-retired-')).length, 1);
+  const restarted = createLocalAgy({ dataDir: desktopState }, deps);
+  try { assert.equal(await restarted.mcpNamespace('login-namespace', 1), namespace); }
+  finally { await restarted.dispose(); }
 });
 
 test('real cwd, stable home and official ID survive CLI upgrade and policy changes', async t => {

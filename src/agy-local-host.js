@@ -102,6 +102,9 @@ function asLocalError(error) {
   if (code === 'history-too-large') return new LlmError('Google Antigravity 会话历史超过可恢复的大小。', 'AGY_HISTORY_TOO_LARGE');
   if (error?.code === 'turn-unconfirmed') return new LlmError('Google Antigravity 未确认本轮结果；已执行的操作可能仍然生效。DSH 没有重发。', 'AGY_TURN_UNCONFIRMED');
   if (code === 'invalid-proxy') return new LlmError('Google Antigravity 的代理配置无效，请检查 google.proxy。', 'AGY_INVALID_PROXY');
+  if (code === 'invalid-mcp-namespace-key' || code === 'mcp-namespace-key-unavailable') {
+    return new LlmError('无法使用 Antigravity 的本机 MCP 命名密钥，请检查数据目录及密钥文件。', 'AGY_MCP_NAMESPACE_UNAVAILABLE');
+  }
   if (code === 'skill-sync-failed') return new LlmError('无法将 DSH 技能复制到当前 Antigravity 会话，请检查技能目录和文件权限。', 'AGY_SKILL_SYNC_FAILED');
   return new LlmError('Google Antigravity 连接未完成。请检查网络和本机代理；DSH 没有重发。', 'AGY_CONNECTION_FAILED');
 }
@@ -820,7 +823,11 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
           if (chat.session && (fresh || !chat.session.options || chat.routeKey !== routeKey(workspaceFingerprint, proxyFingerprint)
             || !sameAgyPath(chat.cwd, cwd))) await closeChat(chat, true);
           if (!chat.session) {
-            if (useMcp) chat.bridge = await openAgyMcp(ctx, { waitMs: config.backgroundTiming?.waitMs, declarations });
+            if (useMcp) {
+              const serverName = await runtime.mcpNamespace?.(id, createdAt);
+              turnSignal.throwIfAborted();
+              chat.bridge = await openAgyMcp(ctx, { waitMs: config.backgroundTiming?.waitMs, declarations, serverName });
+            }
             chat.bridge?.setTurn(mcpTurn);
             const open = officialId => {
               const epoch = chat.epoch = { approvals: 0 };

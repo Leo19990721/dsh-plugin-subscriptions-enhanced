@@ -35,8 +35,9 @@ async function fixture(t, options) {
   const h = await createTurnHost(t, { releasedReader: true, withCompaction: true, withRetry: true, desktopRequests: true,
     ...settings, async mountSubscription({ scope, makeSession, root }) {
       const sessions = new Set();
+      const namespaces = createLocalAgy({ dataDir: join(root, 'agy') });
       const runtime = {
-        workspaceFingerprint, proxyFingerprint, recoveryFingerprint,
+        workspaceFingerprint, proxyFingerprint, recoveryFingerprint, mcpNamespace: namespaces.mcpNamespace,
         historyArchivePath: archive ? () => join(root, 'dsh-history-archive.md') : undefined,
         async open(signal, { cwd, officialId, mode, persona, mcpServers, onPermission } = {}) {
           opened.push({ officialId, mode, persona });
@@ -52,7 +53,7 @@ async function fixture(t, options) {
         },
         readBinding: id => bindings.get(id),
         async writeBinding(id, row) { bindings.set(id, row); },
-        async dispose() { await Promise.all([...sessions].map(session => session.close())); },
+        async dispose() { await Promise.all([namespaces.dispose(), ...[...sessions].map(session => session.close())]); },
       };
       if (rawConfig !== undefined) applyGoogle(scope, { ...Config(rawConfig).google, dataDir: root }, () => runtime);
       else google = mountLocalGoogle(scope, {}, runtime);
@@ -186,7 +187,12 @@ test('on-demand discovery tracks current exact tools, while cached direct declar
   assert.notEqual(endpoints[2], endpoints[1], 'new core declaration required reopening');
   assert.notEqual(endpoints[3], endpoints[2], 'same-name definition with changed schema/description required reopening');
   assert.equal(new Set(turnIds).size, 1, 'reopen uses the same durable ACP conversation');
-  assert.equal(h.acpCalls.filter(row => row.method === 'session/resume').length, 2);
+  const [first, ...resumed] = h.acpCalls.flatMap(({ method, params }) =>
+    ['session/new', 'session/resume'].includes(method) ? params.mcpServers : []);
+  assert.equal(resumed.length, 2);
+  assert.match(first.name, /^dsh[0-9a-f]{24}$/u);
+  assert.ok(resumed.every(server => server.name === first.name), 'reopening keeps the session namespace');
+  assert.equal(new Set([first, ...resumed].map(server => server.headers[0].value)).size, 3, 'each bridge has an independent Bearer token');
   assert.deepEqual(callsByTool, [[browser, '按需调用 — 🎨', { '多语言': [{ text: '中文 "引号"', count: 2 }, null, true] }],
     ['image_generate', 'direct', undefined], ['image_generate', 'fallback', undefined]]);
 });
@@ -529,6 +535,22 @@ test('workspace context changes reopen the same official conversation on the nex
   assert.equal(h.acpCalls.filter(row => row.method === 'session/resume').length, 1);
   assert.equal(new Set(calls(h).map(row => row.params.sessionId)).size, 1);
   assert.equal(calls(h).length, 3);
+});
+
+test('openAgyMcp validates an explicit namespace and still chooses a random one for standalone callers', async t => {
+  for (const serverName of ['dsh', 'dsh' + 'A'.repeat(24), 'dsh' + 'a'.repeat(24) + '\n', null]) {
+    await assert.rejects(openAgyMcp({}, { serverName }), /invalid MCP server name/iu);
+  }
+  const first = await openAgyMcp({});
+  t.after(() => first.close());
+  const second = await openAgyMcp({});
+  t.after(() => second.close());
+  const supplied = await openAgyMcp({}, { serverName: first.servers[0].name });
+  t.after(() => supplied.close());
+  assert.match(first.servers[0].name, /^dsh[0-9a-f]{24}$/u);
+  assert.match(second.servers[0].name, /^dsh[0-9a-f]{24}$/u);
+  assert.notEqual(second.servers[0].name, first.servers[0].name);
+  assert.equal(supplied.servers[0].name, first.servers[0].name);
 });
 
 for (const mode of ['workspace-write', 'read-only']) {
@@ -998,13 +1020,19 @@ for (const [reason, resumeApis, tries] of [
   await h.idle(id);
   assert.deepEqual(end(h, id), { kind: 'completed' });
   const old = bindings.get(id).officialId;
+  const [first] = h.acpCalls.findLast(row => row.method === 'session/new').params.mcpServers;
   await h.dispose();
   const reopened = await fixture(t, { root: h.root, bindings, apis: resumeApis });
   ok(await reopened.prompt(id, '重开之后继续'));
   await reopened.idle(id);
   assert.deepEqual(end(reopened, id), { kind: 'completed' });
-  assert.deepEqual(reopened.acpCalls.filter(row => row.method === 'session/resume').map(row => row.params.sessionId), tries ? [old] : []);
+  const resume = reopened.acpCalls.filter(row => row.method === 'session/resume');
+  assert.deepEqual(resume.map(row => row.params.sessionId), tries ? [old] : []);
   assert.equal(reopened.acpCalls.some(row => row.method === 'session/load'), false);
+  const [fresh] = reopened.acpCalls.findLast(row => row.method === 'session/new').params.mcpServers;
+  assert.equal(fresh.name, first.name, 'fresh official conversation keeps the same DSH session namespace');
+  assert.notEqual(fresh.headers[0].value, first.headers[0].value);
+  if (tries) assert.deepEqual(resume[0].params.mcpServers, [fresh]);
   assert.notEqual(bindings.get(id).officialId, old);
   assert.equal(calls(reopened).length, 1);
   assert.match(handoff(calls(reopened)[0].params.prompt), /内容应从 DSH 回退.*合成 Antigravity 回复/);

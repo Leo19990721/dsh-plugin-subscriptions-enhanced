@@ -14,6 +14,10 @@
 | 规则/MCP | 项目根 `AGENTS.md` 和独立 HOME 的 `.gemini/GEMINI.md` 实测生效；`.gemini/antigravity-cli/GEMINI.md` 不按同样方式自动载入。`session/new.mcpServers` 的 stdio 与 Streamable HTTP 实测可用，CLI 独立 HOME 下的 `mcp_config.json` 也可加载。成品走 ACP HTTP，本机已有 MCP 仍由 DSH 执行。 |
 | 代理 | 本机无代理环境变量时从 Windows 当前用户的系统配置解析到当前代理；没有固定端口。 |
 
+### `0.4.31` MCP 续聊
+
+在 Windows 用 Google LLC 签名的 `agy 1.5.25` 和独立临时目录实测。`session/new` 完成首轮后，关闭旧 ACP 进程和 MCP 桥，再用新运行时、相同私有名称、新端口和新 Bearer 令牌执行 `session/resume`，恢复原官方会话 ID；旧令牌请求新桥返回 HTTP 403。两次 `tools/list` 均成功，两轮真实模型都调用了同一个 `mcp_<serverName>_tool_catalog`，只读策略给出 `allow_once`，模型答回工具实际返回的目录标记，未出现 `unknown tool`。两个 ACP 进程和临时目录均已清理。
+
 ### `0.4.29` 受限模式回归
 
 Windows 11、DSH Desktop `0.2.2-rc.5`、Google LLC 签名的 `agy 1.5.18`。仅用含空格和中文的临时 HOME、工作区和合成文件。
