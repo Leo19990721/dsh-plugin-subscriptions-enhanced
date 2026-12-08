@@ -45,6 +45,11 @@ host = replaceOnce(host, 'const Config = z.object({', `const Config = z.object({
 	}),`);
 host = replaceOnce(host, 'function apply(ctx, config) {', 'function apply(ctx, config) {\n\tctx.plugin(codexTaste, config.codexTaste);\n\tctx.plugin(writing, { localGoogle: true });\n\tconst google = ctx.plugin(agy, { ...config.google, configOwner: ctx });\n\tctx.on("loader/volatile-update", (paths) => {\n\t\tif (paths?.some((path) => path[0] === "google") ?? true) google.ctx.emit("subscriptions-enhanced/schedule-config");\n\t});');
 host = replaceOnce(host, 'const name = "dsh-plugin-subscriptions";', `const name = ${JSON.stringify(packageName)};`);
+// A retained provider call may publish discovery/auth changes after HMR removed
+// its registration. Drop only its publication handles, not the live adapter.
+host = replaceOnce(host, '\tconst handles = /* @__PURE__ */ new Map();', '\tconst handles = /* @__PURE__ */ new Map();\n\tctx.effect(() => () => { handles.clear(); });');
+host = replaceOnce(host, 'const resolveAttachments = () => ctx.get("attachments");', 'const resolveAttachments = ctx.get.bind(ctx, "attachments");');
+host = replaceOnce(host, 'resolveLlm: () => ctx.get("llm"),', 'resolveLlm: ctx.get.bind(ctx, "llm"),');
 // Distinguish a failed status read from a confirmed empty account list.
 host = replaceOnce(host, '\t\t\t\tbusy: false,\n\t\t\t\taccounts: [],\n\t\t\t\tdetail:', '\t\t\t\tbusy: false,\n\t\t\t\taccounts: [],\n\t\t\t\tstatusUnavailable: true,\n\t\t\t\tdetail:');
 client = replaceOnce(client, 'id: "dsh-plugin-subscriptions", factory:', `id: ${JSON.stringify(packageName)}, factory:`);

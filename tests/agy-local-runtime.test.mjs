@@ -18,6 +18,33 @@ import { verifiedAgyExecutable } from '../src/agy-launch.js';
 const signal = new AbortController().signal;
 const text = text => ({ type: 'text', text });
 
+test('catalog probing and Google auth share one checkout across runtime replacement', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-agy-catalog-')));
+  const calls = [];
+  const create = () => createLocalAgy({ dataDir: root }, {
+    parentEnv: { DSH_HOME: root, SystemRoot: process.env.SystemRoot ?? root },
+    verify: () => process.execPath, resolveProxy: () => ({}), makeTransport(options) {
+      calls.push(options.allowAuthentication ? 'auth' : options.cwd === join(root, 'catalog', 'workspace') ? 'catalog' : 'chat');
+      return {
+        async start() { return {}; }, async close() {}, async logout() {},
+        async request() { return { sessionId: randomUUID(), configOptions: [{ id: 'model', type: 'select', name: 'Model',
+          category: 'model', currentValue: 'fixture', options: [{ value: 'fixture', name: 'Fixture' }] }] }; },
+      };
+    },
+  });
+  const first = create(), second = create();
+  t.after(async () => { await Promise.all([first.dispose(), second.dispose()]); await rm(root, { recursive: true, force: true }); });
+  const catalog = await first.open(signal);
+  const logout = second.logout(t.signal);
+  try {
+    const chat = await second.open(t.signal, { id: 'different-chat', cwd: root });
+    await chat.close();
+    assert.deepEqual(calls, ['catalog', 'chat']);
+  } finally { await catalog.close(); }
+  await logout;
+  assert.deepEqual(calls, ['catalog', 'chat', 'auth']);
+});
+
 test('MCP session names persist across cold concurrent runtimes and isolate session identities', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-agy-mcp-key-')));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -1099,6 +1126,7 @@ test('installAgyLineage rejects callbacks without a sealed inbox decision after 
     },
   };
   const ctx = {
+    effect: create => create(),
     get(key) {
       if (key === 'agents') return { get: id => agentMap.get(id) };
       if (key === 'subagents') return subagents;
@@ -1112,6 +1140,7 @@ test('installAgyLineage rejects callbacks without a sealed inbox decision after 
     },
   };
   const authorize = installAgyLineage(ctx);
+  authorize.transfer();
 
   // Simulate owner prompt authorizing root after restart (no subagent/start was emitted for child-old!)
   const ownerMsg = { id: 'm1', source: { kind: 'user', rpcId: 'rpc-1', principal: { kind: 'owner' } } };

@@ -15,29 +15,121 @@ const uneditedFollowup = { uneditedFollowup: true };
 
 export const defaultOn = value => (typeof value?.get === 'function' ? value.get() : value) !== false;
 
+// A real HMR can reload this module, not just create a new Fiber. Keep native
+// callback provenance on the live root while the adapters overlap, never in the wire format.
+const lineageScopes = Symbol.for('dsh-subscriptions-enhanced.agy-lineage');
+const original = Symbol.for('cordis.original');
+// Cordis 4 erases FiberState in the JavaScript runtime.
+const UNLOADING = 5;
+const settlementDecision = run => run.scheduledIds.size ? 'scheduled' : run.goalDispatch ? 'goal' : 'trusted';
+const lineageState = () => ({
+  ownerInput: new WeakMap(), pluginInbox: new WeakMap(), authorizedRoots: new WeakSet(),
+  trees: new WeakMap(), admissions: new WeakMap(), claims: new WeakMap(), liveJobs: new WeakMap(),
+  ownerHistory: new WeakSet(), claimedJobs: new WeakMap(), scheduledRelays: new WeakSet(), callbacks: new WeakMap(),
+  rejectedRelays: new WeakSet(), runs: new WeakMap(), runIndex: new Map(), initialRuns: new WeakMap(),
+  delegation: new AsyncLocalStorage(), generations: new Set(),
+});
+const inboxOptions = { global: true, prepend: true };
+
+function settlementRun(agent, source, run, sender) {
+  return source.kind === 'subagent-settled' && source.form === 'notice' && run?.parent === agent.id
+    && !run.ended && !sender && run.trustedDispatch ? run : undefined;
+}
+
+function recordCallback({ callbacks, runs }, markCallback, agent, message, decision, senderRun) {
+  // Bind the exact message before a later activation can reuse the child ID.
+  const saved = markCallback?.(agent, message, decision, senderRun?.id);
+  const accepted = saved === false && decision === 'scheduled' ? 'denied' : decision;
+  callbacks.set(message, accepted);
+  const run = runs.get(agent);
+  if (run && accepted !== 'denied') {
+    run.trustedDispatch = true;
+    if (decision === 'scheduled') run.scheduledIds.add(message.id);
+    if (decision === 'goal') run.goalDispatch = true;
+  }
+  return accepted;
+}
+
+function endRun(runIndex, runId) {
+  const run = runIndex.get(runId);
+  runIndex.delete(runId);
+  if (!run) return;
+  // Native publication follows settlement insertion. Later activations never
+  // inherit the classification from this exact run.
+  run.ended = true;
+  run.scheduledIds.clear();
+}
+
+function parkSettlement(agent, logger) {
+  if (agent.status !== 'idle' || agent.model.current()?.provider !== 'antigravity') return;
+  // Native followup() wakes after publishing insertion. Settle maintenance
+  // after that call leaves the original notice queued without the adapter.
+  const report = error => logger.warn('Antigravity could not park a settlement during adapter unload.', error);
+  try {
+    void agent.runMaintenance(async () => agent.cancel({ kind: 'disposed' }, { keepInbox: true })).catch(report);
+  } catch (error) { report(error); }
+}
+
+function liveRoot(agent, registry, subagents) {
+  try {
+    const root = agent.session.header.origin === 'subagent' ? (agent.ctx.get('subagents') ?? subagents?.())?.rootOf(agent) : agent;
+    if (root && registry?.get(root.id) === root && root.session.header.origin !== 'subagent') return root;
+  } catch { /* Detached or unowned native child. */ }
+}
+
+function retainSettlements(host, registry, state, scopes, { markCallback, callback }, release) {
+  const { trees, runIndex, callbacks } = state;
+  const pending = new Set();
+  for (const run of runIndex.values()) if (run.local && run.trustedDispatch && settlementDecision(run) === 'scheduled') pending.add(run.id);
+  if (!pending.size) return false;
+  // Only already authorized native run IDs may write after the adapter has drained.
+  const off = [host.on('agent/inbox/inserted', ({ agent, message }) => {
+    const { source } = message;
+    if (source?.kind !== 'subagent-settled') return;
+    const root = liveRoot(agent, registry);
+    const candidate = root && trees.get(root)?.get(source.senderSessionId)?.run;
+    if (!pending.has(candidate?.id) || callbacks.has(message) || callback(agent, message)) return;
+    const run = settlementRun(agent, source, candidate, registry.get(source.senderSessionId));
+    if (run && recordCallback(state, markCallback, agent, message, 'scheduled', run) === 'scheduled') parkSettlement(agent, host.logger);
+  }, inboxOptions), host.on('subagent/end', ({ runId }) => {
+    endRun(runIndex, runId);
+    if (pending.delete(runId) && !pending.size) stop();
+  }, { global: true }), host.on('internal/status', fiber => {
+    if (fiber === host.fiber && fiber.state === UNLOADING) stop();
+  }, { prepend: true })];
+  const stop = state.retired = () => {
+    for (const dispose of off) dispose();
+    state.retired = undefined;
+    release();
+    if (!state.current && scopes.get(registry) === state) scopes.delete(registry);
+  };
+  return true;
+}
+
 // Authority is tied to an exact live DSH Agent and a committed inbox occurrence.
 export function installAgyLineage(ctx, matchesBackground = () => false, scheduleEnabled = () => true,
   matchesScheduledBackground = () => false, schedule, goalEnabled = () => true, appendRecord, pluginRemindersEnabled = () => true) {
-  const ownerInput = new WeakMap();
-  const pluginInbox = new WeakMap();
-  const authorizedRoots = new WeakSet();
-  const trees = new WeakMap();
-  const admissions = new WeakMap();
-  const claims = new WeakMap();
-  const liveJobs = new WeakMap();
-  const ownerHistory = new WeakSet();
-  const claimedJobs = new WeakMap();
-  const scheduledRelays = new WeakSet();
-  const callbacks = new WeakMap();
+  const host = ctx.root ?? ctx;
+  const registry = ctx.get('agents');
+  const scopes = host[lineageScopes] ??= new Map();
+  const scopeKey = registry?.[original] ?? registry;
+  const state = scopes.get(scopeKey) ?? scopes.set(scopeKey, lineageState()).get(scopeKey);
+  const { ownerInput, pluginInbox, authorizedRoots, trees, admissions, claims, liveJobs, ownerHistory,
+    claimedJobs, scheduledRelays, callbacks, rejectedRelays, runs, runIndex, initialRuns, delegation, generations } = state;
+  const observers = [];
+  const generation = { draining: false };
+  let transferred = false, releaseCallbacks;
+  ctx.effect(() => () => { if (!transferred) dispose(); }, 'Antigravity lineage startup');
+  function observe(event, listener, options) {
+    observers.push(host.on(event, (...args) => {
+      if (state.current === generation) return listener(...args);
+      if (event === 'tools/execute') return args[1]();
+    }, options));
+  }
   const isCallback = message => ['agent-message', 'subagent-settled'].includes(message.source?.kind);
   const callbackOf = (agent, message) => callbacks.get(message) ?? schedule?.callback(agent, message)
     ?? admissions.get(agent)?.callbackDecisions?.get(message.id);
-  const rejectedRelays = new WeakSet();
-  const runs = new WeakMap();
-  const runIndex = new Map();
-  const initialRuns = new WeakMap();
-  const delegation = new AsyncLocalStorage();
-  ctx.on('tools/execute', (exec, next) => {
+  observe('tools/execute', (exec, next) => {
     if (!exec.agent || !['subagent', 'subagent_fork', 'send_message'].includes(exec.name)) return next();
     const admission = admissions.get(exec.agent);
     const witness = { sender: exec.agent, scheduled: authorize.isScheduled(exec.agent),
@@ -48,18 +140,10 @@ export function installAgyLineage(ctx, matchesBackground = () => false, schedule
       try { return await next(); } finally { witness.live = false; }
     });
   }, { global: true, prepend: true });
-  const agents = () => ctx.get('agents');
-  const subagents = agent => agent.ctx.get('subagents') ?? ctx.get('subagents');
+  const agents = () => registry;
   const isOwner = source => source?.kind === 'user' && typeof source.rpcId === 'string'
     && (!source.principal || source.principal.kind === 'owner');
-  function rootOf(agent) {
-    try {
-      const child = agent.session.header.origin === 'subagent';
-      const root = child ? subagents(agent)?.rootOf(agent) : agent;
-      if (!root || agents()?.get(root.id) !== root || root.session.header.origin === 'subagent') return;
-      return root;
-    } catch { /* Detached or unowned native child. */ }
-  }
+  const rootOf = agent => liveRoot(agent, registry, () => ctx.get('subagents'));
   function hasOwnerInteraction(root) {
     if (ownerHistory.has(root)) return true;
     // A plugin followup needs a committed, own native owner message. A fork's
@@ -104,7 +188,7 @@ export function installAgyLineage(ctx, matchesBackground = () => false, schedule
     // A completed ACP turn is evidence of admission, not interactive authority.
     if (verifiedAgy) return 'scheduled';
   }
-  ctx.on('session/event', (session, event) => {
+  observe('session/event', (session, event) => {
     if (event.type !== 'job/registered') return;
     const agent = agents()?.get(session.id);
     if (agent?.session !== session) return;
@@ -169,7 +253,7 @@ export function installAgyLineage(ctx, matchesBackground = () => false, schedule
       return false;
     });
   }
-  ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+  observe('agent/inbox/inserted', ({ agent, message }) => {
     if (isOwner(message.source)) markOwner(agent, message);
     const { source } = message;
     const root = rootOf(agent);
@@ -193,25 +277,15 @@ export function installAgyLineage(ctx, matchesBackground = () => false, schedule
     const senderRun = trees.get(root)?.get(source.senderSessionId)?.run;
     const nativeRelay = source.kind === 'agent-message' && source.form === 'relay' && sender && rootOf(sender) === root
       && witness?.live && witness.sender === sender && witness.trusted;
-    const nativeSettlement = source.kind === 'subagent-settled' && source.form === 'notice'
-      && senderRun && !senderRun.ended && senderRun.parent === agent.id && !sender;
-    // Settlement follows disposal and is bound to this exact run.
+    const settlement = settlementRun(agent, source, senderRun, sender);
     const decision = nativeRelay
       ? witness.scheduled ? 'scheduled' : witness.goal ? 'goal' : 'trusted'
-      : nativeSettlement && senderRun.trustedDispatch
-        ? senderRun.scheduledIds.size ? 'scheduled' : senderRun.goalDispatch ? 'goal' : 'trusted'
-        : 'denied';
-    // Seal before inbox admission can move to another run with the same child ID.
-    const saved = schedule?.markCallback(agent, message, decision, senderRun?.id);
-    const accepted = saved === false && decision === 'scheduled' ? 'denied' : decision;
-    callbacks.set(message, accepted);
-    if (run && accepted !== 'denied') {
-      run.trustedDispatch = true;
-      if (decision === 'scheduled') run.scheduledIds.add(message.id);
-      if (decision === 'goal') run.goalDispatch = true;
-    }
-  }, { global: true });
-  ctx.on('agent/inbox/discarded', ({ agent, message }) => {
+      : settlement ? settlementDecision(settlement) : 'denied';
+    const accepted = recordCallback(state, schedule?.markCallback, agent, message, decision, senderRun);
+    if (generation.draining && settlement?.local && accepted === 'scheduled') parkSettlement(agent, host.logger);
+    // Replacement observers must attest the input before the old stream's scoped steer hook.
+  }, inboxOptions);
+  observe('agent/inbox/discarded', ({ agent, message }) => {
     ownerInput.get(agent)?.delete(message.id);
     pluginInbox.delete(message);
   }, { global: true });
@@ -356,7 +430,7 @@ export function installAgyLineage(ctx, matchesBackground = () => false, schedule
     // second ACP prompt on its own (e.g. just after update_goal has completed).
     return agy ? { ...admitted, messages: visible.every(message => message.source?.kind === 'runtime-context') ? [] : visible } : admitted;
   }, { global: true, prepend: true });
-  ctx.on('subagent/start', ({ id, runId, parentSessionId, local }) => {
+  observe('subagent/start', ({ id, runId, parentSessionId, local }) => {
     const parent = agents()?.get(parentSessionId);
     const child = local ? agents()?.get(id) : undefined;
     // Cold activation validates the persisted parent catalog, descriptor, and
@@ -374,7 +448,7 @@ export function installAgyLineage(ctx, matchesBackground = () => false, schedule
       || witness?.live && witness.sender === parent && witness.scheduled));
     const goal = Boolean(initialAuthorized && !scheduled && (admissions.get(parent)?.goal
       || witness?.live && witness.sender === parent && witness.goal));
-    const run = { id: runId, parent: parentSessionId, trustedDispatch: initialAuthorized,
+    const run = { id: runId, parent: parentSessionId, local, trustedDispatch: initialAuthorized,
       scheduledIds: new Set(), goalDispatch: goal, origin: scheduled ? 'scheduled' : goal ? 'goal' : undefined };
     const initial = child?.inbox.nextTurn.find(row => row.source?.kind === 'user' && !row.source.rpcId && !row.source.principal);
     if (child && run.origin) {
@@ -390,15 +464,7 @@ export function installAgyLineage(ctx, matchesBackground = () => false, schedule
     entries.set(id, { agent: child, parent: parentSessionId, run, initialAuthorized, initial: initial?.id });
     trees.set(root, entries);
   }, { global: true });
-  ctx.on('subagent/end', ({ runId }) => {
-    const run = runIndex.get(runId);
-    runIndex.delete(runId);
-    if (!run) return;
-    // Native publication follows settlement insertion; that exact message now
-    // owns the durable classification. Later activations never inherit it.
-    run.ended = true;
-    run.scheduledIds.clear();
-  }, { global: true });
+  observe('subagent/end', ({ runId }) => endRun(runIndex, runId), { global: true });
   function authorize(agent, messages, boundary) {
     const admission = admissions.get(agent);
     const root = rootOf(agent);
@@ -438,6 +504,41 @@ export function installAgyLineage(ctx, matchesBackground = () => false, schedule
   authorize.mayWake = agent => {
     const root = rootOf(agent);
     return Boolean(root && hasRootAuthority(root) && (root.status !== 'running' || admissions.get(root)?.trusted));
+  };
+  function dispose() {
+    for (const stop of observers.splice(0)) stop();
+    generations.delete(generation);
+    if (state.current === generation) state.current = [...generations].at(-1);
+    const release = releaseCallbacks;
+    releaseCallbacks = undefined;
+    if (generation.draining && !state.current && host.fiber.state !== UNLOADING && release
+      && retainSettlements(host, scopeKey, state, scopes, schedule, release)) return;
+    release?.();
+    if (!state.current && !state.retired && scopes.get(scopeKey) === state) scopes.delete(scopeKey);
+  }
+  authorize.drain = ownsDrainingTurn => {
+    generation.draining = true;
+    if (!schedule) return;
+    observers.push(host.on('agent/pre-step', ({ agent, messages, signal, turn, modelSelection }, next) => {
+      if (state.current !== generation || signal.aborted || modelSelection?.provider !== 'antigravity'
+        || agent.session.header.origin === 'subagent' || !ownsDrainingTurn(agent, turn)) return next();
+      // DSH has claimed next-step but has not committed user/message yet.
+      // Defer before yielding so startup recovery can see the exact claim.
+      const deferred = schedule.deferSettlements(agent.session, messages, turn);
+      if (!deferred.size) return next();
+      return next().then(admitted => {
+        if (admitted.kind !== 'enter') return admitted;
+        const remaining = admitted.messages.filter(message => !deferred.has(message.id));
+        return { ...admitted, messages: remaining.every(message => message.source?.kind === 'runtime-context') ? [] : remaining };
+      });
+    }, inboxOptions));
+  };
+  authorize.dispose = dispose;
+  authorize.transfer = () => {
+    releaseCallbacks = schedule?.retainCallbacks();
+    generations.add(state.current = generation);
+    transferred = true;
+    state.retired?.();
   };
   return authorize;
 }

@@ -34,7 +34,7 @@ function fixture(t) {
     },
     dispose() {},
   };
-  const ctx = { on() {}, effect(create) { effects.push(create()); }, llm: { registerAdapter() {} } };
+  const ctx = { on() { return () => {}; }, effect(create) { effects.push(create()); }, llm: { registerAdapter() {} } };
   const host = mountLocalGoogle(ctx, {}, runtime);
   let disposing;
   const dispose = () => disposing ??= effects.at(-1)();
@@ -46,7 +46,7 @@ test('local catalog retains three fallback efforts for both Claude families afte
   const ids = ['gemini-4-neon', 'claude-opus-5-5', 'claude-sonnet-5-5'];
   const attempted = [], effects = [];
   let adapter, closed = false;
-  const ctx = { on() {}, effect(create) { effects.push(create()); }, llm: { registerAdapter(_providers, value) { adapter = value; } } };
+  const ctx = { on() { return () => {}; }, effect(create) { effects.push(create()); }, llm: { registerAdapter(_providers, value) { adapter = value; } } };
   mountLocalGoogle(ctx, {}, {
     async open() {
       return {

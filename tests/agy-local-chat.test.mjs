@@ -281,7 +281,7 @@ test('idle ACP retirement waits for the real child and lease before resuming the
   assert.equal((await send('resume after normal retirement')).kind, 'completed');
   assert.equal(children.length, 3);
   assert.equal((await runtime.readBinding(id)).officialId, officialId);
-  await h.dispose();
+  await h.ctx.fiber.dispose();
   await assert.rejects(lstat(lock), { code: 'ENOENT' });
 });
 
@@ -737,7 +737,8 @@ for (const mode of ['queue', 'steer', 'steer-without-ack']) {
     assert.deepEqual(calls(h).map(({ params }) => params.prompt.at(-1).text), ['first native prompt', 'second native prompt']);
     assert.equal(cancels, mode === 'queue' ? 0 : 1);
     assert.equal(h.events(id).filter(row => row.type === 'turn/start').length, mode === 'queue' ? 2 : 1);
-    assert.equal(h.acpCalls.filter(row => row.method === 'session/resume').length, mode === 'steer-without-ack' ? 1 : 0);
+    assert.equal(h.acpCalls.filter(row => row.method === 'session/resume').length, 0);
+    assert.equal(calls(h)[0].params.sessionId === calls(h)[1].params.sessionId, mode !== 'steer-without-ack');
   });
 }
 

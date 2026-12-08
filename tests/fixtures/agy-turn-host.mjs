@@ -126,6 +126,7 @@ export async function createTurnHost(t, {
   mountSubscription, acpConfig: initialAcpConfig = mountSubscription ? subscriptionConfig : baseConfig, desktopRequests = false, withCompaction = false,
   withRetry = false, withCheckpoint = false, withWorkingDirectory = false, nativeWorkingDirectory = false, localPermissions, localAttachments = false, localMcpMarker,
   nativeSubagents, ordinaryStream, mountTools, withSchedule = false, withGoal = false, withJobs = false, automationCounts, seedBeforeMount,
+  isolatedServices = [],
 } = {}) {
   if (releasedReader && withUploads) throw new Error('Use the unmodified reader without fixture upload injection');
   if (mountSubscription && !releasedReader) throw new Error('Mount the ordinary subscription adapter with the unmodified runtime');
@@ -159,7 +160,8 @@ export async function createTurnHost(t, {
   const fixture = sessions.get(root);
   assert.ok(fixture?.test === t && !fixture.live);
   fixture.live = true;
-  const ctx = new cordis.Context();
+  const host = new cordis.Context();
+  const ctx = isolatedServices.reduce((scope, name) => scope.isolate(name), host);
   const fibers = [];
   const streamLifetime = new AbortController();
   const ordinaryCalls = [], acpCalls = [], acpExits = [], selects = [], records = [];

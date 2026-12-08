@@ -32,9 +32,9 @@ function proxyUrl(value) {
   return url.href.replace(/\/$/u, '');
 }
 
-async function subscriptionProxy(parent) {
+async function subscriptionProxy(parent, signal) {
   try {
-    const text = await readFile(proxyFile(parent), 'utf8');
+    const text = await readFile(proxyFile(parent), { encoding: 'utf8', signal });
     const saved = JSON.parse(text.replace(/^\uFEFF/u, ''));
     // This is the subscription plugin's on-disk record, not the redacted settings RPC view.
     if (saved?.enabled !== true || typeof saved.url !== 'string') return;
@@ -55,7 +55,7 @@ async function subscriptionProxy(parent) {
       return host && host !== '*' && !/[\s,]/u.test(host) ? [host] : [];
     }) : [];
     return { url: url.href.slice(0, -1), bypass: [...new Set(bypass)] };
-  } catch { /* Missing, unreadable or malformed upstream configuration: keep automatic fallback. */ }
+  } catch { signal?.throwIfAborted(); /* Keep automatic fallback for an unavailable config. */ }
 }
 
 const systemRoot = parent => parent.SystemRoot ?? parent.SYSTEMROOT ?? parent.WINDIR;
@@ -97,10 +97,11 @@ function staticWindowsProxy({ server, bypass }) {
   try { return proxyUrl(endpoint); } catch { return null; }
 }
 
-export async function windowsProxy(parent, run = exec) {
+export async function windowsProxy(parent, run = exec, signal) {
   const system = systemRoot(parent);
   if (process.platform !== 'win32' || !system) return;
-  const settings = await windowsProxySettings(system, run);
+  const settings = await windowsProxySettings(system, run, signal);
+  signal?.throwIfAborted();
   if (settings && !settings.pac && !settings.auto) {
     if (!settings.enabled) return;
     const resolved = staticWindowsProxy(settings);
@@ -112,9 +113,9 @@ export async function windowsProxy(parent, run = exec) {
     const { stdout } = await run(join(system, 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe'), [
       '-NoProfile', '-NonInteractive', '-Command',
       `$u=[uri]'${GOOGLE_PROXY_TARGET}'; $p=[Net.WebRequest]::GetSystemWebProxy().GetProxy($u); if ($p -and $p -ne $u) { $p.AbsoluteUri }`,
-    ], { windowsHide: true, timeout: 4000 });
+    ], { windowsHide: true, timeout: 4000, signal });
     return stdout.trim() || undefined;
-  } catch { return undefined; }
+  } catch { signal?.throwIfAborted(); return undefined; }
 }
 
 /** Local change witness only. Do not read proxy.json contents or evaluate a PAC here. */
@@ -135,22 +136,23 @@ export async function agyRecoveryFingerprint(configured, parent, signal) {
 }
 
 /** Child-only environment: explicit override, then saved subscription settings, env and Windows. */
-export async function agyProxyEnv(configured, parent = process.env, discover = windowsProxy) {
+export async function agyProxyEnv(configured, parent = process.env, discover = windowsProxy, signal) {
   const env = key => inheritedProxy(parent, key);
   try {
+    signal?.throwIfAborted();
     const config = configured?.trim();
     if (configured !== undefined && (!config || config.toLowerCase() === 'direct')) return {};
     let https, http, bypass;
     if (config && config.toLowerCase() !== 'auto') https = http = proxyUrl(config);
     else {
-      const saved = await subscriptionProxy(parent);
+      const saved = await subscriptionProxy(parent, signal);
       if (saved) {
         https = http = saved.url;
         bypass = saved.bypass.join(',');
       } else {
         https = proxyUrl(env('HTTPS_PROXY') || env('ALL_PROXY') || env('HTTP_PROXY'));
         http = proxyUrl(env('HTTP_PROXY') || env('ALL_PROXY') || env('HTTPS_PROXY'));
-        if (!https && !http) https = http = proxyUrl(await discover(parent));
+        if (!https && !http) https = http = proxyUrl(await discover(parent, undefined, signal));
         bypass = env('NO_PROXY');
       }
     }
@@ -159,6 +161,7 @@ export async function agyProxyEnv(configured, parent = process.env, discover = w
       NO_PROXY: [LOCAL_BYPASS, bypass].filter(Boolean).join(','),
     } : {};
   } catch {
+    signal?.throwIfAborted();
     throw Object.assign(new Error('Invalid Antigravity proxy configuration.'), { code: 'invalid-proxy' });
   }
 }

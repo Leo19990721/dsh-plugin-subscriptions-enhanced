@@ -52,6 +52,7 @@ test('quota RPC queries only for a live exact loopback browser witness', async (
       fetch: { register(value) { route = value; } },
     },
     llm: { registerAdapter: () => () => {} },
+    get: () => undefined,
     effect: fn => fn(),
     on(event, handler) { if (event === 'connection/request') ingress = handler; return () => {}; },
   };

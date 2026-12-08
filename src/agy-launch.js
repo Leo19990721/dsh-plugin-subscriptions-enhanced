@@ -1,8 +1,8 @@
 import { lstat, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
-const pathKey = value => process.platform === 'win32' ? path.normalize(value).toLowerCase() : path.normalize(value);
-export const sameAgyPath = (left, right) => pathKey(left) === pathKey(right);
+export const agyPathKey = value => process.platform === 'win32' ? path.normalize(value).toLowerCase() : path.normalize(value);
+export const sameAgyPath = (left, right) => agyPathKey(left) === agyPathKey(right);
 export function isLocalAgyPath(value) {
   return typeof value === 'string' && path.isAbsolute(value) && !/[\p{Cc}\p{Cf}]/u.test(value)
     && (process.platform !== 'win32' || /^[a-z]:[\\/][^:]*$/i.test(value));
@@ -46,7 +46,7 @@ export async function discoverAgyExecutable(configured, parentEnv = process.env,
   const seen = new Set();
   for (const candidate of candidates) {
     if (!isLocalAgyPath(candidate)) continue;
-    const key = pathKey(candidate);
+    const key = agyPathKey(candidate);
     if (seen.has(key)) continue;
     seen.add(key);
     try {

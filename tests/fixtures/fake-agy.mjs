@@ -6,19 +6,22 @@ import { setTimeout as delay } from 'node:timers/promises';
 // Local fixture. It uses only stdio and never accesses a profile, filesystem or network.
 const mode = process.argv[2];
 const retirement = mode.startsWith('retirement');
+const drain = mode === 'drain';
 const configOptions = [{ id: 'model', type: 'select', name: 'Model', category: 'model', currentValue: 'gemini-3-flash',
   options: [{ value: 'gemini-3-flash', name: 'Gemini 3 Flash' }] }];
 const init = {
   protocolVersion: 1,
   agentInfo: { name: 'Antigravity ACP Server', version: '1.5.12' },
-  agentCapabilities: { loadSession: true, ...(retirement && { sessionCapabilities: { resume: {}, close: {} } }) },
-  authMethods: [],
+  agentCapabilities: { loadSession: true, ...((retirement || drain) && { sessionCapabilities: { resume: {}, close: {} } }),
+    ...(drain && { auth: { logout: {} } }) },
+  authMethods: drain ? [{ id: 'oauth-personal', name: 'Fixture' }] : [],
 };
 let sessionId = 'synthetic-session';
 const pendingPermissions = new Map();
 const seen = [];
 let promptId;
 let orderId;
+let closeDelay = 0;
 const line = payload => Buffer.from(`${JSON.stringify({ jsonrpc: '2.0', ...payload })}\n`);
 const send = payload => process.stdout.write(line(payload));
 const result = (id, data) => send({ id, result: data });
@@ -95,10 +98,11 @@ for await (const data of stdin) {
     result(id + 100_000, 'unknown id');
     result(id, 'second');
     result(seen.pop(), 'first');
-  } else if (retirement && ['session/new', 'session/resume'].includes(method)) {
+  } else if ((retirement || drain) && ['session/new', 'session/resume'].includes(method)) {
     sessionId = method === 'session/new' ? randomUUID() : params.sessionId;
     result(id, { sessionId, configOptions });
-  } else if (retirement && method === 'session/close') {
+  } else if ((retirement || drain) && method === 'session/close') {
+    if (closeDelay) await delay(closeDelay);
     result(id, {});
   } else if (method === 'session/new') {
     error(id, -32000);
@@ -128,6 +132,17 @@ for await (const data of stdin) {
       }
     } else if (mode === 'permission-timeout') {
       permission('peer-permission', 'first-tool');
+    } else if (drain) {
+      const text = params.prompt[0].text;
+      const hold = text.startsWith('<goal_round>') ? 'hold:goal' : text.includes('hold:schedule') ? 'hold:schedule'
+        : text.match(/(?:^|\n)(hold:[a-z-]+)$/u)?.[1];
+      if (hold) {
+        process.stdout.write(update(hold));
+        send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'test/drain-ready', text: hold } } });
+      } else {
+        process.stdout.write(update('drain fixture reply'));
+        result(id, { stopReason: 'end_turn' });
+      }
     } else if (retirement) {
       process.stdout.write(update('retirement fixture reply'));
       result(id, { stopReason: 'end_turn' });
@@ -141,7 +156,27 @@ for await (const data of stdin) {
       process.stdout.write(update('开始'));
       permission('peer-permission', 'first-tool');
     }
+  } else if (drain && ['authenticate', 'logout'].includes(method)) {
+    result(id, {});
+  } else if (drain && method === 'test/drain-close-delay') {
+    closeDelay = params.ms;
+    result(id, {});
+  } else if (drain && method === 'test/drain-finish') {
+    process.stdout.write(update('drain fixture reply'));
+    result(promptId, { stopReason: 'end_turn' });
+  } else if (drain && method === 'test/drain-background') {
+    process.stdout.write(update(params.text));
+    result(id, {});
+  } else if (drain && method === 'test/drain-stubborn') {
+    setInterval(() => {}, 1000);
+    result(id, {});
+  } else if (drain && method === 'test/drain-permission') {
+    pendingPermissions.set('drain-permission', message => send({ method: 'session/update', params: {
+      sessionId, update: { sessionUpdate: 'test/drain-permission-result', decision: message.result },
+    } }));
+    send({ id: 'drain-permission', method: 'session/request_permission', params: { sessionId, ...params } });
   } else if (method === 'session/cancel') {
+    if (drain && !process.env.DSH_FIXTURE_IGNORE_CANCEL) result(promptId, { stopReason: 'cancelled' });
     assert.equal(Object.hasOwn(message, 'id'), false);
     assert.equal(params.sessionId, sessionId);
     seen.push('cancel');

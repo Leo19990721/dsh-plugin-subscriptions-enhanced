@@ -324,6 +324,14 @@ export class AgyAcpClient {
     return this.#closePromise;
   }
 
+  /** Abort pending ACP work and kill the owned child without waiting for the peer. */
+  terminate() {
+    this.#fail(new AgyAcpError(C.CLOSED));
+    // The bounded reap already reports a failed termination; keep cleaning the other children.
+    try { if (!this.#checkExit()) this.#child?.kill('SIGKILL'); } catch { /* checked by reap */ }
+    return this.#closePromise;
+  }
+
   /** Check the owned child, even after a timed-out close. */
   async waitForExit(ms, signal) {
     signal?.throwIfAborted();
