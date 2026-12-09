@@ -5,13 +5,14 @@ import { once } from 'node:events';
 import test from 'node:test';
 import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import os, { tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { agyProxyEnv, windowsProxy } from '../src/agy-local-proxy.js';
 import { backgroundSummary, carriedLocalSubmissions, HANDOFF_TEXT_BYTES, localHistory, localPrompt, prepareLocalHistory } from '../src/agy-local-context.js';
 import { agentsSkillsPath, agyBrainMediaAccess, agySkillMirrorAccess, AGY_RULE_CHUNK_BYTES, inventoryAgyWorkspace, isAgyReadOnlyRefPath, matchesAgyReadOnlyRef,
   removeAgySessionCaches, splitAgyRules, syncAgyRules, syncAgySkills, withinAgyWritableRoots } from '../src/agy-local-storage.js';
 import { agyProgress } from '../src/agy-local-progress.js';
 import { createLocalAgy } from '../src/agy-local-runtime.js';
+import { agySubagentHookConfig, decideAgySubagentHook } from '../src/agy-local-subagent-hook.js';
 import { installAgyLineage } from '../src/agy-local-lineage.js';
 import { verifiedAgyExecutable } from '../src/agy-launch.js';
 
@@ -939,9 +940,10 @@ test('non-catalog sessions generate scoped PreToolUse denials and DSH tool guida
   });
   t.after(() => runtime.dispose());
 
-  // Catalog session does not write hooks.json
+  // Catalog session does not write hooks.json or inject subagent hook env
   const catalog = await runtime.open(signal);
   await assert.rejects(lstat(join(spawns[0].env.HOME, '.gemini', 'config', 'hooks.json')), { code: 'ENOENT' });
+  assert.equal(spawns[0].env.DSH_AGY_SUBAGENT_HOOK_SCRIPT, undefined);
   await catalog.close();
 
   const mcpServers = [{ type: 'http', name: 'dsh0123456789abcdef01234567', url: 'http://127.0.0.1:12345/mcp', headers: [] }];
@@ -952,14 +954,32 @@ test('non-catalog sessions generate scoped PreToolUse denials and DSH tool guida
   const hooks = JSON.parse(await readFile(join(cfg1, 'hooks.json'), 'utf8'));
   const deny1 = JSON.parse(await readFile(join(cfg1, 'dsh-deny-subagent.json'), 'utf8'));
   const geminiMd1 = await readFile(join(spawns[1].env.HOME, '.gemini', 'GEMINI.md'), 'utf8');
+  assert.equal(hooks['dsh-native-subagents-only'].PreToolUse.length, 2);
   const matcher = new RegExp(hooks['dsh-native-subagents-only'].PreToolUse[0].matcher);
-  for (const blocked of ['invoke_subagent', 'define_subagent', 'manage_subagents', 'send_message', 'swarm', 'run_workflow']) {
-    assert.equal(matcher.test(blocked), true, `should block ${blocked}`);
+  const filterMatcher = new RegExp(hooks['dsh-native-subagents-only'].PreToolUse[1].matcher);
+  for (const blocked of ['define_subagent', 'manage_subagents', 'swarm', 'run_workflow']) {
+    assert.equal(matcher.test(blocked), true, `should statically block ${blocked}`);
+    assert.equal(filterMatcher.test(blocked), false, `${blocked} uses static deny hook`);
+  }
+  for (const filtered of ['invoke_subagent', 'send_message']) {
+    assert.equal(matcher.test(filtered), false, `${filtered} uses dynamic subagent hook`);
+    assert.equal(filterMatcher.test(filtered), true, `should dynamically filter ${filtered}`);
   }
   assert.equal(matcher.test('schedule'), false, 'schedule uses its dedicated hook');
+  assert.equal(filterMatcher.test('schedule'), false);
   for (const allowed of ['mcp_dsh0123456789abcdef01234567_subagent', 'mcp_dsh0123456789abcdef01234567_send_message', 'mcp_dsh0123456789abcdef01234567_list_agents', 'mcp_dsh0123456789abcdef01234567_wait_agent', 'read_file', 'run_command']) {
     assert.equal(matcher.test(allowed), false, `should allow ${allowed}`);
+    assert.equal(filterMatcher.test(allowed), false, `should allow ${allowed}`);
   }
+  const expectedSubagentHook = agySubagentHookConfig(deny1.reason);
+  assert.equal(expectedSubagentHook.env.ELECTRON_RUN_AS_NODE, undefined);
+  assert.deepEqual(hooks['dsh-native-subagents-only'].PreToolUse[1].hooks, [{
+    type: 'command', command: expectedSubagentHook.command, timeout: expectedSubagentHook.timeout,
+  }]);
+  assert.equal(spawns[1].env.DSH_AGY_SUBAGENT_HOOK_NODE, expectedSubagentHook.env.DSH_AGY_SUBAGENT_HOOK_NODE);
+  assert.equal(spawns[1].env.DSH_AGY_SUBAGENT_HOOK_SCRIPT, expectedSubagentHook.env.DSH_AGY_SUBAGENT_HOOK_SCRIPT);
+  assert.equal(spawns[1].env.DSH_AGY_SUBAGENT_DENY_REASON, deny1.reason);
+  assert.equal(spawns[1].env.ELECTRON_RUN_AS_NODE, undefined, 'never leak ELECTRON_RUN_AS_NODE to agy child env');
   const scheduleHook = new RegExp(hooks['dsh-native-schedule-only'].PreToolUse[0].matcher);
   assert.equal(scheduleHook.test('schedule'), true);
   assert.equal(scheduleHook.test('schedule_create'), false);
@@ -969,7 +989,9 @@ test('non-catalog sessions generate scoped PreToolUse denials and DSH tool guida
   const askHook = new RegExp(hooks['dsh-native-questions-only'].PreToolUse[0].matcher);
   assert.equal(askHook.test('ask_question'), true);
   assert.equal(deny1.decision, 'deny');
+  assert.match(deny1.reason, /image-generator/);
   assert.match(deny1.reason, /mcp_dsh0123456789abcdef01234567_subagent/);
+  assert.match(geminiMd1, /image-generator/);
   assert.match(geminiMd1, /mcp_dsh0123456789abcdef01234567_subagent/);
   assert.match(geminiMd1, /mcp_dsh0123456789abcdef01234567_pwsh/);
   assert.match(geminiMd1, /mcp_dsh0123456789abcdef01234567_read_image/);
@@ -982,11 +1004,13 @@ test('non-catalog sessions generate scoped PreToolUse denials and DSH tool guida
   const deny2 = JSON.parse(await readFile(join(cfg2, 'dsh-deny-subagent.json'), 'utf8'));
   const geminiMd2 = await readFile(join(spawns[2].env.HOME, '.gemini', 'GEMINI.md'), 'utf8');
   assert.equal(deny2.decision, 'deny');
+  assert.match(deny2.reason, /image-generator/);
   assert.doesNotMatch(deny2.reason, /mcp_dsh0123456789abcdef01234567_subagent/);
+  assert.equal(spawns[2].env.DSH_AGY_SUBAGENT_DENY_REASON, deny2.reason);
   assert.doesNotMatch(geminiMd2, /mcp_dsh0123456789abcdef01234567_subagent/);
   await s2.close();
 
-  // Ephemeral auxiliary session uses a unique isolated dir (not catalog), writes hooks, and deletes itself on close
+  // Ephemeral auxiliary session stays statically full-blocked and never injects DSH_AGY_SUBAGENT_* env
   const aux1 = await runtime.open(signal, { ephemeral: true });
   const aux2 = await runtime.open(signal, { ephemeral: true });
   const homeAux1 = spawns[3].env.HOME;
@@ -994,7 +1018,18 @@ test('non-catalog sessions generate scoped PreToolUse denials and DSH tool guida
   assert.notEqual(homeAux1, homeAux2);
   assert.notEqual(homeAux1, spawns[0].env.HOME);
   const auxHooks = JSON.parse(await readFile(join(homeAux1, '.gemini', 'config', 'hooks.json'), 'utf8'));
-  assert.ok(auxHooks['dsh-native-subagents-only']);
+  assert.equal(auxHooks['dsh-native-subagents-only'].PreToolUse.length, 1);
+  const auxMatcher = new RegExp(auxHooks['dsh-native-subagents-only'].PreToolUse[0].matcher);
+  for (const blocked of ['invoke_subagent', 'define_subagent', 'manage_subagents', 'send_message', 'swarm', 'run_workflow']) {
+    assert.equal(auxMatcher.test(blocked), true, `ephemeral must statically block ${blocked}`);
+  }
+  assert.deepEqual(auxHooks['dsh-native-subagents-only'].PreToolUse[0].hooks, [{
+    type: 'command', command: `${process.platform === 'win32' ? 'type' : 'cat'} dsh-deny-subagent.json`, timeout: 5,
+  }]);
+  assert.equal(spawns[3].env.DSH_AGY_SUBAGENT_HOOK_NODE, undefined);
+  assert.equal(spawns[3].env.DSH_AGY_SUBAGENT_HOOK_SCRIPT, undefined);
+  assert.equal(spawns[3].env.DSH_AGY_SUBAGENT_DENY_REASON, undefined);
+  assert.equal(spawns[3].env.ELECTRON_RUN_AS_NODE, undefined);
   await aux1.close();
   await aux2.close();
   await assert.rejects(lstat(join(homeAux1, '..')), { code: 'ENOENT' });
@@ -1052,6 +1087,9 @@ test('non-catalog sessions generate scoped PreToolUse denials and DSH tool guida
       nativeSubagents: true, nativeQuestions: true, nativeTodo: true, nativeSchedules: true, persona: 'A distinct persona fixture' });
     assert.equal(spawns.at(-1).env.HOME, sharedHome);
     const hooks = JSON.parse(await readFile(join(cfg1, 'hooks.json'), 'utf8'));
+    assert.equal(hooks['dsh-native-subagents-only'].PreToolUse.length, 2);
+    assert.ok(spawns.at(-1).env.DSH_AGY_SUBAGENT_HOOK_SCRIPT);
+    assert.equal(spawns.at(-1).env.ELECTRON_RUN_AS_NODE, undefined);
     const hook = hooks['dsh-restricted-tools'].PreToolUse[0];
     assert.deepEqual(hook.hooks, [{ type: 'command', command: `${process.platform === 'win32' ? 'type' : 'cat'} ${denyFile}`, timeout: 5 }]);
     const fileHook = hooks['dsh-restricted-files'].PreToolUse[0];
@@ -1097,7 +1135,10 @@ test('non-catalog sessions generate scoped PreToolUse denials and DSH tool guida
     await session.close();
   }
   const review = await runtime.open(signal, { id: 'chat-sub', cwd, mode: 'review', mcpServers, terminalTools: { shell: ['pwsh'] } });
-  assert.equal(JSON.parse(await readFile(join(cfg1, 'hooks.json'), 'utf8'))['dsh-restricted-tools'], undefined);
+  const reviewHooks = JSON.parse(await readFile(join(cfg1, 'hooks.json'), 'utf8'));
+  assert.equal(reviewHooks['dsh-restricted-tools'], undefined);
+  assert.equal(reviewHooks['dsh-native-subagents-only'].PreToolUse.length, 2);
+  assert.ok(spawns.at(-1).env.DSH_AGY_SUBAGENT_HOOK_SCRIPT);
   await assert.rejects(lstat(join(cfg1, denyFile)), { code: 'ENOENT' });
   const reviewGemini = await readFile(join(sharedHome, '.gemini', 'GEMINI.md'), 'utf8');
   assert.doesNotMatch(reviewGemini, /## DSH restricted mode/u);
@@ -1140,6 +1181,7 @@ test('the bundled file hook applies the same root check to agy stdin and retires
   });
   t.after(async () => { await runtime.dispose(); await rm(root, { recursive: true, force: true }); });
   const session = await runtime.open(signal, { id: 'file-hook', cwd, mode: 'workspace-write' });
+  assert.equal(hookEnv.ELECTRON_RUN_AS_NODE, undefined, 'file hook must not leak ELECTRON_RUN_AS_NODE into agy env');
   const hook = async (name, Path) => {
     const child = spawn(hookEnv.DSH_AGY_HOOK_NODE, [hookEnv.DSH_AGY_HOOK_SCRIPT], {
       env: { ...process.env, ...hookEnv }, stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true,
@@ -1155,6 +1197,19 @@ test('the bundled file hook applies the same root check to agy stdin and retires
   if (process.platform === 'win32') {
     const folded = join(cwd, '正常 文件.txt').replace(/^\w:/u, drive => drive.toLowerCase());
     assert.deepEqual(await hook('write_file', folded), { decision: 'allow' });
+    const fileHooksJson = JSON.parse(await readFile(join(hookEnv.HOME, '.gemini', 'config', 'hooks.json'), 'utf8'));
+    const fileCmd = fileHooksJson['dsh-restricted-files'].PreToolUse[0].hooks[0].command;
+    const cleanEnv = { ...hookEnv };
+    delete cleanEnv.ELECTRON_RUN_AS_NODE;
+    const shellChild = spawn(cleanEnv.COMSPEC, ['/d', '/s', '/c', `"${fileCmd}"`], {
+      env: cleanEnv, stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true, windowsVerbatimArguments: true,
+    });
+    const shellExited = once(shellChild, 'close');
+    let shellOut = '';
+    shellChild.stdout.setEncoding('utf8').on('data', text => { shellOut += text; });
+    shellChild.stdin.end(JSON.stringify({ cwd: external, toolCall: { name: 'write_file', args: { Path: '正常 文件.txt' } } }));
+    assert.deepEqual(await shellExited, [0, null]);
+    assert.deepEqual(JSON.parse(shellOut), { decision: 'allow' });
   }
   for (const [name, path] of [['read_file', '../outside/secret'], ['write_file', 'link/another.txt'], ['edit_file', join(external, 'another.txt')]]) {
     const result = await hook(name, path);
@@ -1720,26 +1775,252 @@ test('inventoryAgyWorkspace discovers ~/.agents/AGENTS.md and git-root-to-cwd AG
   assert.equal(noGlobal.rules.some(r => r.scope === 'Global'), false);
 });
 
-test('agyBrainMediaAccess grants read-only access only to ordinary offloaded media files under session brain', async t => {
+test('agyBrainMediaAccess grants read-only access only to ordinary offloaded media and brain images', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-agy-brain-media-')));
   t.after(() => rm(root, { recursive: true, force: true }));
   const settingsDir = join(root, 'home', '.gemini', 'antigravity-cli');
-  const stepDir = join(settingsDir, 'brain', 'conv-123', '.system_generated', 'steps', '7');
+  const convDir = join(settingsDir, 'brain', 'conv-123');
+  const stepDir = join(convDir, '.system_generated', 'steps', '7');
+  const logsDir = join(convDir, '.system_generated', 'logs');
+  const uploadedDir = join(convDir, '.user_uploaded');
+  const nestedDir = join(convDir, 'nested');
+  const uploadedNestedDir = join(uploadedDir, 'nested');
+  const dirAsPng = join(convDir, 'dir.png');
   const outside = join(root, 'outside');
-  await Promise.all([stepDir, outside].map(dir => mkdir(dir, { recursive: true })));
+  await Promise.all([stepDir, logsDir, uploadedDir, nestedDir, uploadedNestedDir, dirAsPng, outside].map(dir => mkdir(dir, { recursive: true })));
   const media = join(stepDir, 'media_0.png');
   const log = join(stepDir, 'output.txt');
+  const transcript = join(logsDir, 'transcript.jsonl');
+  const genJpg = join(convDir, 'cat_1712345678901.jpg');
+  const genPng = join(convDir, 'Banner-01.PNG');
+  const genJpeg = join(convDir, 'photo.jpeg');
+  const genWebp = join(convDir, 'pic.webp');
+  const genGif = join(convDir, 'anim.gif');
+  const dotPng = join(convDir, '.hidden.png');
+  const brainJson = join(convDir, 'state.json');
+  const brainJsonl = join(convDir, 'events.jsonl');
+  const brainMd = join(convDir, 'notes.md');
+  const longName = join(convDir, `${'a'.repeat(202)}.png`);
+  const uploadedJpg = join(uploadedDir, 'ref_01.jpg');
+  const uploadedPng = join(uploadedDir, 'input.PNG');
+  const uploadedDot = join(uploadedDir, '.secret.png');
+  const uploadedJson = join(uploadedDir, 'meta.json');
+  const uploadedNested = join(uploadedNestedDir, 'deep.png');
+  const nestedPng = join(nestedDir, 'sub.png');
   const secret = join(outside, 'media_0.png');
-  await Promise.all([writeFile(media, 'png'), writeFile(log, 'log'), writeFile(secret, 'secret')]);
-  const linkedStep = join(settingsDir, 'brain', 'conv-123', '.system_generated', 'steps', '8');
-  await symlink(outside, linkedStep, 'junction');
+  const outsideImg = join(outside, 'leak.jpg');
+  await Promise.all([
+    writeFile(media, 'png'), writeFile(log, 'log'), writeFile(transcript, '{}'),
+    writeFile(genJpg, 'jpg'), writeFile(genPng, 'png'), writeFile(genJpeg, 'jpeg'), writeFile(genWebp, 'webp'), writeFile(genGif, 'gif'),
+    writeFile(dotPng, 'png'), writeFile(brainJson, '{}'), writeFile(brainJsonl, '{}'), writeFile(brainMd, '# md'), writeFile(longName, 'png'),
+    writeFile(uploadedJpg, 'jpg'), writeFile(uploadedPng, 'png'), writeFile(uploadedDot, 'png'), writeFile(uploadedJson, '{}'),
+    writeFile(uploadedNested, 'png'), writeFile(nestedPng, 'png'), writeFile(secret, 'secret'), writeFile(outsideImg, 'jpg'),
+  ]);
+  const linkedStep = join(convDir, '.system_generated', 'steps', '8');
+  const linkedConv = join(settingsDir, 'brain', 'conv-linked');
+  const linkedUploaded = join(settingsDir, 'brain', 'conv-up-linked', '.user_uploaded');
+  await mkdir(join(settingsDir, 'brain', 'conv-up-linked'), { recursive: true });
+  await Promise.all([
+    symlink(outside, linkedStep, 'junction'),
+    symlink(outside, linkedConv, 'junction'),
+    symlink(outside, linkedUploaded, 'junction'),
+  ]);
 
   assert.equal(await agyBrainMediaAccess(settingsDir, media, root, true), true);
   assert.equal(await agyBrainMediaAccess(settingsDir, media, root, false), false, 'never writable');
-  assert.equal(await agyBrainMediaAccess(settingsDir, log, root, true), false, 'non-media file denied');
-  assert.equal(await agyBrainMediaAccess(settingsDir, join(linkedStep, 'media_0.png'), root, true), false, 'junction denied');
+  for (const nonBooleanRead of [1, 'true', {}, undefined, null]) {
+    assert.equal(await agyBrainMediaAccess(settingsDir, genJpg, root, nonBooleanRead), false, `must require strict read === true (got ${String(nonBooleanRead)})`);
+  }
+  for (const allowedImg of [genJpg, genPng, genJpeg, genWebp, genGif, uploadedJpg, uploadedPng]) {
+    assert.equal(await agyBrainMediaAccess(settingsDir, allowedImg, root, true), true, `should allow read of ${basename(allowedImg)}`);
+    assert.equal(await agyBrainMediaAccess(settingsDir, allowedImg, root, false), false, `must deny write of ${basename(allowedImg)}`);
+  }
+  for (const denied of [log, transcript, dotPng, brainJson, brainJsonl, brainMd, longName, uploadedDot, uploadedJson, uploadedNested, nestedPng, dirAsPng,
+    join(linkedStep, 'media_0.png'), join(linkedConv, 'leak.jpg'), join(linkedUploaded, 'leak.jpg')]) {
+    assert.equal(await agyBrainMediaAccess(settingsDir, denied, root, true), false, `must deny ${denied}`);
+  }
   assert.equal(await agyBrainMediaAccess(settingsDir, `${stepDir}\\..\\..\\..\\..\\..\\outside\\media_0.png`, root, true), undefined, 'raw traversal rejected');
+  assert.equal(await agyBrainMediaAccess(settingsDir, `${convDir}\\..\\..\\outside\\leak.jpg`, root, true), undefined, 'brain image traversal rejected');
   assert.equal(await agyBrainMediaAccess(settingsDir, secret, root, true), undefined, 'outside brain returns undefined');
+});
+
+test('decideAgySubagentHook and bundled CLI enforce fail-closed image-generator boundaries', async t => {
+  const denyReason = 'Custom DSH subagent deny reason.';
+  const rootId = 'conv-root-1';
+  const childId = 'conv-child-1';
+
+  // Pure function: allowed branches
+  assert.deepEqual(decideAgySubagentHook({
+    conversationId: rootId, rootConversationId: rootId,
+    toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator', Role: 'Artist', Prompt: 'draw a cat' } },
+  }, denyReason), { decision: 'allow' });
+  assert.deepEqual(decideAgySubagentHook({
+    conversationId: rootId, rootConversationId: rootId,
+    toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator', Workspace: 'inherit', Prompt: 'draw' } },
+  }, denyReason), { decision: 'allow' });
+  assert.deepEqual(decideAgySubagentHook({
+    conversationId: childId, rootConversationId: rootId,
+    toolCall: { name: 'send_message', args: { Recipient: rootId, Message: 'Saved at /tmp/a.jpg' } },
+  }, denyReason), { decision: 'allow' });
+
+  // Pure function: fail-closed deny branches (including case-insensitive Go JSON key collision & whitespace IDs)
+  const deniedPayloads = [
+    null, undefined, 'string', [],
+    { conversationId: '', rootConversationId: rootId, toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator' } } },
+    { conversationId: '   ', rootConversationId: '   ', toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator' } } },
+    { conversationId: rootId, rootConversationId: '', toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator' } } },
+    { conversationId: childId, rootConversationId: '\t\n', toolCall: { name: 'send_message', args: { Recipient: '\t\n' } } },
+    { conversationId: rootId, rootConversationId: rootId, toolCall: null },
+    { conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'invoke_subagent', args: null } },
+    { conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'invoke_subagent', args: [] } },
+    { conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'invoke_subagent', args: { TypeName: 'research' } } },
+    { conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'invoke_subagent', args: { TypeName: 'self' } } },
+    { conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'invoke_subagent', args: { TypeName: 'custom' } } },
+    { conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator', typeName: 'research' } } },
+    { conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator', typeName: 'image-generator' } } },
+    { conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator', TYPENAME: 'self' } } },
+    { conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator', type_name: 'self' } } },
+    { conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator', TYPE_NAME: 'image-generator' } } },
+    { conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator', Workspace: 'branch' } } },
+    { conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator', Workspace: 'share' } } },
+    { conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator', Workspace: '' } } },
+    { conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator', workspace: 'inherit' } } },
+    { conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator', workspace: 'branch' } } },
+    { conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator', WORKSPACE: 'branch' } } },
+    { conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator', WorkSpace: 'share' } } },
+    { conversationId: childId, rootConversationId: rootId, toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator' } } },
+    { conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'send_message', args: { Recipient: rootId, Message: 'hi' } } },
+    { conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'send_message', args: { Recipient: childId, Message: 'hi' } } },
+    { conversationId: childId, rootConversationId: rootId, toolCall: { name: 'send_message', args: { Recipient: 'other-conv', Message: 'hi' } } },
+    { conversationId: childId, rootConversationId: rootId, toolCall: { name: 'send_message', args: { Recipient: childId, Message: 'hi' } } },
+    { conversationId: childId, rootConversationId: rootId, toolCall: { name: 'send_message', args: { Recipient: rootId, recipient: 'other-conv', Message: 'hi' } } },
+    { conversationId: childId, rootConversationId: rootId, toolCall: { name: 'send_message', args: { Recipient: rootId, recipient: rootId, Message: 'hi' } } },
+    { conversationId: childId, rootConversationId: rootId, toolCall: { name: 'send_message', args: { Recipient: rootId, RECIPIENT: 'third-conv', Message: 'hi' } } },
+    { conversationId: childId, rootConversationId: rootId, toolCall: { name: 'send_message', args: { Recipient: rootId, ReCiPiEnT: rootId, Message: 'hi' } } },
+    { conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'define_subagent', args: { Name: 'foo' } } },
+    { conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'swarm', args: { action: 'status' } } },
+  ];
+  for (const payload of deniedPayloads) {
+    assert.deepEqual(decideAgySubagentHook(payload, denyReason), { decision: 'deny', reason: denyReason });
+  }
+  for (const blankReason of ['', '   ', undefined]) {
+    const fallback = decideAgySubagentHook(null, blankReason);
+    assert.equal(fallback.decision, 'deny');
+    assert.ok(fallback.reason.trim().length > 0);
+  }
+
+  // Real subprocess stdin/stdout verification (including Windows drive-case folding, Junction, 4 MiB cap, shell command prefix, and file-hook brain image access)
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-agy-subagent-hook-')));
+  const cwd = join(root, 'work');
+  await mkdir(cwd);
+  let hookEnv;
+  const runtime = createLocalAgy({ dataDir: join(root, 'runtime') }, {
+    parentEnv: { DSH_HOME: root, SystemRoot: process.env.SystemRoot ?? root },
+    verify: () => join(root, 'agy.exe'), resolveProxy: () => ({}),
+    makeTransport({ env }) {
+      hookEnv = env;
+      return { start: async () => ({}), close: async () => {}, request: async () => ({ sessionId: randomUUID(),
+        configOptions: [{ type: 'select', name: 'Model', id: 'model', category: 'model', currentValue: 'fixture',
+          options: [{ value: 'fixture', name: 'Fixture' }] }] }) };
+    },
+  });
+  t.after(async () => { await runtime.dispose(); await rm(root, { recursive: true, force: true }); });
+  const session = await runtime.open(signal, { id: 'sub-hook', cwd, mode: 'workspace-write' });
+  assert.equal(hookEnv.ELECTRON_RUN_AS_NODE, undefined, 'transport env must not contain ELECTRON_RUN_AS_NODE');
+
+  const runSubagentHook = async (rawStdin, scriptPath = hookEnv.DSH_AGY_SUBAGENT_HOOK_SCRIPT) => {
+    const child = spawn(hookEnv.DSH_AGY_SUBAGENT_HOOK_NODE, [scriptPath], {
+      env: { ...process.env, ...hookEnv }, stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true,
+    });
+    const exited = once(child, 'close');
+    let out = '';
+    child.stdout.setEncoding('utf8').on('data', text => { out += text; });
+    child.stdin.on('error', () => {});
+    child.stdin.end(rawStdin);
+    assert.deepEqual(await exited, [0, null]);
+    return JSON.parse(out);
+  };
+
+  assert.deepEqual(await runSubagentHook(JSON.stringify({
+    conversationId: rootId, rootConversationId: rootId,
+    toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator', Prompt: 'test' } },
+  })), { decision: 'allow' });
+  assert.deepEqual(await runSubagentHook(JSON.stringify({
+    conversationId: childId, rootConversationId: rootId,
+    toolCall: { name: 'send_message', args: { Recipient: rootId, Message: 'done' } },
+  })), { decision: 'allow' });
+  if (process.platform === 'win32') {
+    const foldedScript = hookEnv.DSH_AGY_SUBAGENT_HOOK_SCRIPT.replace(/^[A-Z]:/u, d => d.toLowerCase());
+    assert.deepEqual(await runSubagentHook(JSON.stringify({
+      conversationId: rootId, rootConversationId: rootId,
+      toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator', Workspace: 'inherit' } },
+    }), foldedScript), { decision: 'allow' });
+
+    // NTFS Junction pointing to src/ must still trigger CLI entry and fail closed on TypeName: "self"
+    const srcJunction = join(root, 'src-junction');
+    await symlink(dirname(hookEnv.DSH_AGY_SUBAGENT_HOOK_SCRIPT), srcJunction, 'junction');
+    const junctionRes = await runSubagentHook(JSON.stringify({
+      conversationId: rootId, rootConversationId: rootId,
+      toolCall: { name: 'invoke_subagent', args: { TypeName: 'self', Prompt: 'blocked' } },
+    }), join(srcJunction, basename(hookEnv.DSH_AGY_SUBAGENT_HOOK_SCRIPT)));
+    assert.deepEqual(junctionRes, { decision: 'deny', reason: hookEnv.DSH_AGY_SUBAGENT_DENY_REASON });
+
+    // Exact hooks.json command runs via cmd.exe without outer ELECTRON_RUN_AS_NODE
+    const writtenHooks = JSON.parse(await readFile(join(hookEnv.HOME, '.gemini', 'config', 'hooks.json'), 'utf8'));
+    const cmdLine = writtenHooks['dsh-native-subagents-only'].PreToolUse[1].hooks[0].command;
+    const cleanEnv = { ...hookEnv };
+    delete cleanEnv.ELECTRON_RUN_AS_NODE;
+    const shellChild = spawn(cleanEnv.COMSPEC, ['/d', '/s', '/c', `"${cmdLine}"`], {
+      env: cleanEnv, stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true, windowsVerbatimArguments: true,
+    });
+    const shellExited = once(shellChild, 'close');
+    let shellOut = '';
+    shellChild.stdout.setEncoding('utf8').on('data', text => { shellOut += text; });
+    shellChild.stdin.end(JSON.stringify({
+      conversationId: rootId, rootConversationId: rootId,
+      toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator', Prompt: 'via cmd' } },
+    }));
+    assert.deepEqual(await shellExited, [0, null]);
+    assert.deepEqual(JSON.parse(shellOut), { decision: 'allow' });
+  }
+  for (const raw of [
+    JSON.stringify({ conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'invoke_subagent', args: { TypeName: 'research' } } }),
+    JSON.stringify({ conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator', Workspace: 'branch' } } }),
+    JSON.stringify({ conversationId: childId, rootConversationId: rootId, toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator' } } }),
+    JSON.stringify({ conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'send_message', args: { Recipient: childId, Message: 'nope' } } }),
+    JSON.stringify({ conversationId: rootId, rootConversationId: rootId, toolCall: { name: 'invoke_subagent', args: { TypeName: 'image-generator', Prompt: 'x'.repeat(4 * 1024 * 1024 + 1024) } } }),
+    '{malformed-json',
+    '',
+  ]) {
+    const res = await runSubagentHook(raw);
+    assert.equal(res.decision, 'deny');
+    assert.equal(res.reason, hookEnv.DSH_AGY_SUBAGENT_DENY_REASON);
+  }
+
+  // Default file-hook fallback also permits read-only access to brain images while blocking writes and logs
+  const brainConv = join(hookEnv.HOME, '.gemini', 'antigravity-cli', 'brain', rootId);
+  const uploadedDir = join(brainConv, '.user_uploaded');
+  await mkdir(uploadedDir, { recursive: true });
+  const genImg = join(brainConv, 'poster_1712345678.jpg');
+  const upImg = join(uploadedDir, 'input.png');
+  const logFile = join(brainConv, 'transcript.jsonl');
+  await Promise.all([writeFile(genImg, 'jpg'), writeFile(upImg, 'png'), writeFile(logFile, '{}')]);
+  const runFileHook = async (name, Path) => {
+    const child = spawn(hookEnv.DSH_AGY_HOOK_NODE, [hookEnv.DSH_AGY_HOOK_SCRIPT], {
+      env: { ...process.env, ...hookEnv }, stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true,
+    });
+    const exited = once(child, 'close');
+    let out = '';
+    child.stdout.setEncoding('utf8').on('data', text => { out += text; });
+    child.stdin.end(JSON.stringify({ cwd, toolCall: { name, args: { Path } } }));
+    assert.deepEqual(await exited, [0, null]);
+    return JSON.parse(out);
+  };
+  assert.deepEqual(await runFileHook('read_file', genImg), { decision: 'allow' });
+  assert.deepEqual(await runFileHook('read_file', upImg), { decision: 'allow' });
+  assert.equal((await runFileHook('write_file', genImg)).decision, 'deny');
+  assert.equal((await runFileHook('read_file', logFile)).decision, 'deny');
+  await session.close();
 });
 
 test('localPrompt appends standard Image reference JSON for attachments carrying attachmentId', async () => {

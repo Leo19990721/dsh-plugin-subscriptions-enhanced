@@ -1,5 +1,12 @@
 # Subscriptions Enhanced
 
+## 0.4.35
+
+- 定向放行官方内置生图子代理 `image-generator`：
+  - **Fail-Closed 子代理钩子**：新增 `PreToolUse` 过滤钩子（`agy-local-subagent-hook.js`），仅放行根会话调用 `invoke_subagent(TypeName="image-generator")`（`Workspace` 省略或为 `inherit`）以及该子代理向根会话回传的 `send_message`；其余内置异步子代理、自定义类型、跨工作区调用、`ephemeral` 临时会话及畸形或超限输入一律拦截。
+  - **受限模式 `brain/` 图片只读放行**：扩展 `agyBrainMediaAccess`，在「工作区内」和「只读」模式下按严格文件名校验只读放行当前会话 `brain/<id>/<image>` 及 `brain/<id>/.user_uploaded/<image>`（`png`/`jpg`/`jpeg`/`webp`/`gif`），继续拦截写入及越界访问。
+  - **钩子进程作用域收紧**：将 `ELECTRON_RUN_AS_NODE=1` 限定在子代理钩子与文件钩子自身命令执行区间，不再透传至 `agy` 子进程环境；补齐 `realpathSync.native` 规范路径比对以稳妥识别直接执行入口。
+
 ## 0.4.34
 
 - 完成 7 项全路由对等修复：
