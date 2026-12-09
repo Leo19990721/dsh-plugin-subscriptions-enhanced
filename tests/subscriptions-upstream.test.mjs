@@ -192,3 +192,90 @@ test('bundled GPT keeps the original account, RPC and native LLM stream', async 
   }
   assert.equal(routes.size, 0);
 });
+
+test('built codex adapter downscales oversized outbound images and triggers IMAGE_OFFLOAD_REQUIRED over budget', async (t) => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'subscriptions-img-fixture-')));
+  const previousHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  const ctx = new Context();
+  let base, plugin;
+  try {
+    const provider = 'codex';
+    const model = 'gpt-6.2-sol';
+    const account = 'workspace-fixture';
+    const auth = join(home, 'plugins', 'subscriptions', 'auth.json');
+    await mkdir(dirname(auth), { recursive: true });
+    await writeFile(auth, JSON.stringify({ codex: { default: account, accounts: {
+      [account]: { accountId: account, accessToken: 'fixture-token', refreshToken: 'fixture-refresh', expiresAt: Date.now() + 3_600_000, planType: 'plus' },
+    } } }));
+
+    const resizeTargets = [];
+    let fetchCalls = 0;
+    t.mock.method(globalThis, 'fetch', async (input) => {
+      fetchCalls++;
+      const path = new URL(input).pathname;
+      assert.equal(path, '/backend-api/codex/responses');
+      const events = [
+        { type: 'response.output_text.delta', item_id: 'm1', delta: 'ok' },
+        { type: 'response.completed' },
+      ];
+      return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''), {
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    });
+
+    const attachments = {
+      async readImageRequest(ref, target) {
+        resizeTargets.push({ ref, target });
+        if (ref.attachmentId === 'huge') return { data: Buffer.alloc(16 * 1024 * 1024, 1), mediaType: 'image/png', attachment: ref };
+        return { data: Buffer.from([1, 2, 3, 4]), mediaType: 'image/webp', attachment: ref };
+      },
+      async readImage(ref) { return { data: Buffer.from([1, 2, 3]), ref }; },
+    };
+    base = ctx.plugin({ apply(scope) {
+      new LlmRuntime(scope);
+      scope.provide('attachments', attachments);
+      scope.provide('tools', { register: () => () => {} });
+      Object.assign(new Service(scope, 'connection', true), { fetch: { register: () => () => {} } });
+    } });
+    while (base.inertia) await base.inertia;
+    const subscriptions = await import('../lib/index.js');
+    plugin = ctx.plugin(subscriptions, {
+      providers: [provider], models: { codex: [{ id: model, inputModalities: ['text', 'image'] }] },
+      codexClientVersion: '0.153.4', pool: { enabled: false },
+    });
+    while (plugin.inertia) await plugin.inertia;
+
+    // 1) Oversized edge triggers readImageRequest with maxEdge=2000, maxBytes=3750000
+    const refLarge = { attachmentId: 'large-1', mediaType: 'image/png', width: 4000, height: 2000, bytes: 1_000_000 };
+    for await (const _chunk of ctx.llm.stream({
+      provider, model, system: 'sys',
+      messages: [{ role: 'user', content: [{ type: 'image', attachment: refLarge }] }],
+    })) {}
+    assert.equal(resizeTargets.length, 1);
+    assert.equal(resizeTargets[0].target.width, 2000);
+    assert.equal(resizeTargets[0].target.height, 1000);
+    assert.equal(resizeTargets[0].target.maxBytes, 3_750_000);
+    assert.equal(fetchCalls, 1);
+
+    // 2) Inline base64 exceeding 20 MiB budget fails with IMAGE_OFFLOAD_REQUIRED before HTTP fetch
+    const refHuge = { attachmentId: 'huge', mediaType: 'image/png', width: 4000, height: 2000, bytes: 16 * 1024 * 1024 };
+    const chunks = [];
+    for await (const chunk of ctx.llm.stream({
+      provider, model, system: 'sys',
+      messages: [{ role: 'user', content: [{ type: 'image', attachment: refHuge }] }],
+    })) chunks.push(chunk);
+    const finish = chunks.at(-1);
+    assert.equal(finish?.type, 'finish');
+    assert.equal(finish?.reason?.kind, 'error');
+    assert.equal(finish?.reason?.failure?.code, 'IMAGE_OFFLOAD_REQUIRED');
+    assert.equal(finish?.reason?.failure?.offloadImages, 1);
+    assert.equal(fetchCalls, 1, 'must fail before network request');
+  } finally {
+    await plugin?.dispose();
+    await base?.dispose();
+    if (previousHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});

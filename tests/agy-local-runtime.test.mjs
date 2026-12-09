@@ -8,8 +8,8 @@ import os, { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { agyProxyEnv, windowsProxy } from '../src/agy-local-proxy.js';
 import { backgroundSummary, carriedLocalSubmissions, HANDOFF_TEXT_BYTES, localHistory, localPrompt, prepareLocalHistory } from '../src/agy-local-context.js';
-import { agentsSkillsPath, agySkillMirrorAccess, inventoryAgyWorkspace, isAgyReadOnlyRefPath, matchesAgyReadOnlyRef,
-  removeAgySessionCaches, syncAgySkills, withinAgyWritableRoots } from '../src/agy-local-storage.js';
+import { agentsSkillsPath, agyBrainMediaAccess, agySkillMirrorAccess, AGY_RULE_CHUNK_BYTES, inventoryAgyWorkspace, isAgyReadOnlyRefPath, matchesAgyReadOnlyRef,
+  removeAgySessionCaches, splitAgyRules, syncAgyRules, syncAgySkills, withinAgyWritableRoots } from '../src/agy-local-storage.js';
 import { agyProgress } from '../src/agy-local-progress.js';
 import { createLocalAgy } from '../src/agy-local-runtime.js';
 import { installAgyLineage } from '../src/agy-local-lineage.js';
@@ -471,8 +471,10 @@ test('real cwd, stable home and official ID survive CLI upgrade and policy chang
   assert.deepEqual(await settings(), { useG1Credits: false, agentMode: '', toolPermission: 'always-proceed',
     allowNonWorkspaceAccess: true, enableTerminalSandbox: false });
   const rules = () => readFile(join(home, '.gemini', 'GEMINI.md'), 'utf8');
+  const ruleSlice = (name = 'dsh-rule-01.md') => readFile(join(home, '.gemini', 'config', 'rules', name), 'utf8');
   await runtime.dispose();
-  assert.equal(await rules(), '## Global instructions (AGENTS.md)\n\n# Synthetic local rules\n\n合成写作人设');
+  assert.equal(await rules(), '合成写作人设');
+  assert.equal(await ruleSlice(), '---\ntrigger: always_on\n---\n\n## Global instructions (AGENTS.md)\n\n# Synthetic local rules');
 
   runtime = createLocalAgy({ dataDir, agentsFile }, { ...dependencies, timeoutMs: 17 });
   assert.deepEqual(await runtime.readBinding(id), binding);
@@ -482,9 +484,10 @@ test('real cwd, stable home and official ID survive CLI upgrade and policy chang
   assert.equal(spawns[1].permissionMode, 'sandbox');
   assert.equal(spawns[1].timeoutMs, 17);
   const readOnlyRules = await rules();
-  assert.match(readOnlyRules, /^## DSH restricted mode\n\n.*`read-only`.*`run_command`.*No DSH terminal tools are available.*reply.*## Global instructions \(AGENTS\.md\)\n\n# Synthetic local rules/su);
-  assert.doesNotMatch(readOnlyRules, /合成写作人设/u);
+  assert.match(readOnlyRules, /^## DSH restricted mode\n\n.*`read-only`.*`run_command`.*No DSH terminal tools are available.*reply/su);
+  assert.doesNotMatch(readOnlyRules, /合成写作人设|# Synthetic local rules/u);
   assert.doesNotMatch(readOnlyRules, /mcp_/u);
+  assert.equal(await ruleSlice(), '---\ntrigger: always_on\n---\n\n## Global instructions (AGENTS.md)\n\n# Synthetic local rules');
   const deny = ['command(*)', 'unsandboxed(*)', 'execute_url(*)'];
   assert.deepEqual(await settings(), { useG1Credits: false, agentMode: '', toolPermission: 'request-review',
     allowNonWorkspaceAccess: false, enableTerminalSandbox: true, permissions: { deny: [...deny, 'write_file(*)'] } });
@@ -620,6 +623,7 @@ test('cwd context merges ordinary local rules and skills, and fingerprints only 
   const open = (dir, id) => runtime.open(signal, { id, cwd: dir, mode: 'full', persona: 'preset persona' });
   const output = (...parts) => join(spawns.at(-1).env.HOME, '.gemini', ...parts);
   const rules = () => readFile(output('GEMINI.md'), 'utf8');
+  const ruleSlice = (name = 'dsh-rule-01.md') => readFile(output('config', 'rules', name), 'utf8');
   const skills = (...parts) => output('antigravity-cli', 'skills', ...parts);
   const missing = path => assert.rejects(lstat(path), { code: 'ENOENT' });
   const fingerprint = await runtime.workspaceFingerprint(cwd, signal);
@@ -642,7 +646,9 @@ test('cwd context merges ordinary local rules and skills, and fingerprints only 
   assert.equal(session.workspaceFingerprint, fingerprint);
   const globalSection = '## Global instructions (AGENTS.md)';
   const workspaceSection = '## Workspace instructions (AGENTS.md)';
-  assert.equal(await rules(), `${globalSection}\n\nglobal rules\n\n${workspaceSection}\n\nlocal rules\n\npreset persona`);
+  const frontmatter = '---\ntrigger: always_on\n---\n\n';
+  assert.equal(await rules(), 'preset persona');
+  assert.equal(await ruleSlice(), `${frontmatter}${globalSection}\n\nglobal rules\n\n${workspaceSection}\n\nlocal rules`);
   assert.equal(await readFile(skills('shared', 'SKILL.md'), 'utf8'), 'workspace flat shadows a global directory');
   assert.equal(await readFile(skills('only-global', 'SKILL.md'), 'utf8'), 'global flat');
   assert.equal(await readFile(skills('bundle', 'SKILL.md'), 'utf8'), 'workspace directory');
@@ -664,7 +670,8 @@ test('cwd context merges ordinary local rules and skills, and fingerprints only 
   const revealed = await runtime.workspaceFingerprint(cwd);
   const refreshed = await open(cwd, 'workspace');
   assert.equal(refreshed.workspaceFingerprint, revealed);
-  assert.equal(await rules(), `${globalSection}\n\nupdated global rules\n\n${workspaceSection}\n\nupdated local rules\n\npreset persona`);
+  assert.equal(await rules(), 'preset persona');
+  assert.equal(await ruleSlice(), `${frontmatter}${globalSection}\n\nupdated global rules\n\n${workspaceSection}\n\nupdated local rules`);
   assert.equal(await readFile(skills('SHARED', 'SKILL.md'), 'utf8'), 'edited shadowed skill');
   assert.equal(await readFile(skills('bundle', 'references', 'notes.md'), 'utf8'), 'different resource length');
   await refreshed.close();
@@ -672,7 +679,8 @@ test('cwd context merges ordinary local rules and skills, and fingerprints only 
   for (const dir of [elsewhere, alias]) {
     const unmerged = await open(dir, 'workspace');
     assert.equal(unmerged.workspaceFingerprint, await runtime.workspaceFingerprint(dir));
-    assert.equal(await rules(), `${globalSection}\n\nupdated global rules\n\npreset persona`);
+    assert.equal(await rules(), 'preset persona');
+    assert.equal(await ruleSlice(), `${frontmatter}${globalSection}\n\nupdated global rules`);
     await missing(skills('bundle'));
     await missing(skills('outside-flat'));
     await unmerged.close();
@@ -680,7 +688,8 @@ test('cwd context merges ordinary local rules and skills, and fingerprints only 
   assert.equal(spawns.at(-1).cwd, cwd, 'the CLI still launches in the canonical cwd');
   await rename(globalRules, join(dshHome, 'AGENTS.fixture'));
   const workspaceOnly = await open(cwd, 'workspace');
-  assert.equal(await rules(), `${workspaceSection}\n\nupdated local rules\n\npreset persona`);
+  assert.equal(await rules(), 'preset persona');
+  assert.equal(await ruleSlice(), `${frontmatter}${workspaceSection}\n\nupdated local rules`);
   assert.equal(workspaceOnly.workspaceFingerprint, await runtime.workspaceFingerprint(cwd));
   await workspaceOnly.close();
   if (!linkedRules) t.diagnostic('File symlink creation requires Windows privileges; tested a non-ordinary AGENTS directory instead.');
@@ -936,22 +945,35 @@ test('non-catalog sessions generate scoped PreToolUse denials and DSH tool guida
   await catalog.close();
 
   const mcpServers = [{ type: 'http', name: 'dsh0123456789abcdef01234567', url: 'http://127.0.0.1:12345/mcp', headers: [] }];
-  // Chat session with nativeSubagents: true
-  const s1 = await runtime.open(signal, { id: 'chat-sub', cwd, mode: 'full', mcpServers, nativeSubagents: true });
+  // Chat session with nativeSubagents + pwsh + read_image + todo_write
+  const s1 = await runtime.open(signal, { id: 'chat-sub', cwd, mode: 'full', mcpServers, nativeSubagents: true,
+    nativeTodo: true, nativeReadImage: true, terminalTools: { shell: ['pwsh'] } });
   const cfg1 = join(spawns[1].env.HOME, '.gemini', 'config');
   const hooks = JSON.parse(await readFile(join(cfg1, 'hooks.json'), 'utf8'));
   const deny1 = JSON.parse(await readFile(join(cfg1, 'dsh-deny-subagent.json'), 'utf8'));
   const geminiMd1 = await readFile(join(spawns[1].env.HOME, '.gemini', 'GEMINI.md'), 'utf8');
   const matcher = new RegExp(hooks['dsh-native-subagents-only'].PreToolUse[0].matcher);
-  for (const blocked of ['invoke_subagent', 'define_subagent', 'manage_subagents', 'send_message', 'swarm', 'run_workflow', 'schedule']) {
+  for (const blocked of ['invoke_subagent', 'define_subagent', 'manage_subagents', 'send_message', 'swarm', 'run_workflow']) {
     assert.equal(matcher.test(blocked), true, `should block ${blocked}`);
   }
+  assert.equal(matcher.test('schedule'), false, 'schedule uses its dedicated hook');
   for (const allowed of ['mcp_dsh0123456789abcdef01234567_subagent', 'mcp_dsh0123456789abcdef01234567_send_message', 'mcp_dsh0123456789abcdef01234567_list_agents', 'mcp_dsh0123456789abcdef01234567_wait_agent', 'read_file', 'run_command']) {
     assert.equal(matcher.test(allowed), false, `should allow ${allowed}`);
   }
+  const scheduleHook = new RegExp(hooks['dsh-native-schedule-only'].PreToolUse[0].matcher);
+  assert.equal(scheduleHook.test('schedule'), true);
+  assert.equal(scheduleHook.test('schedule_create'), false);
+  const todoHook = new RegExp(hooks['dsh-native-todo-only'].PreToolUse[0].matcher);
+  assert.equal(todoHook.test('update_steps'), true);
+  assert.equal(todoHook.test('todo_write'), false);
+  const askHook = new RegExp(hooks['dsh-native-questions-only'].PreToolUse[0].matcher);
+  assert.equal(askHook.test('ask_question'), true);
   assert.equal(deny1.decision, 'deny');
   assert.match(deny1.reason, /mcp_dsh0123456789abcdef01234567_subagent/);
   assert.match(geminiMd1, /mcp_dsh0123456789abcdef01234567_subagent/);
+  assert.match(geminiMd1, /mcp_dsh0123456789abcdef01234567_pwsh/);
+  assert.match(geminiMd1, /mcp_dsh0123456789abcdef01234567_read_image/);
+  assert.match(geminiMd1, /mcp_dsh0123456789abcdef01234567_todo_write/);
   await s1.close();
 
   // Chat session with nativeSubagents: false
@@ -978,14 +1000,21 @@ test('non-catalog sessions generate scoped PreToolUse denials and DSH tool guida
   await assert.rejects(lstat(join(homeAux1, '..')), { code: 'ENOENT' });
   await assert.rejects(lstat(join(homeAux2, '..')), { code: 'ENOENT' });
 
-  const bridged = await runtime.open(signal, { id: 'chat-sub', cwd, mode: 'full', mcpServers, nativeQuestions: true, nativeSchedules: true });
-  const questionHook = JSON.parse(await readFile(join(cfg1, 'hooks.json'), 'utf8'))['dsh-native-questions-only'].PreToolUse[0];
+  const bridged = await runtime.open(signal, { id: 'chat-sub', cwd, mode: 'full', mcpServers, nativeQuestions: true, nativeTodo: true, nativeSchedules: true });
+  const bridgedHooks = JSON.parse(await readFile(join(cfg1, 'hooks.json'), 'utf8'));
+  const questionHook = bridgedHooks['dsh-native-questions-only'].PreToolUse[0];
   const intercept = new RegExp(questionHook.matcher);
   assert.ok(intercept.test('ask_question'));
   for (const name of ['ask_user_question', 'mcp_dsh0123456789abcdef01234567_ask_user_question', 'ask_question_again']) assert.ok(!intercept.test(name));
   const denyQuestion = JSON.parse(await readFile(join(cfg1, 'dsh-deny-ask-question.json'), 'utf8'));
   assert.equal(denyQuestion.decision, 'deny');
   assert.match(denyQuestion.reason, /mcp_dsh0123456789abcdef01234567_ask_user_question/);
+  const denyTodo = JSON.parse(await readFile(join(cfg1, 'dsh-deny-update-steps.json'), 'utf8'));
+  assert.equal(denyTodo.decision, 'deny');
+  assert.match(denyTodo.reason, /mcp_dsh0123456789abcdef01234567_todo_write/);
+  const denySched = JSON.parse(await readFile(join(cfg1, 'dsh-deny-schedule.json'), 'utf8'));
+  assert.equal(denySched.decision, 'deny');
+  assert.match(denySched.reason, /schedule_create.*mcp_dsh0123456789abcdef01234567_tool_catalog.*mcp_dsh0123456789abcdef01234567_tool_call/u);
   const instructions = await readFile(join(spawns.at(-1).env.HOME, '.gemini', 'GEMINI.md'), 'utf8');
   assert.match(instructions, /mcp_dsh0123456789abcdef01234567_ask_user_question.*multi_select/);
   assert.match(instructions, /explicit request/);
@@ -993,14 +1022,23 @@ test('non-catalog sessions generate scoped PreToolUse denials and DSH tool guida
   await bridged.close();
   const sharedHome = spawns.at(-1).env.HOME;
   for (const origin of [{ scheduled: true }, { goal: true }]) {
-    const automatic = await runtime.open(signal, { id: 'chat-sub', cwd, mode: 'full', mcpServers, nativeQuestions: true, nativeSchedules: true, ...origin });
+    const automatic = await runtime.open(signal, { id: 'chat-sub', cwd, mode: 'full', mcpServers, nativeQuestions: true, nativeTodo: true, nativeSchedules: true, ...origin });
     assert.equal(spawns.at(-1).env.HOME, sharedHome);
     assert.equal(spawns.at(-1).permissionMode, 'full');
     assert.equal(await readFile(join(sharedHome, '.gemini', 'GEMINI.md'), 'utf8'), instructions);
     await automatic.close();
   }
   const unbridged = await runtime.open(signal, { id: 'chat-sub', cwd, mode: 'full', nativeQuestions: true });
-  assert.equal(JSON.parse(await readFile(join(cfg1, 'hooks.json'), 'utf8'))['dsh-native-questions-only'], undefined);
+  const unbridgedHooks = JSON.parse(await readFile(join(cfg1, 'hooks.json'), 'utf8'));
+  assert.ok(unbridgedHooks['dsh-native-questions-only'], 'ask_question hook is always enabled');
+  assert.ok(unbridgedHooks['dsh-native-todo-only'], 'update_steps hook is always enabled');
+  assert.ok(unbridgedHooks['dsh-native-schedule-only'], 'schedule hook is always enabled');
+  const unbridgedDenyQ = JSON.parse(await readFile(join(cfg1, 'dsh-deny-ask-question.json'), 'utf8'));
+  assert.match(unbridgedDenyQ.reason, /reply text/u);
+  assert.doesNotMatch(unbridgedDenyQ.reason, /mcp_dsh/u);
+  const unbridgedDenyTodo = JSON.parse(await readFile(join(cfg1, 'dsh-deny-update-steps.json'), 'utf8'));
+  assert.match(unbridgedDenyTodo.reason, /Complete the task directly/u);
+  assert.doesNotMatch(unbridgedDenyTodo.reason, /mcp_dsh/u);
   assert.doesNotMatch(await readFile(join(spawns.at(-1).env.HOME, '.gemini', 'GEMINI.md'), 'utf8'), /mcp_dsh0123456789abcdef01234567_ask_user_question/);
   await unbridged.close();
 
@@ -1011,7 +1049,7 @@ test('non-catalog sessions generate scoped PreToolUse denials and DSH tool guida
     ['read-only', { persistent: true }, ['run_command', 'manage_task', 'write_file', 'edit_file']],
   ]) {
     const session = await runtime.open(signal, { id: 'chat-sub', cwd, mode, mcpServers, terminalTools,
-      nativeSubagents: true, nativeQuestions: true, nativeSchedules: true, persona: 'A distinct persona fixture' });
+      nativeSubagents: true, nativeQuestions: true, nativeTodo: true, nativeSchedules: true, persona: 'A distinct persona fixture' });
     assert.equal(spawns.at(-1).env.HOME, sharedHome);
     const hooks = JSON.parse(await readFile(join(cfg1, 'hooks.json'), 'utf8'));
     const hook = hooks['dsh-restricted-tools'].PreToolUse[0];
@@ -1022,18 +1060,29 @@ test('non-catalog sessions generate scoped PreToolUse denials and DSH tool guida
       mode === 'workspace-write' ? aliases.slice(0, 3) : ['read_file']);
     const matches = new RegExp(hook.matcher);
     assert.deepEqual(['run_command', 'manage_task', 'write_file', 'edit_file', 'read_file', `${prefix}pwsh`, 'run_command_extra'].filter(name => matches.test(name)), expected);
-    const rules = await readFile(join(sharedHome, '.gemini', 'GEMINI.md'), 'utf8');
-    const boundary = rules.indexOf('## Workspace instructions');
-    const guidance = rules.slice(0, boundary);
-    assert.ok(boundary > 0 && Buffer.byteLength(guidance) < 3500 && Buffer.byteLength(rules) > 30_000);
-    for (const required of ['tool_catalog', 'tool_call', 'arguments_json', 'subagent', 'ask_user_question', 'schedule_create', `\`${mode}\``]) {
-      assert.ok(guidance.includes(required), `${required} must survive agy's global rule limit`);
+    const geminiMd = await readFile(join(sharedHome, '.gemini', 'GEMINI.md'), 'utf8');
+    assert.ok(Buffer.byteLength(geminiMd, 'utf8') < 4000, 'GEMINI.md stays small and never embeds bulky AGENTS.md rules');
+    assert.equal(geminiMd.includes('## Workspace instructions'), false);
+    const ruleFiles = (await readdir(join(cfg1, 'rules'))).sort();
+    assert.deepEqual(ruleFiles, ['dsh-rule-01.md', 'dsh-rule-02.md']);
+    let combinedRules = '';
+    for (const file of ruleFiles) {
+      const content = await readFile(join(cfg1, 'rules', file), 'utf8');
+      assert.ok(Buffer.byteLength(content, 'utf8') <= AGY_RULE_CHUNK_BYTES, `${file} exceeds 20,000 B`);
+      assert.ok(content.startsWith('---\ntrigger: always_on\n---\n\n'));
+      combinedRules += content.slice('---\ntrigger: always_on\n---\n\n'.length);
     }
-    assert.ok(!guidance.includes('A distinct persona fixture'));
+    assert.ok(Buffer.byteLength(combinedRules, 'utf8') > 30_000);
+    assert.ok(combinedRules.includes('## Workspace instructions (AGENTS.md)'));
+    const restrictedSection = geminiMd.slice(geminiMd.indexOf('## DSH restricted mode'));
+    for (const required of ['tool_catalog', 'tool_call', 'arguments_json', 'subagent', 'ask_user_question', 'schedule_create', `\`${mode}\``]) {
+      assert.ok(geminiMd.includes(required), `${required} must survive agy's global rule limit`);
+    }
+    assert.ok(geminiMd.includes('A distinct persona fixture'));
     const payload = JSON.parse(await readFile(join(cfg1, denyFile), 'utf8'));
     assert.equal(payload.decision, 'deny');
     assert.match(payload.reason, /DSH .*policy blocked.*user did not deny/su);
-    for (const text of [guidance, payload.reason]) {
+    for (const text of [restrictedSection, payload.reason]) {
       assert.ok(text.includes(`\`${mode}\``));
       assert.match(text, /Continue.*reply/su);
       assert.ok(text.includes(`${prefix}tool_catalog`) && text.includes(`${prefix}tool_call`));
@@ -1044,14 +1093,33 @@ test('non-catalog sessions generate scoped PreToolUse denials and DSH tool guida
         assert.ok(!text.includes(`${prefix}pwsh`));
       }
     }
-    assert.equal(guidance.includes('Do not create, edit, or delete files'), mode === 'read-only');
+    assert.equal(restrictedSection.includes('Do not create, edit, or delete files'), mode === 'read-only');
     await session.close();
   }
-  const review = await runtime.open(signal, { id: 'chat-sub', cwd, mode: 'review', mcpServers });
+  const review = await runtime.open(signal, { id: 'chat-sub', cwd, mode: 'review', mcpServers, terminalTools: { shell: ['pwsh'] } });
   assert.equal(JSON.parse(await readFile(join(cfg1, 'hooks.json'), 'utf8'))['dsh-restricted-tools'], undefined);
   await assert.rejects(lstat(join(cfg1, denyFile)), { code: 'ENOENT' });
-  assert.doesNotMatch(await readFile(join(sharedHome, '.gemini', 'GEMINI.md'), 'utf8'), /run_command|mcp_[^ ]+_pwsh/u);
+  const reviewGemini = await readFile(join(sharedHome, '.gemini', 'GEMINI.md'), 'utf8');
+  assert.doesNotMatch(reviewGemini, /## DSH restricted mode/u);
+  assert.match(reviewGemini, new RegExp(`${prefix}pwsh`, 'u'));
+  assert.doesNotMatch(reviewGemini, new RegExp(`${prefix}read_image|${prefix}todo_write`, 'u'), 'unexposed tools are omitted from guidance');
   await review.close();
+
+  // Medium #8: restricted mcp subset without pwsh/read_image/todo_write trims guidance; oversized persona offloads to config/rules/.
+  const hugePersona = '# Persona\n' + '人设细节说明。'.repeat(1300);
+  const subset = await runtime.open(signal, { id: 'chat-sub', cwd, mode: 'full', mcpServers, persona: hugePersona });
+  const subsetGemini = await readFile(join(sharedHome, '.gemini', 'GEMINI.md'), 'utf8');
+  assert.ok(Buffer.byteLength(subsetGemini, 'utf8') <= AGY_RULE_CHUNK_BYTES);
+  assert.doesNotMatch(subsetGemini, new RegExp(`${prefix}pwsh|${prefix}read_image|${prefix}todo_write`, 'u'));
+  assert.equal(subsetGemini.includes('人设细节说明'), false, 'oversized persona moves out of GEMINI.md');
+  const subsetRuleFiles = (await readdir(join(cfg1, 'rules'))).sort();
+  const subsetRulesCombined = (await Promise.all(subsetRuleFiles.map(f => readFile(join(cfg1, 'rules', f), 'utf8')))).join('\n');
+  assert.ok(subsetRulesCombined.includes('## Assistant persona'));
+  assert.ok(subsetRulesCombined.includes('人设细节说明'));
+  for (const f of subsetRuleFiles) {
+    assert.ok(Buffer.byteLength(await readFile(join(cfg1, 'rules', f), 'utf8'), 'utf8') <= AGY_RULE_CHUNK_BYTES);
+  }
+  await subset.close();
 });
 
 test('the bundled file hook applies the same root check to agy stdin and retires with its session', async t => {
@@ -1541,4 +1609,155 @@ test('open-turn excludeSteps filters only carryable input roles and preserves sa
     { role: 'assistant', text: 'preempted bg answer' },
   ]);
   assert.doesNotMatch(history, /non-owner relay/);
+});
+
+test('splitAgyRules and syncAgyRules chunk >25KB Markdown and single multi-byte lines cleanly and prune stale slices', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-agy-rule-split-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const rulesDir = join(root, 'rules');
+  const hugeLine = '中文🔥'.repeat(4500); // >31KB single line with 3-byte CJK + 4-byte surrogate pairs
+  const sections = [
+    '## Global instructions (AGENTS.md)\n\n# Section A\n' + '规则说明A\n'.repeat(900) + '# Section B\n' + '规则说明B\n'.repeat(900),
+    '## Workspace instructions (CLAUDE.md)\n\n' + hugeLine,
+  ];
+  const chunks = splitAgyRules(sections);
+  assert.ok(chunks.length >= 3, `expected >= 3 chunks, got ${chunks.length}`);
+  for (const chunk of chunks) {
+    assert.ok(Buffer.byteLength(chunk, 'utf8') <= AGY_RULE_CHUNK_BYTES);
+    assert.ok(chunk.startsWith('---\ntrigger: always_on\n---\n\n'));
+    assert.equal(chunk.includes('\uFFFD'), false, 'must never corrupt UTF-8 or surrogate pairs');
+  }
+  const restored = chunks.map(c => c.slice('---\ntrigger: always_on\n---\n\n'.length)).join('');
+  assert.ok(restored.includes('# Section A'));
+  assert.ok(restored.includes('# Section B'));
+  assert.ok(restored.includes(hugeLine));
+
+  await mkdir(rulesDir, { recursive: true });
+  await writeFile(join(rulesDir, 'user-custom.md'), 'keep untouched');
+  const written1 = await syncAgyRules(sections, rulesDir, signal);
+  assert.equal(written1.length, chunks.length);
+  assert.equal(written1[0], 'dsh-rule-01.md');
+  assert.ok((await readdir(rulesDir)).includes('user-custom.md'));
+
+  // Shrink rules to 1 chunk: stale dsh-rule-02..NN must be removed while user-custom.md stays.
+  const written2 = await syncAgyRules(['## Global instructions (AGENTS.md)\n\nshort rule'], rulesDir, signal);
+  assert.deepEqual(written2, ['dsh-rule-01.md']);
+  assert.deepEqual((await readdir(rulesDir)).sort(), ['dsh-rule-01.md', 'user-custom.md']);
+
+  // Empty rules: remove all dsh-rule-*.md slices.
+  const written3 = await syncAgyRules([], rulesDir, signal);
+  assert.deepEqual(written3, []);
+  assert.deepEqual(await readdir(rulesDir), ['user-custom.md']);
+
+  // High #3: case-insensitive cleanup removes uppercase DSH-RULE-*.MD; directory/junction collision fails closed.
+  await writeFile(join(rulesDir, 'DSH-RULE-99.MD'), 'stale uppercase');
+  assert.deepEqual(await syncAgyRules(['## Global instructions (AGENTS.md)\n\nfresh'], rulesDir, signal), ['dsh-rule-01.md']);
+  assert.deepEqual((await readdir(rulesDir)).sort(), ['dsh-rule-01.md', 'user-custom.md']);
+  const outside = join(root, 'outside-target');
+  await mkdir(outside);
+  await writeFile(join(outside, 'keep.txt'), 'intact');
+  await symlink(outside, join(rulesDir, 'dsh-rule-02.md'), 'junction');
+  await assert.rejects(syncAgyRules(['## Global instructions (AGENTS.md)\n\nx'], rulesDir, signal), /Unsafe Antigravity rule entry/u);
+  assert.equal(await readFile(join(outside, 'keep.txt'), 'utf8'), 'intact');
+  await rm(join(rulesDir, 'dsh-rule-02.md'), { recursive: true, force: true });
+  await mkdir(join(rulesDir, 'DSH-RULE-03.MD'));
+  await assert.rejects(syncAgyRules(['## Global instructions (AGENTS.md)\n\nx'], rulesDir, signal), /Unsafe Antigravity rule entry/u);
+
+  // Medium #5: inline ```foo``` span and 4-space indented fence do not lock heading splitting.
+  const fenceText = [
+    '# Heading 1',
+    '```inline``` followed by text',
+    '    ```not-a-fence',
+    'body '.repeat(120),
+    '# Heading 2',
+    'second '.repeat(120),
+  ].join('\n');
+  const fenceChunks = splitAgyRules([fenceText], 1000);
+  assert.ok(fenceChunks.length >= 2);
+  assert.ok(fenceChunks[1].startsWith('---\ntrigger: always_on\n---\n\n# Heading 2'), 'Heading 2 must split cleanly at heading boundary');
+});
+
+test('inventoryAgyWorkspace discovers ~/.agents/AGENTS.md and git-root-to-cwd AGENTS/CLAUDE/local rules while skipping >1MB and links', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-agy-rule-disc-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const userHome = join(root, 'user');
+  const agentsHome = join(userHome, '.agents');
+  const dshHome = join(root, 'dsh');
+  const repo = join(root, 'repo');
+  const subdir = join(repo, 'packages', 'app');
+  await Promise.all([agentsHome, dshHome, join(repo, '.git'), subdir].map(dir => mkdir(dir, { recursive: true })));
+  await writeFile(join(agentsHome, 'AGENTS.md'), 'from ~/.agents');
+  await writeFile(join(dshHome, 'AGENTS.md'), 'from ~/.dsh');
+  await writeFile(join(repo, 'AGENTS.md'), 'repo root AGENTS');
+  await writeFile(join(repo, 'CLAUDE.md'), 'repo root CLAUDE');
+  await writeFile(join(repo, 'AGENTS.local.md'), 'repo root AGENTS.local');
+  await writeFile(join(subdir, 'CLAUDE.local.md'), 'app CLAUDE.local');
+  // >1MB file must be skipped
+  await writeFile(join(subdir, 'AGENTS.md'), 'X'.repeat(1_048_577));
+
+  const inv = await inventoryAgyWorkspace({
+    cwd: subdir, agentsFile: join(dshHome, 'AGENTS.md'), agentsHome, globalSkills: join(dshHome, 'skills'), signal,
+  });
+  assert.deepEqual(inv.rules.map(r => [r.scope, r.label]), [
+    ['Global', 'AGENTS.md'],
+    ['Global', 'AGENTS.md'],
+    ['Workspace', '../../AGENTS.md'],
+    ['Workspace', '../../CLAUDE.md'],
+    ['Workspace', '../../AGENTS.local.md'],
+    ['Workspace', 'CLAUDE.local.md'],
+  ]);
+  const fp1 = inv.fingerprint;
+  await writeFile(join(repo, 'CLAUDE.md'), 'repo root CLAUDE updated');
+  const inv2 = await inventoryAgyWorkspace({
+    cwd: subdir, agentsFile: join(dshHome, 'AGENTS.md'), agentsHome, globalSkills: join(dshHome, 'skills'), signal,
+  });
+  assert.notEqual(inv2.fingerprint, fp1);
+
+  // Explicit agentsFile: '' disables global instructions including ~/.agents/AGENTS.md.
+  const noGlobal = await inventoryAgyWorkspace({
+    cwd: subdir, agentsFile: '', agentsHome, globalSkills: join(dshHome, 'skills'), signal,
+  });
+  assert.equal(noGlobal.rules.some(r => r.scope === 'Global'), false);
+});
+
+test('agyBrainMediaAccess grants read-only access only to ordinary offloaded media files under session brain', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-agy-brain-media-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const settingsDir = join(root, 'home', '.gemini', 'antigravity-cli');
+  const stepDir = join(settingsDir, 'brain', 'conv-123', '.system_generated', 'steps', '7');
+  const outside = join(root, 'outside');
+  await Promise.all([stepDir, outside].map(dir => mkdir(dir, { recursive: true })));
+  const media = join(stepDir, 'media_0.png');
+  const log = join(stepDir, 'output.txt');
+  const secret = join(outside, 'media_0.png');
+  await Promise.all([writeFile(media, 'png'), writeFile(log, 'log'), writeFile(secret, 'secret')]);
+  const linkedStep = join(settingsDir, 'brain', 'conv-123', '.system_generated', 'steps', '8');
+  await symlink(outside, linkedStep, 'junction');
+
+  assert.equal(await agyBrainMediaAccess(settingsDir, media, root, true), true);
+  assert.equal(await agyBrainMediaAccess(settingsDir, media, root, false), false, 'never writable');
+  assert.equal(await agyBrainMediaAccess(settingsDir, log, root, true), false, 'non-media file denied');
+  assert.equal(await agyBrainMediaAccess(settingsDir, join(linkedStep, 'media_0.png'), root, true), false, 'junction denied');
+  assert.equal(await agyBrainMediaAccess(settingsDir, `${stepDir}\\..\\..\\..\\..\\..\\outside\\media_0.png`, root, true), undefined, 'raw traversal rejected');
+  assert.equal(await agyBrainMediaAccess(settingsDir, secret, root, true), undefined, 'outside brain returns undefined');
+});
+
+test('localPrompt appends standard Image reference JSON for attachments carrying attachmentId', async () => {
+  const ref = { attachmentId: 'att-img-1', mediaType: 'image/png', width: 4000, height: 3000, bytes: 3_000_000, name: 'diagram.png' };
+  const attachments = {
+    async readImageRequest(r, target) {
+      assert.equal(r, ref);
+      assert.equal(target.width, 2048);
+      assert.equal(target.height, 1536);
+      return { data: Buffer.from('scaled'), mediaType: 'image/webp', attachment: ref };
+    },
+  };
+  const blocks = await localPrompt([{ type: 'image', attachment: ref }], attachments, signal);
+  assert.equal(blocks.length, 2);
+  assert.deepEqual(blocks[0], { type: 'image', data: Buffer.from('scaled').toString('base64'), mimeType: 'image/webp' });
+  assert.equal(blocks[1].type, 'text');
+  assert.ok(blocks[1].text.startsWith('Image reference (for image_generate.referenceImages): '));
+  assert.deepEqual(JSON.parse(blocks[1].text.slice('Image reference (for image_generate.referenceImages): '.length)), {
+    attachmentId: 'att-img-1', mediaType: 'image/png', bytes: 3_000_000, width: 4000, height: 3000, name: 'diagram.png',
+  });
 });

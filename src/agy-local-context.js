@@ -508,7 +508,23 @@ export async function localPrompt(content, attachments, signal, { onReadOnlyRef 
             height: Math.max(1, Math.floor(ref.height * scale)), maxBytes: target }, signal)
           : await attachments.readImage(ref, signal);
         if (!stored.data?.byteLength) throw failure('attachment-unavailable');
-        blocks.push({ type: 'image', data: Buffer.from(stored.data).toString('base64'), mimeType: stored.mediaType ?? stored.ref.mediaType });
+        const meta = stored.attachment ?? stored.ref ?? ref;
+        const mimeType = stored.mediaType ?? meta.mediaType ?? ref.mediaType;
+        blocks.push({ type: 'image', data: Buffer.from(stored.data).toString('base64'), mimeType });
+        const attachmentId = meta.attachmentId ?? ref.attachmentId;
+        if (typeof attachmentId === 'string' && attachmentId) {
+          const mediaType = meta.mediaType ?? ref.mediaType ?? mimeType;
+          const sizeBytes = meta.bytes ?? ref.bytes;
+          const width = meta.width ?? ref.width;
+          const height = meta.height ?? ref.height;
+          const name = meta.name ?? ref.name;
+          blocks.push({
+            type: 'text',
+            text: `Image reference (for image_generate.referenceImages): ${JSON.stringify({
+              attachmentId, mediaType, bytes: sizeBytes, width, height, ...(name === undefined ? {} : { name }),
+            })}`,
+          });
+        }
       } else if (block.type === 'file') {
         const file = await verifyLocalAttachment(attachments, ref, signal);
         readOnlyRefs.push(file);

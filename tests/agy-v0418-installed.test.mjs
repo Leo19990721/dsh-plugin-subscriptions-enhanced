@@ -107,7 +107,7 @@ test('installed Windows tools reveal on the same DSH step and restricted session
   const id = await h.create(); good(await h.select(id, GOOGLE)); good(await h.prompt(id, 'Check same-step discovery'));
   const turn = await first.promise;
   try {
-    assert.deepEqual((await rpc(turn, 'tools/list')).result.tools.map(row => row.name), ['tool_catalog', 'tool_call', 'bash', 'pwsh']);
+    assert.deepEqual((await rpc(turn, 'tools/list')).result.tools.map(row => row.name), ['tool_catalog', 'tool_call', 'bash', 'pwsh', 'windows_desktop']);
     for (const name of ['windows_desktop', 'windows_mcp_doctor', 'other_market_plugin', 'read', 'write', 'edit', 'glob', 'grep', 'pwsh', 'bash', 'terminal_open']) {
       assert.equal(JSON.parse(responseText(await catalog(turn, name))).name, name);
     }

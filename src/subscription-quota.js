@@ -60,19 +60,33 @@ export function summarizePoolQuota(samples, now) {
   const chosen = fresh.length ? fresh : stale;
   if (!chosen.length) return { status: 'unavailable', windows: [] };
   const combined = new Map();
+  const groupAccounts = new Map();
   let updatedAt = Infinity;
   for (const sample of chosen) {
     updatedAt = Math.min(updatedAt, sample.at);
+    const seenGroups = new Map();
     for (const row of sample.windows) {
       const key = `${row.group}/${row.period}`;
       const prior = combined.get(key);
       if (!prior || row.remainingPercent < prior.remainingPercent
         || row.remainingPercent === prior.remainingPercent && (row.resetAt ?? '~') < (prior.resetAt ?? '~')) combined.set(key, row);
+      seenGroups.set(row.group, (seenGroups.get(row.group) ?? false) || row.remainingPercent <= 0);
+    }
+    for (const [group, exhausted] of seenGroups) {
+      const stat = groupAccounts.get(group) ?? { total: 0, exhausted: 0 };
+      stat.total++;
+      if (exhausted) stat.exhausted++;
+      groupAccounts.set(group, stat);
     }
   }
+  const partialExhaustedGroups = [...groupAccounts.entries()]
+    .filter(([, stat]) => stat.exhausted > 0 && stat.exhausted < stat.total)
+    .map(([group]) => group);
   const planTier = chosen[0].plan;
   return { status: fresh.length ? 'ok' : 'stale', updatedAt: utc(updatedAt),
     windows: [...combined.values()].sort((a, b) => groups.indexOf(a.group) - groups.indexOf(b.group) || periods.indexOf(a.period) - periods.indexOf(b.period)),
+    ...(partialExhaustedGroups.length ? { partialExhaustedGroups } : {}),
+    ...(chosen.length > 1 ? { sampleCount: chosen.length } : {}),
     ...(planTier && chosen.every(row => row.plan === planTier) ? { planTier } : {}) };
 }
 
@@ -90,8 +104,13 @@ function publicModelIds(provider, ids) {
     && PUBLIC_MODEL[provider].test(id) && !/(?:account|cookie|token|secret|(?:^|-)sk-)/u.test(id)))].sort();
 }
 
+const HEALTH_STATES = ['healthy', 'degraded', 'cooldown', 'exhausted', 'no_routes', 'unavailable', 'unsupported'];
+const SAFE_REASON = /^[A-Za-z][A-Za-z0-9_-]{1,63}$/u;
+const safeReason = value => typeof value === 'string' && SAFE_REASON.test(value)
+  && !/(?:account|cookie|token|secret|(?:^|-)sk-)/iu.test(value) ? value : undefined;
+
 /** Host-local v1 read model. Providers supply only cache peeks, never loaders. */
-export function createSubscriptionQuota({ poolPeek, googlePeek, googleRoutes }) {
+export function createSubscriptionQuota({ poolPeek, poolHealthPeek, poolAccountCount, googlePeek, googleHealth, googleRoutes }) {
   const routes = new Map();
   return {
     setPublicRoutes(provider, ids) { if (QUOTA_PROVIDERS.includes(provider)) routes.set(provider, publicModelIds(provider, ids)); },
@@ -100,12 +119,65 @@ export function createSubscriptionQuota({ poolPeek, googlePeek, googleRoutes }) 
       if (provider !== undefined && !QUOTA_PROVIDERS.includes(provider)) throw new TypeError('Unknown subscription provider');
       const providers = (provider === undefined ? QUOTA_PROVIDERS : [provider]).map(provider => {
         const row = provider === 'antigravity' ? googlePeek?.(now) : provider === 'copilot' ? { status: 'unsupported' } : poolPeek?.(provider, now);
-        return { provider, status: enumValue(row?.status, ['ok', 'stale', 'unsupported'], 'unavailable'),
+        const status = enumValue(row?.status, ['ok', 'stale', 'unsupported'], 'unavailable');
+        const publicRoutes = provider === 'antigravity' ? publicModelIds(provider, googleRoutes?.()) : [...(routes.get(provider) ?? [])];
+        const windows = (row?.windows ?? []).map(({ group, period, remainingPercent, resetAt }) => windowRow(
+          enumValue(group, groups, 'other'), enumValue(period, periods, 'other'), remainingPercent, Date.parse(resetAt)));
+        const exhaustedGroups = [...new Set(windows.filter(item => item.remainingPercent <= 0).map(item => item.group))];
+        const partialAccountGroups = new Set((row?.partialExhaustedGroups ?? []).filter(g => groups.includes(g)));
+        const sampleCount = Number.isInteger(row?.sampleCount) && row.sampleCount > 0 ? row.sampleCount : (windows.length > 0 ? 1 : 0);
+        const totalAccountsRaw = provider === 'antigravity' ? undefined : poolAccountCount?.(provider);
+        const totalAccounts = Number.isInteger(totalAccountsRaw) && totalAccountsRaw > 0 ? totalAccountsRaw : undefined;
+        const pHealth = provider === 'antigravity' ? undefined : poolHealthPeek?.(provider, now, totalAccounts);
+        const gHealth = provider === 'antigravity' ? googleHealth?.() : undefined;
+        const knownTotal = Number.isInteger(pHealth?.totalAccounts) && pHealth.totalAccounts > 0 ? pHealth.totalAccounts : totalAccounts;
+        const fullyExhaustedGroups = exhaustedGroups.filter(group => !partialAccountGroups.has(group));
+        const allObservedAccounts = knownTotal === undefined || sampleCount >= knownTotal;
+        const allExhausted = windows.length > 0 && allObservedAccounts && partialAccountGroups.size === 0
+          && (fullyExhaustedGroups.includes('all') || new Set(windows.map(item => item.group)).size === fullyExhaustedGroups.length);
+        const fullCooldown = pHealth?.allAccountsCooling !== undefined ? Boolean(pHealth.allAccountsCooling) : Boolean(pHealth?.accountCooling);
+        const partialCooldown = Boolean((pHealth?.accountCooling && !fullCooldown) || pHealth?.memberCooling);
+        const cooldownUntil = utc(pHealth?.cooldownUntil);
+        const routesKnown = provider === 'antigravity' ? gHealth?.status === 'ready' : routes.has(provider);
+        let health = 'healthy';
+        let unavailableReason;
+        if (gHealth && ['signed-out', 'missing-cli', 'unavailable'].includes(gHealth.status)) {
+          health = 'unavailable';
+          unavailableReason = safeReason(gHealth.errorCode) ?? gHealth.status.replaceAll('-', '_');
+        } else if (fullCooldown) {
+          health = 'cooldown';
+          unavailableReason = safeReason(pHealth.reason) ?? 'pool_cooldown';
+        } else if (status === 'unsupported') {
+          health = partialCooldown ? 'degraded' : 'unsupported';
+          unavailableReason = partialCooldown ? (safeReason(pHealth.reason) ?? 'partial_pool_cooldown') : 'quota_unsupported';
+        } else if (publicRoutes.length === 0 && routesKnown) {
+          health = 'no_routes';
+          unavailableReason = 'no_public_routes';
+        } else if (allExhausted) {
+          health = 'exhausted';
+          unavailableReason = 'all_windows_exhausted';
+        } else if (exhaustedGroups.length > 0) {
+          health = 'degraded';
+          unavailableReason = partialAccountGroups.size > 0 || !allObservedAccounts ? 'partial_account_exhausted' : 'partial_windows_exhausted';
+        } else if (partialCooldown) {
+          health = 'degraded';
+          unavailableReason = safeReason(pHealth.reason) ?? (pHealth?.accountCooling ? 'partial_pool_cooldown' : 'member_cooldown');
+        } else if (status === 'unavailable') {
+          health = 'unavailable';
+          unavailableReason = 'quota_unavailable';
+        } else if (status === 'stale') {
+          health = 'degraded';
+          unavailableReason = 'quota_stale';
+        }
+        return {
+          provider, status, health,
+          ...(unavailableReason !== undefined ? { unavailableReason } : {}),
+          ...(exhaustedGroups.length > 0 ? { exhaustedGroups } : {}),
+          ...(cooldownUntil !== undefined ? { cooldownUntil } : {}),
           ...(PLAN_TIERS.has(row?.planTier) ? { planTier: row.planTier } : {}),
-          publicRoutes: provider === 'antigravity' ? publicModelIds(provider, googleRoutes?.()) : [...(routes.get(provider) ?? [])],
-          windows: (row?.windows ?? []).map(({ group, period, remainingPercent, resetAt }) => windowRow(
-            enumValue(group, groups, 'other'), enumValue(period, periods, 'other'), remainingPercent, Date.parse(resetAt))),
-          updatedAt: utc(Date.parse(row?.updatedAt)) ?? null };
+          publicRoutes, windows,
+          updatedAt: utc(Date.parse(row?.updatedAt)) ?? null,
+        };
       });
       return { schemaVersion: 1, hostScope: 'local', generatedAt: utc(now), providers };
     },
@@ -119,8 +191,10 @@ const quotaOutput = {
   type: 'object', additionalProperties: false, required: ['schemaVersion', 'hostScope', 'generatedAt', 'providers'], properties: {
     schemaVersion: { type: 'integer', const: 1 }, hostScope: { ...text, const: 'local' }, generatedAt: text,
     providers: { type: 'array', items: { type: 'object', additionalProperties: false,
-      required: ['provider', 'status', 'publicRoutes', 'windows', 'updatedAt'], properties: {
+      required: ['provider', 'status', 'health', 'publicRoutes', 'windows', 'updatedAt'], properties: {
         provider: providerParameter, status: { ...text, enum: ['ok', 'stale', 'unavailable', 'unsupported'] },
+        health: { ...text, enum: HEALTH_STATES }, unavailableReason: text,
+        exhaustedGroups: { type: 'array', items: { ...text, enum: groups } }, cooldownUntil: nullableTime,
         planTier: text, publicRoutes: { type: 'array', items: text },
         windows: { type: 'array', items: { type: 'object', additionalProperties: false,
           required: ['group', 'period', 'remainingPercent', 'resetAt'], properties: {
@@ -131,14 +205,27 @@ const quotaOutput = {
   },
 };
 
+export function formatQuotaRow(row) {
+  const tier = row.planTier ? ` (${row.planTier})` : '';
+  const windows = row.windows.map(window => `${window.group}/${window.period} ${window.remainingPercent}% left`).join(', ');
+  if (row.health === 'no_routes') {
+    return `- ${row.provider}: no_routes${tier} — no available public models${windows ? ` (quota cache ${row.status}: ${windows})` : ''}`;
+  }
+  const details = [];
+  if (row.exhaustedGroups?.length) details.push(`exhausted: ${row.exhaustedGroups.join(', ')}`);
+  if (row.cooldownUntil) details.push(`cooldown until ${row.cooldownUntil}`);
+  if (row.unavailableReason && row.health !== 'healthy' && !row.exhaustedGroups?.length) details.push(row.unavailableReason);
+  const badge = details.length ? `[${row.health}; ${details.join('; ')}]` : `[${row.health}]`;
+  return `- ${row.provider}: ${row.status} ${badge}${tier}${windows ? ` — ${windows}` : ''}`;
+}
+
 export function registerSubscriptionQuota(tools, peek) {
   return tools.register({
     name: QUOTA_TOOL,
     description: 'Read cached local subscription quota and public model IDs. Pair with list_subagent_models to choose a route; never refreshes quota.',
     parameters: { type: 'object', additionalProperties: false, properties: { provider: providerParameter } },
     output: { schema: quotaOutput, render: (_args, value) => [{ type: 'text', text: ['Local subscription quota (cached):',
-      ...value.providers.map(row => `- ${row.provider}: ${row.status}${row.planTier ? ` (${row.planTier})` : ''}${row.windows.length
-        ? ` — ${row.windows.map(window => `${window.group}/${window.period} ${window.remainingPercent}% left`).join(', ')}` : ''}`),
+      ...value.providers.map(formatQuotaRow),
       // Native models see rendered content; MCP and other consumers also get the same v1 value.
       JSON.stringify(value),
     ].join('\n') }] },

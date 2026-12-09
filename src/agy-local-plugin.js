@@ -51,7 +51,7 @@ export function apply(ctx, config = {}, makeRuntime = createLocalAgy) {
       throw error;
     }
     ctx.provide?.('antigravityQuota', { peek: google.peekQuota, publicRoutes: google.publicRoutes,
-      remotePeek: google.peekRemoteQuota, refresh: google.fetchQuota });
+      health: google.peekHealth, remotePeek: google.peekRemoteQuota, refresh: google.fetchQuota });
     updateAutomation();
   }
   function updateAutomation() {

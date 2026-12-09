@@ -3,12 +3,16 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { AGY_API, AGY_METHOD } from '../lib/agy-ingress.js';
 import { apply } from '../lib/agy-local-plugin.js';
-import { agyMcpTools } from '../lib/agy-local-mcp.js';
+import { agyMcpDeclarations, agyMcpTools } from '../lib/agy-local-mcp.js';
 
 test('Remote bridge only exposes tools in the current session tool set', () => {
   const agent = {}, toolSet = {};
-  const knowledge = { name: 'mcp__knowledge__knowledge_search' };
-  const remote = { name: 'remote_workspaces' };
+  const knowledge = { name: 'mcp__knowledge__knowledge_search', parameters: {} };
+  const remote = { name: 'remote_workspaces', parameters: {} };
+  const localSess = { name: 'local_list_sessions', parameters: {} };
+  const winDesktop = { name: 'windows_desktop', parameters: {} };
+  const winDoctor = { name: 'windows_mcp_doctor', parameters: {} };
+  const winMcp = { name: 'mcp__windows__screenshot', parameters: {} };
   let available = [knowledge];
   const ctx = { tools: { definitions(current, resolved) {
     assert.equal(current, agent);
@@ -20,21 +24,32 @@ test('Remote bridge only exposes tools in the current session tool set', () => {
     return available.find(tool => tool.name === name && !tool.disabled);
   } } };
   assert.equal(agyMcpTools(ctx, agent, toolSet, ['remote']).size, 0);
-  const custom = { name: 'mcp__my-server__read' };
-  available = [knowledge, remote, custom, { name: 'pwsh' }];
-  assert.deepEqual([...agyMcpTools(ctx, agent, toolSet).keys()], [knowledge.name, remote.name, custom.name]);
+  const custom = { name: 'mcp__my-server__read', parameters: {} };
+  available = [knowledge, remote, localSess, custom, { name: 'pwsh', parameters: {} }, { name: 'read', parameters: {} }];
+  // Full-mode shell exposure: pwsh is bridged in all modes while DSH file tools stay restricted-only.
+  assert.deepEqual([...agyMcpTools(ctx, agent, toolSet).keys()], [knowledge.name, remote.name, localSess.name, custom.name, 'pwsh']);
   assert.deepEqual([...agyMcpTools(ctx, agent, toolSet, ['my-server']).keys()], [custom.name]);
-  assert.deepEqual([...agyMcpTools(ctx, agent, toolSet, ['remote'])], [[remote.name, remote]]);
+  assert.deepEqual([...agyMcpTools(ctx, agent, toolSet, ['remote'])], [[remote.name, remote], [localSess.name, localSess]]);
+  assert.deepEqual([...agyMcpTools(ctx, agent, toolSet, ['local'])], [[localSess.name, localSess]]);
   assert.deepEqual([...agyMcpTools(ctx, agent, toolSet, ['knowledge'])], [[knowledge.name, knowledge]]);
   assert.equal(agyMcpTools(ctx, agent, toolSet, []).size, 0);
 
-  // Subscription media/search tools (image_generate + read_image for references, video_generate, x_search)
-  const imageGen = { name: 'image_generate' }, readImg = { name: 'read_image' }, videoGen = { name: 'video_generate' }, xSearch = { name: 'x_search' };
-  available = [knowledge, readImg, videoGen, xSearch, { name: 'pwsh' }];
-  assert.deepEqual([...agyMcpTools(ctx, agent, toolSet).keys()], [knowledge.name, videoGen.name, xSearch.name]);
-  available = [knowledge, imageGen, readImg, videoGen, xSearch, { name: 'pwsh' }];
-  assert.deepEqual([...agyMcpTools(ctx, agent, toolSet).keys()], [knowledge.name, imageGen.name, readImg.name, videoGen.name, xSearch.name]);
-  assert.deepEqual([...agyMcpTools(ctx, agent, toolSet, ['*']).keys()], [knowledge.name, imageGen.name, readImg.name, videoGen.name, xSearch.name]);
+  // Windows allowlist maps to mcp__windows__*, windows_desktop and windows_mcp_doctor; windows_desktop is direct eager.
+  available = [knowledge, winDesktop, winDoctor, winMcp, { name: 'windows_desktop_other', parameters: {} }];
+  const winTools = agyMcpTools(ctx, agent, toolSet, ['windows']);
+  assert.deepEqual([...winTools.keys()], [winDesktop.name, winDoctor.name, winMcp.name]);
+  const winDecls = agyMcpDeclarations(winTools);
+  assert.deepEqual(winDecls.map(tool => tool.name), ['windows_desktop']);
+  assert.equal(winDecls[0]._meta['antigravity/alwaysLoad'], true);
+
+  // Subscription media/search tools: read_image and pwsh are always bridged regardless of image_generate availability.
+  const imageGen = { name: 'image_generate', parameters: {} }, readImg = { name: 'read_image', parameters: {} };
+  const videoGen = { name: 'video_generate', parameters: {} }, xSearch = { name: 'x_search', parameters: {} };
+  available = [knowledge, readImg, videoGen, xSearch, { name: 'pwsh', parameters: {} }];
+  assert.deepEqual([...agyMcpTools(ctx, agent, toolSet).keys()], [knowledge.name, readImg.name, videoGen.name, xSearch.name, 'pwsh']);
+  available = [knowledge, imageGen, readImg, videoGen, xSearch, { name: 'pwsh', parameters: {} }];
+  assert.deepEqual([...agyMcpTools(ctx, agent, toolSet).keys()], [knowledge.name, imageGen.name, readImg.name, videoGen.name, xSearch.name, 'pwsh']);
+  assert.deepEqual([...agyMcpTools(ctx, agent, toolSet, ['*']).keys()], [knowledge.name, imageGen.name, readImg.name, videoGen.name, xSearch.name, 'pwsh']);
   assert.equal(agyMcpTools(ctx, agent, toolSet, []).size, 0);
 });
 

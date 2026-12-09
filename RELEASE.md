@@ -1,5 +1,17 @@
 # Subscriptions Enhanced
 
+## 0.4.34
+
+- 完成 7 项全路由对等修复：
+  - **规则防截断分片加载**：精简隔离 `GEMINI.md`（仅保留 DSH 协议、受限提示及短人设），将全局（含 `~/.agents/AGENTS.md`）及项目根到当前目录的 `AGENTS.md`、`CLAUDE.md`、`*.local.md`（含超长人设）按 20,000 字节 UTF-8 分片原子写入 `config/rules/dsh-rule-*.md`（`always_on`），规避 CLI 24 KB 截断。
+  - **原生工具全模式桥接**：所有权限模式统一桥接原生 `pwsh`、`bash`、`read_image`，直接声明 `windows_desktop`，补齐 `remote`、`local`、`windows` 前缀及 `local_*` 公开返回值；`review` 审批模式对本机回环桥接一次放行并继续交由 DSH 管线审批。
+  - **内置不可见工具统一改导**：通过 `PreToolUse` 无条件拦截 Antigravity 内置不可见的 `ask_question`、`update_steps`、`schedule`（连同原有异步子代理/工作流拦截），明确改导到 DSH 原生 `ask_user_question`、`todo_write`、`schedule_*` 或直接回复。
+  - **用户图片附带引用元信息**：向 Antigravity 发送用户图片时附带 `attachmentId` 引用元信息，便于直接传给 `image_generate.referenceImages` 进行编辑或参考生图。
+  - **MCP 返回图预算缩放**：MCP 工具返回图片按 2048px 长边、单张 2.5 MB、总计 8 MB 自动缩放或省略以防超出 ACP 帧预算；受限模式同步只读放行当前会话 `brain/.system_generated/steps/*/media_*` 卸出媒体。
+  - **多订阅出站图片限流对齐**：Codex、Grok、Copilot 对齐 Claude 的单图缩放上限及整请求 base64 预算卸载触发（`IMAGE_OFFLOAD_REQUIRED`），Copilot 递归检查 `tool-result` 嵌套图片块以正确设置 `copilot-vision-request` 请求头。
+  - **额度接口健康诊断**：`subscription_quota_status` 新增 `health`、`unavailableReason`、`exhaustedGroups`、`cooldownUntil`，纳入账户池冷却计数、部分或全部窗口耗尽、无公开路由及 Antigravity 离线或未登录状态判断。
+- 对接 AGY 子代理错误诊断只读协同：子代理以 `stopReason: 'error'` 结案回传父会话时，通过可选只读接口读取 `dsh-harness-enhanced` 提供的诊断摘要（1.5 秒超时、上限 1024 字符、去重且失败静默降级），辅助定位失败原因且不干扰正常投递。
+
 ## 0.4.33
 
 - 修复 Antigravity 尚未发出预发帧时连发插话导致前序消息、截图或附件被 steer 静默丢弃的问题：未发出的同轮用户输入、图片、附件及原生回传会自动合并到下一步一并发送，切离模型、已有后续非空回复或回合结束时自动清理，不重复投递。

@@ -213,27 +213,30 @@ const required = ['todo_write', 'ask_user_question', 'present', 'office_render',
 test('default discovery honors native scope and bridges single-call Host tools, not PTC transport', () => {
   const offered = [...required, 'windows_desktop', 'windows_mcp_doctor', 'brand_new_marketplace_tool', 'get_goal', 'subscription_quota_status',
     'plugin_manager', 'cordis_inspect_list', 'cordis_inspect_query'];
-  const confined = ['read', 'write', 'grep', 'bash', 'pwsh', 'terminal_open'];
-  const defs = [...offered, ...confined, 'web_search', 'run_code', 'tool_call'].map(name => ({ name, parameters: {} }));
+  const alwaysBridgedShells = ['bash', 'pwsh'];
+  const confinedOnly = ['read', 'write', 'grep', 'terminal_open'];
+  const defs = [...offered, ...confinedOnly, ...alwaysBridgedShells, 'web_search', 'run_code', 'tool_call'].map(name => ({ name, parameters: {} }));
   const agent = {}, toolSet = {};
   let withdrawn = 'office_convert';
   const ctx = { tools: { definitions(owner, set) { assert.equal(owner, agent); assert.equal(set, toolSet); return defs; },
     executable(name, owner, set) { assert.equal(owner, agent); assert.equal(set, toolSet); return defs.find(row => row.name === name && name !== withdrawn); } } };
-  assert.deepEqual([...agyMcpTools(ctx, agent, toolSet).keys()], offered.filter(name => name !== withdrawn));
+  assert.deepEqual([...agyMcpTools(ctx, agent, toolSet).keys()], [...offered.filter(name => name !== withdrawn), ...alwaysBridgedShells]);
   withdrawn = '';
-  assert.deepEqual([...agyMcpTools(ctx, agent, toolSet, ['*']).keys()], offered);
+  assert.deepEqual([...agyMcpTools(ctx, agent, toolSet, ['*']).keys()], [...offered, ...alwaysBridgedShells]);
   for (const mode of ['full', 'review', 'workspace-write', 'read-only']) {
     const tools = agyMcpTools(ctx, agent, toolSet, ['*'], false, mode);
     const restricted = mode === 'workspace-write' || mode === 'read-only';
-    assert.deepEqual([...tools.keys()], restricted ? [...offered, ...confined] : offered);
-    const shells = agyMcpDeclarations(tools, agyMcpTerminalTools(tools)).filter(tool => confined.includes(tool.name));
-    assert.deepEqual(shells.map(tool => tool.name), restricted ? ['bash', 'pwsh'] : []);
+    // Native shells (bash/pwsh) are bridged across all permission modes so Windows sessions can bypass exebox-* isolation;
+    // DSH file and persistent terminal tools remain restricted-only to avoid redundant overlap.
+    assert.deepEqual([...tools.keys()], restricted ? [...offered, ...confinedOnly, ...alwaysBridgedShells] : [...offered, ...alwaysBridgedShells]);
+    const shells = agyMcpDeclarations(tools, agyMcpTerminalTools(tools)).filter(tool => alwaysBridgedShells.includes(tool.name));
+    assert.deepEqual(shells.map(tool => tool.name), ['bash', 'pwsh']);
     assert.ok(shells.every(tool => tool._meta['antigravity/alwaysLoad'] === true));
   }
   for (const prefixes of [[], ['remote'], ['office']]) assert.equal(agyMcpTools(ctx, agent, toolSet, prefixes).size, 0);
 });
 
-test('Desktop permission switches replace the ACP bridge and expose the installed shell only in restricted turns', { timeout: 25_000 }, async t => {
+test('Desktop permission switches replace the ACP bridge and expose the installed shell across all permission modes', { timeout: 25_000 }, async t => {
   let prompting;
   const h = await createTurnHost(t, { releasedReader: true, desktopRequests: true, nativeWorkingDirectory: true, withWorkingDirectory: true,
     acpPrompt: turn => prompting.resolve(turn),
@@ -266,9 +269,9 @@ test('Desktop permission switches replace the ACP bridge and expose the installe
   const id = await h.create(), session = h.agent(id).session;
   ok(await h.select(id, selection));
   const servers = [], officialIds = new Set();
-  for (const [sandbox, approval, direct] of [
-    ['danger-full-access', 'never', false], ['danger-full-access', 'ask', false],
-    ['workspace-write', 'ask', true], ['read-only', 'ask', true], ['danger-full-access', 'never', false],
+  for (const [sandbox, approval] of [
+    ['danger-full-access', 'never'], ['danger-full-access', 'ask'],
+    ['workspace-write', 'ask'], ['read-only', 'ask'], ['danger-full-access', 'never'],
   ]) {
     setSandboxMode(session, sandbox);
     setApprovalPolicy(session, approval);
@@ -288,7 +291,7 @@ test('Desktop permission switches replace the ACP bridge and expose the installe
       }
       servers.push(server);
       const { tools } = (await rpc('tools/list')).result;
-      assert.equal(tools.some(tool => tool.name === 'pwsh' && tool._meta['antigravity/alwaysLoad']), direct);
+      assert.equal(tools.some(tool => tool.name === 'pwsh' && tool._meta['antigravity/alwaysLoad']), true);
       assert.ok(!tools.some(tool => tool.name === 'bash'));
       if (sandbox === 'read-only' && process.platform === 'win32') {
         const args = { description: 'Read the confined PowerShell language mode', command: '$ExecutionContext.SessionState.LanguageMode' };
@@ -316,8 +319,80 @@ test('MCP conversion preserves ordered text, raster bytes, and reviewed structur
     structuredContent: { images: ['image'] }, isError: false,
   });
   assert.deepEqual((await mcpToolResult({}, 'mcp__fixture__get', { ...result, content: [], value: { structuredContent: { nested: [1] } } })).structuredContent, { nested: [1] });
+  for (const name of ['read_image', 'image_generate', 'local_list_sessions', 'local_read_session', 'local_create_session',
+    'local_send_message', 'local_wait_sessions', 'local_interrupt_session', 'local_get_operation']) {
+    assert.deepEqual((await mcpToolResult({}, name, { isError: false, content: [], value: { attachmentId: 'att-1' } })).structuredContent, { attachmentId: 'att-1' });
+  }
   assert.equal((await mcpToolResult({}, 'unreviewed', { ...result, content: [] })).structuredContent, undefined);
   assert.equal((await mcpToolResult({}, 'office_render', { ...result, content: [], isError: true })).structuredContent, undefined);
+
+  // Oversized MCP tool image uses readImageRequest scaling and falls back to readImage on error.
+  const hugeRef = { attachmentId: 'att-big', mediaType: 'image/png', width: 4096, height: 2048, bytes: 5_000_000 };
+  const scaledCalls = [];
+  const scalingAttachments = {
+    async readImageRequest(ref, target) {
+      scaledCalls.push({ ref, target });
+      return { mediaType: 'image/webp', data: Buffer.from([4, 5, 6]), attachment: ref };
+    },
+    async readImage() { assert.fail('should use readImageRequest first'); },
+  };
+  const scaled = await mcpToolResult({ get: () => scalingAttachments }, 'read_image', {
+    isError: false, content: [{ type: 'image', attachment: hugeRef }], value: { image: hugeRef },
+  }, signal);
+  assert.equal(scaledCalls.length, 1);
+  assert.equal(scaledCalls[0].target.width, 2048);
+  assert.equal(scaledCalls[0].target.height, 1024);
+  assert.equal(scaledCalls[0].target.maxBytes, 2_500_000);
+  assert.deepEqual(scaled.content, [{ type: 'image', mimeType: 'image/webp', data: 'BAUG' }]);
+  assert.deepEqual(scaled.structuredContent, { image: hugeRef });
+
+  const fallbackAttachments = {
+    async readImageRequest() { throw new Error('resize unsupported'); },
+    async readImage(ref) { return { ref, data: Buffer.from([7, 8]) }; },
+  };
+  const fallback = await mcpToolResult({ get: () => fallbackAttachments }, 'read_image', {
+    isError: false, content: [{ type: 'image', attachment: hugeRef }],
+  }, signal);
+  assert.deepEqual(fallback.content, [{ type: 'image', mimeType: 'image/png', data: 'Bwg=' }]);
+
+  // Medium #6: aborted signal propagates; non-finite dims stay safe; multi-image shares 8MB budget and oversized fallback degrades safely.
+  const abortController = new AbortController();
+  abortController.abort(new Error('cancelled-by-turn'));
+  await assert.rejects(mcpToolResult({
+    get: () => ({ async readImage() { throw abortController.signal.reason; } }),
+  }, 'read_image', { isError: false, content: [{ type: 'image', attachment: hugeRef }] }, abortController.signal), /cancelled-by-turn/u);
+
+  const weirdDimTargets = [];
+  const weirdRes = await mcpToolResult({
+    get: () => ({
+      async readImageRequest(_ref, target) {
+        weirdDimTargets.push(target);
+        return { mediaType: 'image/webp', data: Buffer.from([1, 2]) };
+      },
+      async readImage() { assert.fail('unexpected fallback'); },
+    }),
+  }, 'read_image', {
+    isError: false,
+    content: Array.from({ length: 5 }, (_, i) => ({
+      type: 'image',
+      attachment: { attachmentId: `w-${i}`, mediaType: 'image/png', width: Number.NaN, height: -10, bytes: 3_000_000 },
+    })),
+  }, signal);
+  assert.equal(weirdRes.content.length, 5);
+  assert.equal(weirdDimTargets.length, 5);
+  for (const target of weirdDimTargets) {
+    assert.equal(target.width, 2048);
+    assert.equal(target.height, 2048);
+    assert.equal(target.maxBytes, 1_600_000);
+  }
+
+  const giantFallback = await mcpToolResult({
+    get: () => ({
+      async readImageRequest() { throw new Error('no scaler'); },
+      async readImage() { return { ref: { mediaType: 'image/png' }, data: Buffer.alloc(9_000_000, 1) }; },
+    }),
+  }, 'read_image', { isError: false, content: [{ type: 'image', attachment: hugeRef }] }, signal);
+  assert.deepEqual(giantFallback.content, [{ type: 'text', text: 'DSH tool image omitted (exceeds ACP frame size limit).' }]);
 });
 
 test('installed DSH ToolExecutionPipeline publishes todo and file events and keeps a restricted foreground turn alive waiting for native questions', { timeout: 14_000 }, async t => {

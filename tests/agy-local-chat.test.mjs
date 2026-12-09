@@ -837,11 +837,16 @@ test('pre-dispatch cold-start steer preserves pure image and restricted-mode fil
   await h.idle(id);
   assert.deepEqual(end(h, id), { kind: 'completed' });
   assert.equal(calls(h).length, 1);
-  assert.equal(calls(h)[0].params.prompt.length, 2);
+  assert.equal(calls(h)[0].params.prompt.length, 3);
   assert.equal(calls(h)[0].params.prompt[0].type, 'image');
   assert.equal(calls(h)[0].params.prompt[0].mimeType, 'image/png');
   assert.equal(calls(h)[0].params.prompt[0].data, pngBytes.toString('base64'));
-  assert.deepEqual(calls(h)[0].params.prompt[1], { type: 'text', text: '这张图怎么回事' });
+  assert.equal(calls(h)[0].params.prompt[1].type, 'text');
+  assert.match(calls(h)[0].params.prompt[1].text, /^Image reference \(for image_generate\.referenceImages\): \{/u);
+  const imgRef = JSON.parse(calls(h)[0].params.prompt[1].text.slice('Image reference (for image_generate.referenceImages): '.length));
+  assert.equal(typeof imgRef.attachmentId, 'string');
+  assert.equal(imgRef.mediaType, 'image/png');
+  assert.deepEqual(calls(h)[0].params.prompt[2], { type: 'text', text: '这张图怎么回事' });
 
   // Case 2: file attachment + text steer during cold start on a new session in read-only mode
   const id2 = await h.create();
@@ -1219,4 +1224,50 @@ for (const [reason, resumeApis, tries] of [
   assert.equal(calls(reopened).length, 1);
   assert.match(handoff(calls(reopened)[0].params.prompt), /内容应从 DSH 回退.*合成 Antigravity 回复/);
   assert.deepEqual(calls(reopened)[0].params.prompt[0], { type: 'text', text: '重开之后继续' });
+});
+
+test('review mode auto-permits verified loopback MCP bridge calls without double approval while still reviewing foreign tools', async () => {
+  const approvals = [];
+  const options = [
+    { kind: 'allow_once', optionId: 'allow' },
+    { kind: 'allow_always', optionId: 'always' },
+    { kind: 'reject_once', optionId: 'deny' },
+  ];
+  const session = { header: { cwd: process.cwd() } };
+  const agent = {
+    session,
+    ctx: {
+      get(key) {
+        if (key === 'sandboxPolicy') return { resolve: () => ({ mode: 'danger-full-access', workspaceRoot: process.cwd(), additionalWritableRoots: [] }) };
+        if (key === 'approval') return {
+          overrideOf: () => undefined,
+          config: { policy: 'ask' },
+          async request(input) { approvals.push(input); return 'rejected'; },
+        };
+        if (key === 'workingDirectory') return { get: () => process.cwd() };
+      },
+    },
+  };
+  const ctx = { get: () => undefined };
+  const signal = new AbortController().signal;
+  const bridge = {
+    async permitsAcpTool(toolCall) { return toolCall.name === 'mcp_dsh0123456789abcdef01234567_pwsh'; },
+  };
+
+  // Verified loopback bridge tool: granted once on ACP side without invoking DSH approval modal.
+  const bridgeDecision = await agyLocalPermission(ctx, agent, {
+    toolCall: { toolCallId: 'c1', kind: 'other', name: 'mcp_dsh0123456789abcdef01234567_pwsh', title: 'Run pwsh' },
+    options,
+  }, signal, undefined, bridge);
+  assert.deepEqual(bridgeDecision, { outcome: { outcome: 'selected', optionId: 'allow' } });
+  assert.equal(approvals.length, 0);
+
+  // Unverified foreign 'other' tool in review mode still goes through DSH user approval!
+  const foreignDecision = await agyLocalPermission(ctx, agent, {
+    toolCall: { toolCallId: 'c2', kind: 'other', name: 'mcp_external_something', title: 'External tool' },
+    options,
+  }, signal, undefined, bridge);
+  assert.deepEqual(foreignDecision, { outcome: { outcome: 'selected', optionId: 'deny' } });
+  assert.equal(approvals.length, 1);
+  assert.equal(approvals[0].reason, 'External tool');
 });

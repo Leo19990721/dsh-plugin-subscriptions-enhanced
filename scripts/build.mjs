@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { patchCodexUltrafastClient, patchCodexUltrafastHost } from './codex-ultrafast-patch.mjs';
 import { patchModelsSettings } from './models-settings-patch.mjs';
+import { patchOutboundImages } from './outbound-images-patch.mjs';
 import { retireAntigravityClient, retireAntigravityHost } from './retire-antigravity.mjs';
 import { patchSubscriptionQuota } from './subscription-quota-patch.mjs';
 const root = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -24,7 +25,7 @@ function replaceOnce(source, old, next) {
   return source.replace(old, () => next);
 }
 host = retireAntigravityHost(host);
-host = patchSubscriptionQuota(patchCodexUltrafastHost(host, replaceOnce), replaceOnce);
+host = patchOutboundImages(patchSubscriptionQuota(patchCodexUltrafastHost(host, replaceOnce), replaceOnce), replaceOnce);
 host = 'import * as writing from "./writing-host.js";\nimport * as agy from "./agy-local-plugin.js";\nimport * as codexTaste from "./codex-taste-host.js";\n' + host;
 host = replaceOnce(host, 'const Config = z.object({', `const Config = z.object({
 	codexTaste: z.object({

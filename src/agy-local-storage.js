@@ -2,7 +2,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { constants, createWriteStream } from 'node:fs';
 import { link, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join, relative, isAbsolute, resolve, sep } from 'node:path';
+import { basename, dirname, join, relative, isAbsolute, resolve, sep } from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { isLocalAgyPath, sameAgyPath } from './agy-launch.js';
 
@@ -19,14 +19,18 @@ export function dshHomePath(parent, ...parts) {
   const home = envValue(parent, 'DSH_HOME') ?? join(homedir(), '.dsh');
   return resolve(expandTilde(home), ...parts);
 }
-export function agentsSkillsPath(parent) {
+export function agentsHomePath(parent) {
   const explicit = envValue(parent, 'DSH_AGENTS_HOME');
-  if (explicit) return resolve(expandTilde(explicit), 'skills');
+  if (explicit) return resolve(expandTilde(explicit));
   const userHome = envValue(parent, 'USERPROFILE') ?? envValue(parent, 'HOME');
-  if (userHome) return resolve(expandTilde(userHome), '.agents', 'skills');
-  // When parentEnv is stripped to only DSH_HOME (e.g. isolated tests), avoid leaking host ~/.agents/skills.
+  if (userHome) return resolve(expandTilde(userHome), '.agents');
+  // When parentEnv is stripped to only DSH_HOME (e.g. isolated tests), avoid leaking host ~/.agents.
   if (envValue(parent, 'DSH_HOME')) return undefined;
-  return resolve(homedir(), '.agents', 'skills');
+  return resolve(homedir(), '.agents');
+}
+export function agentsSkillsPath(parent) {
+  const root = agentsHomePath(parent);
+  return root ? join(root, 'skills') : undefined;
 }
 
 // realpath equality also rejects a junction or symlink in an ancestor, not just at the leaf.
@@ -63,9 +67,43 @@ const entriesOf = async path => {
 };
 const stamp = stat => [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
 
+const MAX_RULE_SOURCE_BYTES = 1024n * 1024n;
+const WORKSPACE_RULE_NAMES = ['AGENTS.md', 'CLAUDE.md', 'AGENTS.local.md', 'CLAUDE.local.md'];
+export const AGY_RULE_CHUNK_BYTES = 20_000;
+const AGY_RULE_FRONTMATTER = '---\ntrigger: always_on\n---\n\n';
+const AGY_RULE_FILE = /^dsh-rule-\d+\.md$/iu;
+
 async function fileEntry(path) {
   const entry = await ordinaryEntry(path, 'file');
   if (entry) return { path, stamp: stamp(entry) };
+}
+
+async function ruleFileEntry(path) {
+  const entry = await ordinaryEntry(path, 'file');
+  if (entry && entry.size <= MAX_RULE_SOURCE_BYTES) return { path, stamp: stamp(entry) };
+}
+
+async function hasGitMarker(dir) {
+  try {
+    const entry = await lstat(join(dir, '.git'));
+    return entry.isDirectory() || entry.isFile();
+  } catch (error) {
+    if (skippableFsError(error)) return false;
+    throw error;
+  }
+}
+
+async function workspaceRuleDirs(cwd, signal) {
+  const chain = [];
+  let dir = cwd;
+  for (;;) {
+    signal?.throwIfAborted();
+    chain.unshift(dir);
+    if (await hasGitMarker(dir)) return chain;
+    const parent = dirname(dir);
+    if (parent === dir || !await ordinary(parent, 'dir')) return [cwd];
+    dir = parent;
+  }
 }
 
 async function skillCandidates(root, signal) {
@@ -113,11 +151,10 @@ async function skillTree(root, signal) {
   return entries;
 }
 
-/** Inventory only the configured rules, direct cwd rules and effective DSH skills. Never read their bodies here. */
-export async function inventoryAgyWorkspace({ cwd, agentsFile, globalSkills, agentsSkills, signal }) {
+/** Inventory configured global rules, project-root-to-cwd rules and effective DSH skills. Never read their bodies here. */
+export async function inventoryAgyWorkspace({ cwd, agentsFile, agentsHome, globalSkills, agentsSkills, signal }) {
   signal?.throwIfAborted();
   const ordinaryCwd = cwd && await ordinary(cwd, 'dir');
-  const localRules = ordinaryCwd ? join(cwd, 'AGENTS.md') : undefined;
   const localAgents = ordinaryCwd ? join(cwd, '.agents') : undefined;
   const localAgentsSkills = localAgents && await ordinary(localAgents, 'dir') ? join(localAgents, 'skills') : undefined;
   const localDsh = ordinaryCwd ? join(cwd, '.dsh') : undefined;
@@ -125,22 +162,45 @@ export async function inventoryAgyWorkspace({ cwd, agentsFile, globalSkills, age
   const globalUserCandidate = globalSkills ? join(globalSkills, 'user') : undefined;
   const globalUserSkills = globalUserCandidate && await ordinary(globalUserCandidate, 'dir')
     && !await ordinary(join(globalUserCandidate, 'SKILL.md'), 'file') ? globalUserCandidate : undefined;
-  const globalRules = agentsFile ? resolve(agentsFile) : undefined;
-  const [userAgents, userGrouped, global, workspaceAgents, workspace, globalRule, workspaceRule] = await Promise.all([
+  const resolvedAgentsHome = agentsHome ?? (agentsSkills ? dirname(agentsSkills) : undefined);
+  const globalCandidates = [];
+  if (agentsFile !== '') {
+    if (resolvedAgentsHome) globalCandidates.push({ path: join(resolvedAgentsHome, 'AGENTS.md'), scope: 'Global', label: 'AGENTS.md' });
+    if (agentsFile) {
+      const resolved = resolve(agentsFile);
+      globalCandidates.push({ path: resolved, scope: 'Global', label: basename(resolved) });
+    }
+  }
+  const [userAgents, userGrouped, global, workspaceAgents, workspace, ruleDirs] = await Promise.all([
     skillCandidates(agentsSkills, signal),
     skillCandidates(globalUserSkills, signal),
     skillCandidates(globalSkills, signal),
     skillCandidates(localAgentsSkills, signal),
     skillCandidates(localSkills, signal),
-    globalRules && fileEntry(globalRules),
-    localRules && (!globalRules || !sameAgyPath(globalRules, localRules)) && fileEntry(localRules),
+    ordinaryCwd ? workspaceRuleDirs(cwd, signal) : [],
   ]);
+  const workspaceCandidates = [];
+  for (const dir of ruleDirs) {
+    for (const name of WORKSPACE_RULE_NAMES) {
+      const path = join(dir, name);
+      const label = sameAgyPath(dir, cwd) ? name : relative(cwd, path).replaceAll('\\', '/');
+      workspaceCandidates.push({ path, scope: 'Workspace', label });
+    }
+  }
+  const uniqueCandidates = [];
+  for (const candidate of [...globalCandidates, ...workspaceCandidates]) {
+    if (!uniqueCandidates.some(existing => sameAgyPath(existing.path, candidate.path))) uniqueCandidates.push(candidate);
+  }
+  const resolvedRules = await Promise.all(uniqueCandidates.map(async candidate => {
+    signal?.throwIfAborted();
+    const entry = await ruleFileEntry(candidate.path);
+    return entry ? { ...entry, scope: candidate.scope, label: candidate.label } : undefined;
+  }));
   const merged = new Map();
   for (const source of [userAgents, userGrouped, global, workspaceAgents, workspace]) {
     for (const [key, skill] of source) merged.set(key, skill);
   }
-  const rules = [[globalRule, 'Global'], [workspaceRule, 'Workspace']]
-    .flatMap(([file, scope]) => file ? [{ ...file, scope }] : []);
+  const rules = resolvedRules.filter(Boolean);
   const hash = createHash('sha256');
   const record = value => hash.update(JSON.stringify(value) + '\n');
   const skills = [];
@@ -178,9 +238,155 @@ async function useSourceFile({ path, stamp: expected }, use) {
 export async function readAgyRules(inventory) {
   const sections = await Promise.all(inventory.rules.map(async file => {
     const body = await useSourceFile(file, handle => handle.readFile('utf8'));
-    return body.trim() ? `## ${file.scope} instructions (AGENTS.md)\n\n${body}` : '';
+    return body.trim() ? `## ${file.scope} instructions (${file.label ?? 'AGENTS.md'})\n\n${body}` : '';
   }));
   return sections.filter(Boolean);
+}
+
+function splitUtf8Line(line, maxBytes) {
+  const pieces = [];
+  let current = '';
+  let currentBytes = 0;
+  for (const ch of line) {
+    const chBytes = Buffer.byteLength(ch, 'utf8');
+    if (current && currentBytes + chBytes > maxBytes) {
+      pieces.push(current);
+      current = ch;
+      currentBytes = chBytes;
+    } else {
+      current += ch;
+      currentBytes += chBytes;
+    }
+  }
+  if (current) pieces.push(current);
+  return pieces;
+}
+
+function splitMarkdownBlocks(text) {
+  const lines = text.split('\n');
+  const blocks = [];
+  let current = [];
+  let fence = null;
+  for (const line of lines) {
+    // CommonMark §4.5: fenced code blocks allow at most 3 leading spaces, and backtick
+    // opening info strings cannot contain another backtick (e.g. ```foo``` inline spans).
+    const fenceMatch = /^ {0,3}(`{3,}|~{3,})(.*)$/u.exec(line);
+    if (fenceMatch) {
+      const [, marker, rest] = fenceMatch;
+      if (!fence) {
+        if (marker[0] === '~' || !rest.includes('`')) fence = { char: marker[0], len: marker.length };
+      } else if (marker[0] === fence.char && marker.length >= fence.len && /^[ \t]*\r?$/u.test(rest)) {
+        fence = null;
+      }
+    }
+    if (!fence && /^#{1,6}[ \t]/u.test(line) && current.length) {
+      blocks.push(current.join('\n'));
+      current = [line];
+    } else {
+      current.push(line);
+    }
+  }
+  if (current.length) blocks.push(current.join('\n'));
+  return blocks;
+}
+
+/** Split rule sections into <=maxBytes UTF-8 chunks with always_on YAML frontmatter. */
+export function splitAgyRules(sections, maxBytes = AGY_RULE_CHUNK_BYTES) {
+  const full = (sections ?? []).filter(section => typeof section === 'string' && section.trim()).join('\n\n');
+  if (!full) return [];
+  const budget = maxBytes - Buffer.byteLength(AGY_RULE_FRONTMATTER, 'utf8');
+  if (budget < 64) throw new RangeError('Rule chunk budget too small');
+  const chunks = [];
+  let current = '';
+  let currentBytes = 0;
+  const flush = () => {
+    if (current) {
+      chunks.push(AGY_RULE_FRONTMATTER + current);
+      current = '';
+      currentBytes = 0;
+    }
+  };
+  const appendUnit = unit => {
+    const unitBytes = Buffer.byteLength(unit, 'utf8');
+    if (!current) {
+      current = unit;
+      currentBytes = unitBytes;
+    } else if (currentBytes + 1 + unitBytes <= budget) {
+      current += '\n' + unit;
+      currentBytes += 1 + unitBytes;
+    } else {
+      flush();
+      current = unit;
+      currentBytes = unitBytes;
+    }
+  };
+  for (const block of splitMarkdownBlocks(full)) {
+    const blockBytes = Buffer.byteLength(block, 'utf8');
+    if (blockBytes <= budget) {
+      appendUnit(block);
+      continue;
+    }
+    for (const line of block.split('\n')) {
+      if (Buffer.byteLength(line, 'utf8') <= budget) {
+        appendUnit(line);
+      } else {
+        const lineBudget = current ? budget - currentBytes - 1 : budget;
+        if (lineBudget >= 64) {
+          const pieces = splitUtf8Line(line, lineBudget);
+          const first = pieces.shift();
+          appendUnit(first);
+          flush();
+          for (const piece of splitUtf8Line(pieces.join(''), budget)) {
+            chunks.push(AGY_RULE_FRONTMATTER + piece);
+          }
+        } else {
+          flush();
+          for (const piece of splitUtf8Line(line, budget)) {
+            chunks.push(AGY_RULE_FRONTMATTER + piece);
+          }
+        }
+      }
+    }
+  }
+  flush();
+  return chunks;
+}
+
+/** Write split always_on rule files into config/rules/ atomically after clearing old dsh-rule-*.md slices. */
+export async function syncAgyRules(sections, rulesDir, signal) {
+  signal?.throwIfAborted();
+  const chunks = splitAgyRules(sections);
+  await ensureAgyDirectory(rulesDir);
+  for (const entry of await entriesOf(rulesDir)) {
+    signal?.throwIfAborted();
+    if (!AGY_RULE_FILE.test(entry.name)) continue;
+    const target = join(rulesDir, entry.name);
+    if (entry.isFile() && await ordinaryAgyFile(target)) {
+      await unlink(target).catch(error => { if (!absent(error)) throw error; });
+    } else {
+      // Directory, junction, symlink, or special entry colliding with managed rule files: fail closed.
+      throw new Error(`Unsafe Antigravity rule entry: ${entry.name}`);
+    }
+  }
+  const written = [];
+  for (let i = 0; i < chunks.length; i++) {
+    signal?.throwIfAborted();
+    const name = `dsh-rule-${String(i + 1).padStart(2, '0')}.md`;
+    const target = join(rulesDir, name);
+    const temporary = join(rulesDir, `.dsh-rule-${randomUUID()}.tmp`);
+    const handle = await open(temporary, 'wx', 0o600);
+    try {
+      try { await handle.writeFile(chunks[i], { encoding: 'utf8', signal }); }
+      finally { await handle.close(); }
+      signal?.throwIfAborted();
+      if (!await ordinaryAgyFile(temporary)) throw new Error('Unsafe Antigravity rule stage');
+      await renameWithRetry(temporary, target);
+    } finally {
+      await unlink(temporary).catch(error => { if (!absent(error)) throw error; });
+    }
+    written.push(name);
+  }
+  return written;
 }
 
 async function renameWithRetry(from, to) {
@@ -373,6 +579,26 @@ export async function agySkillMirrorAccess(settingsDir, value, cwd, read) {
     const root = spelling === legacy && await officialSkillsAlias(legacy, migrated) ? migrated : spelling;
     const part = relative(spelling, path);
     return !sameAgyPath(part, mirrorMarker) && await mirrorOwned(root) && await ordinaryAgyFile(join(root, part));
+  } catch { return false; }
+}
+
+const BRAIN_SEGMENT = /^[A-Za-z0-9._-]+$/u;
+const BRAIN_MEDIA_FILE = /^media_[A-Za-z0-9._-]+$/u;
+
+/** Allow read-only access strictly to offloaded media files under this session's brain directory. */
+export async function agyBrainMediaAccess(settingsDir, value, cwd, read) {
+  const path = permissionPath(value, cwd);
+  if (!path) return;
+  const brainRoot = join(settingsDir, 'brain');
+  if (!encloses(brainRoot, path)) return;
+  if (!read) return false;
+  const parts = relative(brainRoot, path).split(sep);
+  if (parts.length !== 5 || !BRAIN_SEGMENT.test(parts[0]) || parts[0] === '.' || parts[0] === '..'
+    || parts[1] !== '.system_generated' || parts[2] !== 'steps'
+    || !BRAIN_SEGMENT.test(parts[3]) || parts[3] === '.' || parts[3] === '..'
+    || !BRAIN_MEDIA_FILE.test(parts[4])) return false;
+  try {
+    return await ordinaryAgyDirectory(brainRoot) && await ordinaryAgyFile(path);
   } catch { return false; }
 }
 

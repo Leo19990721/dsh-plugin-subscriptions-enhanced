@@ -337,3 +337,64 @@ test('native local Google refuses automation and a granted nonowner while allowi
   assert.match(accepted[0], /owner from remote DSH Go/);
   await h.cleanup();
 });
+
+test('failed subagent-settled appends read-only diagnostics to ACP prompt without mutating DSH session messages', { timeout: 12_000 }, async t => {
+  const diagKey = Symbol.for('dsh-harness-enhanced.subagent-diagnostics');
+  const seenChildIds = [];
+  let mode = 'provide';
+  let h;
+  h = await fixture(t, {
+    withRetry: false,
+    nativeSubagents: { spawn: { agentOptions: ORDINARY_SELECTION } },
+    async *ordinaryStream() {
+      yield { type: 'finish', reason: { kind: 'error', failure: { code: 'AUTH_REQUIRED', message: 'Synthetic child provider error' } } };
+    },
+    async acpPrompt(turn) {
+      const input = contentText(turn.params.prompt);
+      if (input.includes('Spawn failing worker')) {
+        const name = input.includes('second') ? 'worker-two' : 'worker-one';
+        assert.match(await call(h.bridge(turn), 'subagent', { name, description: 'Failing fixture', prompt: 'Trigger failure' }), /started subagent/);
+        turn.update('Spawned');
+      } else {
+        turn.update('Handled settlement');
+      }
+      turn.reply();
+    },
+  });
+  h.ctx.root[diagKey] = {
+    async resolveDiagnostic(childId) {
+      seenChildIds.push(childId);
+      if (mode === 'throw') throw new Error('diagnostic lookup failed');
+      return `[Subagent error details] child=${childId} code=AUTH_REQUIRED ${'X'.repeat(1200)}`;
+    },
+  };
+  const id = await h.create();
+  ok(await h.select(id, GOOGLE));
+
+  // Case 1: Symbol returns diagnostic text -> passes authorize(), delivered in ACP prompt, capped <= 1024 chars, session log untouched.
+  ok(await h.prompt(id, 'Spawn failing worker first'));
+  await h.settled(id);
+  const child1 = h.started[0];
+  assert.equal(h.ended[0]?.stopReason, 'error');
+  assert.deepEqual(seenChildIds, [child1.id]);
+  const settledPrompt1 = prompts(h).at(-1).params.prompt;
+  const diagBlock = settledPrompt1.find(block => block.type === 'text' && block.text.startsWith('[Subagent error details]'));
+  assert.ok(diagBlock, 'diagnostic text block appended to ACP prompt');
+  assert.equal(diagBlock.text.length, 1024, 'diagnostic text is capped at 1024 chars');
+  assert.match(diagBlock.text, new RegExp(`child=${child1.id} code=AUTH_REQUIRED`));
+  const persistedSettled = users(h.events(id)).findLast(row => row.source.kind === 'subagent-settled');
+  assert.doesNotMatch(contentText(persistedSettled.content), /\[Subagent error details\]/, 'durable DSH user/message stays unmodified');
+  assert.equal(end(h, id).kind, 'completed');
+
+  // Case 2: resolver throws -> silent ignore, normal settlement delivery unaffected.
+  mode = 'throw';
+  ok(await h.prompt(id, 'Spawn failing worker second'));
+  await h.settled(id);
+  const child2 = h.started[1];
+  assert.equal(h.ended[1]?.stopReason, 'error');
+  assert.deepEqual(seenChildIds, [child1.id, child2.id]);
+  const settledPrompt2 = prompts(h).at(-1).params.prompt;
+  assert.equal(settledPrompt2.some(block => block.type === 'text' && block.text.includes('[Subagent error details]')), false);
+  assert.equal(end(h, id).kind, 'completed');
+  await h.cleanup();
+});
