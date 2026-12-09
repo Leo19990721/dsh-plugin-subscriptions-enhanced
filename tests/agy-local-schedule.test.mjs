@@ -26,7 +26,7 @@ const request = (id, prompt) => ({ title: 'Synthetic scheduler check', prompt,
   target: { kind: 'session', sessionId: id }, timing: { kind: 'after', after_seconds: 300 } });
 const promptText = turn => turn.params.prompt.filter(row => row.type === 'text').map(row => row.text).join('\n');
 
-async function fixture(t, { enabled, bindings = new Map(), opened = [], scheduleFiles, ...options } = {}) {
+async function fixture(t, { enabled, bindings = new Map(), opened = [], scheduleFiles, beforeOpen, ...options } = {}) {
   return createTurnHost(t, { releasedReader: true, withSchedule: true, desktopRequests: true, withWorkingDirectory: true,
     localMcpMarker: 'MCP_TEST_MARKER', localPermissions: { mode: 'danger-full-access', approval: 'ask' }, ...options,
     async mountSubscription({ scope, makeSession, root }) {
@@ -34,6 +34,7 @@ async function fixture(t, { enabled, bindings = new Map(), opened = [], schedule
       apply(scope, { allowScheduledTasks: enabled, dataDir: root, scheduleFiles }, () => ({
         async open(signal, params = {}) {
           opened.push({ mode: params.mode, officialId: params.officialId });
+          if (params.id) await beforeOpen?.(signal, params);
           const session = makeSession({ ...params, signal });
           await session.open(params.officialId);
           sessions.add(session);
@@ -1119,4 +1120,31 @@ for (const childModel of [ORDINARY_SELECTION, model]) test(`scheduled native del
       assert.equal(events.filter(event => event.type === 'tool/result' && JSON.stringify(event.data).includes('subagent_session')).length, 2);
     }
   } finally { await reader.close(); }
+});
+
+test('owner steer during cold-start scheduled reminder never carries or promotes automation content', { timeout: 15_000 }, async t => {
+  const openBlocked = Promise.withResolvers();
+  let chatOpens = 0;
+  const h = await fixture(t, {
+    async beforeOpen(signal) {
+      if (++chatOpens === 1) {
+        openBlocked.resolve();
+        await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+      }
+    },
+    acpPrompt: turn => report(turn, 'Owner steer reply'),
+  });
+  const id = await h.create();
+  await h.select(id, model);
+  const task = await h.ctx.schedule.create(request(id, 'SECRET_SCHEDULED_REMINDER_DO_NOT_PROMOTE'));
+  const delivery = h.ctx.schedule.run({ id: task.id });
+  await openBlocked.promise;
+  assert.equal((await h.prompt(id, 'OWNER_STEER_MESSAGE_ONLY', { mode: 'steer' })).ok, true);
+  await delivery;
+  await h.idle(id);
+  assert.equal(latest(h, id, 'turn/end').reason.kind, 'completed');
+  const sent = h.acpCalls.filter(row => row.method === 'session/prompt');
+  assert.equal(sent.length, 1);
+  assert.deepEqual(sent[0].params.prompt, [{ type: 'text', text: 'OWNER_STEER_MESSAGE_ONLY' }]);
+  assert.doesNotMatch(JSON.stringify(sent[0].params.prompt), /SECRET_SCHEDULED_REMINDER_DO_NOT_PROMOTE|SCHEDULE REMINDER/);
 });

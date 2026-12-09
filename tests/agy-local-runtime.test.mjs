@@ -7,7 +7,7 @@ import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink
 import os, { tmpdir } from 'node:os';
 import { basename, join } from 'node:path';
 import { agyProxyEnv, windowsProxy } from '../src/agy-local-proxy.js';
-import { HANDOFF_TEXT_BYTES, localHistory, localPrompt, prepareLocalHistory } from '../src/agy-local-context.js';
+import { backgroundSummary, carriedLocalSubmissions, HANDOFF_TEXT_BYTES, localHistory, localPrompt, prepareLocalHistory } from '../src/agy-local-context.js';
 import { agentsSkillsPath, agySkillMirrorAccess, inventoryAgyWorkspace, isAgyReadOnlyRefPath, matchesAgyReadOnlyRef,
   removeAgySessionCaches, syncAgySkills, withinAgyWritableRoots } from '../src/agy-local-storage.js';
 import { agyProgress } from '../src/agy-local-progress.js';
@@ -1351,4 +1351,194 @@ test('skill-sync-failed preserves underlying cause and logs diagnostic warning v
   );
   assert.equal(warnings.length, 1);
   assert.match(warnings[0], /Unsafe Antigravity skills directory/);
+});
+
+test('carriedLocalSubmissions filters strictly to ended open-turn owner and native-delivery steps', () => {
+  const events = [];
+  const add = (type, data, surfaceOp) => {
+    const seq = events.length;
+    events.push({ seq, type, data, surfaceOp });
+    return seq;
+  };
+  const session = { snapshotEvents: (from = 0) => events.slice(from) };
+  // Turn 1 (closed)
+  add('turn/start', { turn: 1 });
+  const oldStep = add('step/start', { turn: 1, step: 1 });
+  add('user/message', { id: 'old-u', source: { kind: 'user', rpcId: 'r0' }, content: [text('old turn msg')] }, 'append');
+  add('step/end', { turn: 1, step: 1 });
+  add('turn/end', { turn: 1, reason: { kind: 'completed' } });
+
+  // Turn 2 (open)
+  const start = add('turn/start', { turn: 2 });
+  const step1 = add('step/start', { turn: 2, step: 1 });
+  const msg1 = { id: 'u1', source: { kind: 'user', rpcId: 'r1' }, content: [{ type: 'image', attachment: { name: 'shot.png' } }] };
+  add('user/message', msg1, 'append');
+  add('user/message', { id: 'ctx', source: { kind: 'runtime-context' }, content: [text('runtime')] }, 'append');
+  add('user/message', { id: 'time', source: { kind: 'time-context' }, content: [text('time')] }, 'append');
+  add('user/message', { id: 'inst', source: { kind: 'agent-instructions' }, content: [text('instructions')] }, 'append');
+  add('user/message', { id: 'guest', source: { kind: 'user', principal: { kind: 'guest' } }, content: [text('guest')] }, 'append');
+  add('step/end', { turn: 2, step: 1 });
+
+  const step2 = add('step/start', { turn: 2, step: 2 });
+  const delivery = { id: 'd1', source: { kind: 'subagent-settled', form: 'notice' }, content: [text('worker done')] };
+  add('user/message', delivery, 'append');
+  add('user/message', { id: 'sched', source: { kind: 'schedule' }, content: [text('scheduled')] }, 'append');
+  add('user/message', { id: 'goal', source: { kind: 'goal', goalId: 'g', revision: 1, round: 1 }, content: [text('goal')] }, 'append');
+  add('user/message', { id: 'rem', source: { kind: 'plugin:test-reminder', form: 'reminder' }, content: [text('reminder')] }, 'append');
+  add('user/message', { id: 'bg', source: { kind: 'tool-jobs', form: 'notice', summary: backgroundSummary }, content: [] }, 'append');
+  add('step/end', { turn: 2, step: 2 });
+
+  const step3Unended = add('step/start', { turn: 2, step: 3 });
+  add('user/message', { id: 'u3', source: { kind: 'user', rpcId: 'r3' }, content: [text('not ended')] }, 'append');
+
+  const currentStep = add('step/start', { turn: 2, step: 4 });
+  add('user/message', { id: 'u4', source: { kind: 'user', rpcId: 'r4' }, content: [text('current')] }, 'append');
+
+  const carried = carriedLocalSubmissions(session, {
+    start, step: currentStep, turn: 2,
+    steps: new Set([oldStep, step1, step2, step3Unended, currentStep]),
+    throughTurn: 0, excludeIds: new Set(['u4']),
+  });
+  assert.deepEqual(carried.inputs, [msg1, delivery]);
+  assert.deepEqual([...carried.steps], [step1, step2]);
+
+  // Consumed through step1 in the same resumed turn -> only step2 remains.
+  const resumed = carriedLocalSubmissions(session, {
+    start, step: currentStep, turn: 2,
+    steps: new Set([step1, step2]),
+    throughTurn: 2, throughStep: step1,
+  });
+  assert.deepEqual(resumed.inputs, [delivery]);
+  assert.deepEqual([...resumed.steps], [step2]);
+});
+
+test('carriedLocalSubmissions skips prior steps once a later step has a non-empty assistant reply while keeping same-step preempt output', () => {
+  const events = [];
+  const add = (type, data, surfaceOp) => {
+    const seq = events.length;
+    events.push({ seq, type, data, surfaceOp });
+    return seq;
+  };
+  const session = { snapshotEvents: (from = 0) => events.slice(from) };
+  const start = add('turn/start', { turn: 1 });
+
+  const step1 = add('step/start', { turn: 1, step: 1 });
+  const u1 = { id: 'u1', source: { kind: 'user', rpcId: 'r1' }, content: [text('first message')] };
+  add('user/message', u1, 'append');
+  add('assistant/message', { turn: 1, message: { source: { provider: 'antigravity' }, content: [text('preempted bg output')] } }, 'append');
+  add('step/end', { turn: 1, step: 1 });
+
+  const step2 = add('step/start', { turn: 1, step: 2 });
+  const u2 = { id: 'u2', source: { kind: 'user', rpcId: 'r2' }, content: [text('second message')] };
+  add('user/message', u2, 'append');
+
+  // Same-step assistant output (e.g. preempt(chat.bg)) does not discard step1's own undispatched input.
+  const beforeOtherReply = carriedLocalSubmissions(session, { start, step: step2, turn: 1, steps: new Set([step1]) });
+  assert.deepEqual(beforeOtherReply.inputs, [u1]);
+  assert.deepEqual([...beforeOtherReply.steps], [step1]);
+
+  // Empty assistant output in step2 does not discard step1 either.
+  add('assistant/message', { turn: 1, message: { source: { provider: 'antigravity' }, content: [] } }, 'append');
+  add('step/end', { turn: 1, step: 2 });
+  const step3 = add('step/start', { turn: 1, step: 3 });
+  const u3 = { id: 'u3', source: { kind: 'user', rpcId: 'r3' }, content: [text('third message')] };
+  add('user/message', u3, 'append');
+  const afterEmptyReply = carriedLocalSubmissions(session, { start, step: step3, turn: 1, steps: new Set([step1, step2]) });
+  assert.deepEqual(afterEmptyReply.inputs, [u1, u2]);
+  assert.deepEqual([...afterEmptyReply.steps], [step1, step2]);
+
+  // Non-empty assistant reply in step3 (e.g. another model answered) drops earlier steps step1 and step2.
+  add('assistant/message', { turn: 1, message: { source: { provider: 'codex' }, content: [text('answered by another model')] } }, 'append');
+  add('step/end', { turn: 1, step: 3 });
+
+  const step4 = add('step/start', { turn: 1, step: 4 });
+  const u4 = { id: 'u4', source: { kind: 'user', rpcId: 'r4' }, content: [text('fourth message')] };
+  add('user/message', u4, 'append');
+  add('step/end', { turn: 1, step: 4 });
+
+  const step5 = add('step/start', { turn: 1, step: 5 });
+  add('user/message', { id: 'u5', source: { kind: 'user', rpcId: 'r5' }, content: [text('fifth message')] }, 'append');
+
+  const afterOtherReply = carriedLocalSubmissions(session, { start, step: step5, turn: 1, steps: new Set([step1, step2, step4]) });
+  assert.deepEqual(afterOtherReply.inputs, [u4]);
+  assert.deepEqual([...afterOtherReply.steps], [step4]);
+});
+
+test('open-turn history keeps ended unanswered user/delivery rows with media placeholders, excludes automation and excluded steps', () => {
+  const events = [];
+  const add = (type, data, surfaceOp) => {
+    const seq = events.length;
+    events.push({ seq, type, data, surfaceOp });
+    return seq;
+  };
+  const session = { snapshotEvents: (from = 0) => events.slice(from) };
+  add('turn/start', { turn: 1 });
+  const step1 = add('step/start', { turn: 1, step: 1 });
+  add('user/message', { id: 'img1', source: { kind: 'user' }, content: [{ type: 'image', attachment: { name: 'error.png' } }] }, 'append');
+  add('user/message', { id: 'file1', source: { kind: 'user' }, content: [{ type: 'file', attachment: { name: 'spec.pdf' } }] }, 'append');
+  add('user/message', { id: 'anon-img', source: { kind: 'user' }, content: [{ type: 'image', attachment: { mediaType: 'image/png' } }] }, 'append');
+  add('assistant/message', { turn: 1, message: { source: { provider: 'antigravity' }, content: [] } }, 'append');
+  add('step/end', { turn: 1, step: 1 });
+
+  const step2 = add('step/start', { turn: 1, step: 2 });
+  const schedBody = ['[SCHEDULE REMINDER]', 'This is a scheduled message from the user',
+    'schedule_id_json: "schedule-00000000-0000-0000-0000-000000000001"',
+    'occurrence_at: 2026-12-09T00:00:00.000Z', 'reminder_prompt_json: "UNANSWERED_SCHEDULE"'].join('\n');
+  add('user/message', { id: 's1', source: { kind: 'schedule' }, content: [text(schedBody)] }, 'append');
+  add('user/message', { id: 'p1', source: { kind: 'plugin:test-rem', form: 'reminder' }, content: [text('UNANSWERED_PLUGIN')] }, 'append');
+  add('user/message', { id: 'd1', source: { kind: 'agent-message' }, content: [text('relay note')] }, 'append');
+  add('assistant/message', { turn: 1, message: { source: { provider: 'antigravity' }, content: [] } }, 'append');
+  add('step/end', { turn: 1, step: 2 });
+
+  const step3 = add('step/start', { turn: 1, step: 3 });
+  add('user/message', { id: 'u3', source: { kind: 'user' }, content: [text('current text')] }, 'append');
+
+  const openHistory = localHistory(session, step3, 0);
+  const rows = JSON.parse(openHistory.split('\n').at(-1));
+  assert.deepEqual(rows, [
+    { role: 'user', text: '[Image: error.png]' },
+    { role: 'user', text: '[File: spec.pdf]' },
+    { role: 'user', text: '[Image]' },
+    { role: 'agent-message', text: 'relay note' },
+  ]);
+
+  // Excluding step1 drops step1 rows so carried inputs aren't duplicated in history.
+  const withoutStep1 = localHistory(session, step3, 0, { excludeSteps: new Set([step1]) });
+  assert.deepEqual(JSON.parse(withoutStep1.split('\n').at(-1)), [
+    { role: 'agent-message', text: 'relay note' },
+  ]);
+
+  // Even after step3 gets a non-empty AGY answer and Turn 1 completes, unanswered step2 automation is NOT promoted.
+  add('assistant/message', { turn: 1, message: { source: { provider: 'antigravity' }, content: [text('step3 reply')] } }, 'append');
+  add('step/end', { turn: 1, step: 3 });
+  add('turn/end', { turn: 1, reason: { kind: 'completed' } });
+  const closedHistory = localHistory(session, events.length, 0);
+  assert.doesNotMatch(closedHistory, /UNANSWERED_SCHEDULE|UNANSWERED_PLUGIN/);
+  assert.match(closedHistory, /\[Image: error\.png\].*relay note.*current text.*step3 reply/);
+});
+
+test('open-turn excludeSteps filters only carryable input roles and preserves same-step assistant output and owner checks', () => {
+  const events = [];
+  const add = (type, data, surfaceOp) => {
+    const seq = events.length;
+    events.push({ seq, type, data, surfaceOp });
+    return seq;
+  };
+  const session = { snapshotEvents: (from = 0) => events.slice(from) };
+  add('turn/start', { turn: 1 });
+  const step1 = add('step/start', { turn: 1, step: 1 });
+  add('user/message', { id: 'u1', source: { kind: 'user' }, content: [text('carried question')] }, 'append');
+  add('user/message', { id: 'd1', source: { kind: 'agent-message' }, content: [text('carried relay')] }, 'append');
+  add('user/message', { id: 'guest-d', source: { kind: 'agent-message', principal: { kind: 'guest' } }, content: [text('non-owner relay')] }, 'append');
+  add('assistant/message', { turn: 1, message: { source: { provider: 'antigravity' }, content: [text('preempted bg answer')] } }, 'append');
+  add('step/end', { turn: 1, step: 1 });
+
+  const step2 = add('step/start', { turn: 1, step: 2 });
+  add('user/message', { id: 'u2', source: { kind: 'user' }, content: [text('follow-up')] }, 'append');
+
+  const history = localHistory(session, step2, 0, { excludeSteps: new Set([step1]) });
+  assert.deepEqual(JSON.parse(history.split('\n').at(-1)), [
+    { role: 'assistant', text: 'preempted bg answer' },
+  ]);
+  assert.doesNotMatch(history, /non-owner relay/);
 });

@@ -22,7 +22,7 @@ const ok = result => { assert.equal(result.ok, true, JSON.stringify(result)); re
 const denied = (h, id) => assert.equal(end(h, id)?.error?.code, 'AGY_CHAT_ONLY', JSON.stringify(end(h, id)));
 const live = (h, id, ready) => Promise.race([ready.promise, h.idle(id).then(() => assert.fail(JSON.stringify(end(h, id))))]);
 
-async function fixture(t, { enabled, scheduled = false, opened = [], acpPrompt, ...rest } = {}) {
+async function fixture(t, { enabled, scheduled = false, opened = [], beforeOpen, acpPrompt, ...rest } = {}) {
   const faults = [];
   const h = await createTurnHost(t, { releasedReader: true, desktopRequests: true, withWorkingDirectory: true,
     localPermissions: { mode: 'danger-full-access', approval: 'ask' }, ...rest,
@@ -36,6 +36,7 @@ async function fixture(t, { enabled, scheduled = false, opened = [], acpPrompt, 
       const sessions = new Set(), bindings = new Map();
       apply(scope, { dataDir: root, allowPluginReminders: enabled, allowScheduledTasks: scheduled }, () => ({
         async open(signal, params = {}) {
+          if (params.id) await beforeOpen?.(signal, params);
           const session = makeSession({ ...params, signal });
           sessions.add(session);
           await session.open(params.officialId);
@@ -316,4 +317,33 @@ test('Desktop V4: plugin-origin Gemini dispatch, send_message, settlement and na
   const sources = h.events(id).filter(row => row.type === 'user/message').map(row => row.data.source.kind);
   for (const value of [kind, 'agent-message', 'subagent-settled', 'tool-jobs']) assert.ok(sources.includes(value), value);
   assert.ok(h.events(id).filter(row => row.type === 'turn/end').every(row => row.data.reason.kind === 'completed'));
+});
+
+test('Desktop V4: owner steer during cold-start plugin reminder never carries or promotes reminder content', { timeout: 15_000 }, async t => {
+  const h = await fixture(t);
+  const id = await root(h);
+  await h.ctx.sessions.flush(h.agent(id).session);
+  await h.dispose();
+
+  const openBlocked = Promise.withResolvers();
+  let chatOpens = 0;
+  const cold = await fixture(t, {
+    root: h.root,
+    async beforeOpen(signal) {
+      if (++chatOpens === 1) {
+        openBlocked.resolve();
+        await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+      }
+    },
+  });
+  const { agent: restored } = await cold.ctx.sessionController.resolveAgent(id);
+  restored.followup(reminder('SECRET_PLUGIN_REMINDER_DO_NOT_PROMOTE'));
+  await openBlocked.promise;
+  ok(await cold.prompt(id, 'OWNER_STEER_OVER_PLUGIN', { mode: 'steer' }));
+  await cold.settled(id);
+  assert.equal(end(cold, id).kind, 'completed');
+  const sent = prompts(cold);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].prompt[0].text, 'OWNER_STEER_OVER_PLUGIN');
+  assert.doesNotMatch(JSON.stringify(sent[0].prompt), /SECRET_PLUGIN_REMINDER_DO_NOT_PROMOTE|EVENT INBOX REMINDER/);
 });

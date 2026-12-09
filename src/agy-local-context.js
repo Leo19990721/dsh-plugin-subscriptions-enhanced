@@ -9,14 +9,33 @@ export const HANDOFF_TEXT_BYTES = 64 * 1024;
 const HISTORY_ROW_BYTES = 24_000;
 export const LOCAL_FRAME_BYTES = 16 * 1024 * 1024;
 const bytes = text => Buffer.byteLength(text, 'utf8');
-const owner = message => !message.source.principal || message.source.principal.kind === 'owner';
-const isUser = message => message?.source?.kind === 'user' && owner(message);
+const owner = message => !message?.source?.principal || message.source.principal.kind === 'owner';
+const isUser = message => message?.source?.kind === 'user' && message.source.form !== 'instructions' && owner(message);
 export const isPluginReminder = message => typeof message?.source?.kind === 'string'
   && /^plugin:[a-z0-9][a-z0-9._-]{0,63}$/iu.test(message.source.kind) && message.source.form !== 'instructions'
   && owner(message) && Array.isArray(message.content) && message.content.length > 0;
 const isNativeDelivery = message => ['agent-message', 'subagent-settled'].includes(message?.source?.kind);
+export const isCarryableSubmission = message => Boolean((isUser(message) || isNativeDelivery(message) && owner(message))
+  && Array.isArray(message.content) && message.content.length > 0);
 const textBlocks = blocks => Array.isArray(blocks) ? blocks.filter(block => block?.type === 'text') : [];
 const blocksText = blocks => textBlocks(blocks).map(block => block.text).join('\n');
+
+function historyUserText(blocks) {
+  const text = blocksText(blocks);
+  if (text.trim()) return text;
+  if (!Array.isArray(blocks)) return '';
+  const parts = [];
+  for (const block of blocks) {
+    if (block?.type === 'image') {
+      const name = typeof block.attachment?.name === 'string' && block.attachment.name.trim();
+      parts.push(name ? `[Image: ${name}]` : '[Image]');
+    } else if (block?.type === 'file') {
+      const name = typeof block.attachment?.name === 'string' && block.attachment.name.trim();
+      parts.push(name ? `[File: ${name}]` : '[File]');
+    }
+  }
+  return parts.join('\n');
+}
 
 function boundText(text) {
   if (bytes(text) <= HISTORY_ROW_BYTES) return text;
@@ -180,7 +199,72 @@ export function localSubmissions(session, turnStart, matchesBackground = () => f
       || isPluginReminder(event.data) || isNativeDelivery(event.data) || isNativeJobNotice(event.data) || matchesBackground(event.data)) ? [event.data] : []);
 }
 
-function collectHistory(session, before, afterTurn, throughStep) {
+export function carriedLocalSubmissions(session, { start, step, turn, steps, throughTurn = 0, throughStep, excludeIds } = {}) {
+  const result = { inputs: [], steps: new Set() };
+  if (!steps?.size || !Number.isSafeInteger(start) || !Number.isSafeInteger(step) || step <= start) return result;
+  const minStep = throughTurn === turn && Number.isSafeInteger(throughStep) ? throughStep : -1;
+  const candidates = new Set();
+  for (const seq of steps) {
+    if (Number.isSafeInteger(seq) && seq >= start && seq < step && seq > minStep) candidates.add(seq);
+  }
+  if (!candidates.size) return result;
+  const inherited = session.inheritedEventCount ?? 0;
+  if (start < inherited) return result;
+  const events = session.snapshotEvents(start);
+  const turnStart = events.find(event => event.seq === start);
+  if (!turnStart || turnStart.type !== 'turn/start' || turnStart.data?.turn !== turn) return result;
+  const stepByNumber = new Map();
+  const endedSteps = new Set();
+  const byStep = new Map();
+  let activeStep;
+  let answeredAtStep = -1;
+  for (const event of events) {
+    if (event.seq < start) continue;
+    if (event.seq >= step) break;
+    const { type, data } = event;
+    if (type === 'turn/end' && data?.turn === turn) return result;
+    if (type === 'step/start') {
+      if (data?.turn !== undefined && data.turn !== turn) { activeStep = undefined; continue; }
+      activeStep = event.seq;
+      if (Number.isSafeInteger(data?.step)) stepByNumber.set(data.step, event.seq);
+    } else if (type === 'step/end') {
+      if (data?.turn === turn) {
+        const started = Number.isSafeInteger(data?.step) ? stepByNumber.get(data.step) : activeStep;
+        if (started !== undefined) endedSteps.add(started);
+        if (started === activeStep) activeStep = undefined;
+      }
+    } else if (type === 'user/message' && event.surfaceOp === 'append' && activeStep !== undefined && candidates.has(activeStep)) {
+      if (isCarryableSubmission(data)) {
+        let rows = byStep.get(activeStep);
+        if (!rows) byStep.set(activeStep, rows = []);
+        rows.push({ seq: event.seq, message: data });
+      }
+    } else if (type === 'assistant/message' && event.surfaceOp === 'append' && !data?.interrupted && data?.turn === turn) {
+      if (blocksText(data.message?.content).trim()) {
+        answeredAtStep = Math.max(answeredAtStep, activeStep ?? event.seq);
+      }
+    }
+  }
+  const seen = new Set(excludeIds);
+  const ordered = [];
+  for (const [stepSeq, rows] of byStep) {
+    if (!endedSteps.has(stepSeq) || stepSeq < answeredAtStep) continue;
+    let used = false;
+    for (const row of rows) {
+      const msgId = typeof row.message.id === 'string' ? row.message.id : undefined;
+      if (msgId && seen.has(msgId)) continue;
+      if (msgId) seen.add(msgId);
+      ordered.push(row);
+      used = true;
+    }
+    if (used) result.steps.add(stepSeq);
+  }
+  ordered.sort((a, b) => a.seq - b.seq);
+  result.inputs = ordered.map(row => row.message);
+  return result;
+}
+
+function collectHistory(session, before, afterTurn, throughStep, excludeSteps) {
   const finished = [];
   let current;
   let afterTurnEndSeq = -1;
@@ -202,7 +286,7 @@ function collectHistory(session, before, afterTurn, throughStep) {
       }
       continue;
     }
-    if (type === 'turn/start') current = { turn: data.turn, rows: [], hasUser: false };
+    if (type === 'turn/start') current = { turn: data.turn, rows: [], hasUser: false, endedSteps: new Set(), stepNumbers: new Map() };
     else if (type === 'turn/end') {
       if (data.turn <= afterTurn) afterTurnEndSeq = Math.max(afterTurnEndSeq, event.seq);
       if (current && data.turn === current.turn && ['completed', 'max-tokens'].includes(data.reason?.kind) && current.hasUser) {
@@ -218,11 +302,19 @@ function collectHistory(session, before, afterTurn, throughStep) {
       }
       if (current && data.turn === current.turn) current = undefined;
     } else if (current && type === 'step/start') {
-      current.step = event.seq;
+      if (data?.turn === undefined || data.turn === current.turn) {
+        current.step = event.seq;
+        if (Number.isSafeInteger(data?.step)) current.stepNumbers.set(data.step, event.seq);
+      }
+    } else if (current && type === 'step/end') {
+      if (data?.turn === current.turn) {
+        const started = Number.isSafeInteger(data?.step) ? current.stepNumbers.get(data.step) : current.step;
+        if (started !== undefined) current.endedSteps.add(started);
+      }
     } else if (current && event.surfaceOp === 'append') {
-      if (type === 'user/message' && (isUser(data) || isNativeDelivery(data))) {
+      if (type === 'user/message' && (isUser(data) || isNativeDelivery(data) && owner(data))) {
         current.hasUser = true;
-        const text = blocksText(data.content);
+        const text = isUser(data) ? historyUserText(data.content) : blocksText(data.content);
         if (text.trim()) current.rows.push({ seq: event.seq, step: current.step, role: isUser(data) ? 'user' : data.source.kind, text });
       }
       if (type === 'user/message') {
@@ -239,30 +331,43 @@ function collectHistory(session, before, afterTurn, throughStep) {
       if (type === 'user/message' && isBackgroundNotice(data)) current.background = true;
       if (type === 'assistant/message' && !data.interrupted && data.turn === current.turn) {
         const agy = data.message?.source?.provider === 'antigravity';
-        // Keep automation only after AGY answered. For a plugin reminder,
-        // only the answer to its own step counts, not a later unrelated reply.
-        if (agy && current.automation?.length) {
-          const answered = current.automation.splice(0).filter(row => row.role !== 'plugin-reminder' || row.step === current.step);
-          if (answered.length) {
-            current.rows.push(...answered);
-            current.rows.sort((a, b) => a.seq - b.seq);
-            current.hasUser = true;
-          }
-        }
-        if (agy && current.background) current.hasUser = true;
         const agyBlocks = agy ? cleanReplayPrefix(data.message.content, data.stream, current.turn, previousAgyBlocks) : undefined;
         const text = agy ? agyBlocks.map(block => block.text).join('\n') : blocksText(data.message?.content);
-        if (text.trim()) current.rows.push({ seq: event.seq, step: current.step, role: 'assistant', text, agyBlocks });
+        if (text.trim()) {
+          // Keep automation only after AGY answered that same step with non-empty text.
+          if (agy && current.automation?.length) {
+            const answered = [], remaining = [];
+            for (const row of current.automation) {
+              if (row.step === current.step) answered.push(row);
+              else remaining.push(row);
+            }
+            current.automation = remaining;
+            if (answered.length) {
+              current.rows.push(...answered);
+              current.rows.sort((a, b) => a.seq - b.seq);
+              current.hasUser = true;
+            }
+          }
+          if (agy && current.background) current.hasUser = true;
+          current.rows.push({ seq: event.seq, step: current.step, role: 'assistant', text, agyBlocks });
+        }
       }
     }
   }
 
-  // A native relay can arrive as the next step of a still-open turn. Only
-  // include steps with a committed assistant result, not a failed partial step.
+  // A native relay or steer can arrive as the next step of a still-open turn.
+  // Keep completed steps, plus committed user/native-delivery rows from ended
+  // prior steps that were not already merged into the current prompt.
   if (current?.hasUser) {
     const completed = new Set(current.rows.filter(row => row.role === 'assistant').map(row => row.step));
-    const rows = current.rows.filter(row => completed.has(row.step)
-      && (Number.isSafeInteger(throughStep) ? row.step > throughStep : current.turn > afterTurn));
+    const excluded = excludeSteps instanceof Set ? excludeSteps : excludeSteps ? new Set(excludeSteps) : undefined;
+    const carryableRole = role => ['user', 'agent-message', 'subagent-settled'].includes(role);
+    const rows = current.rows.filter(row => {
+      if (excluded?.has(row.step) && carryableRole(row.role)) return false;
+      if (!(Number.isSafeInteger(throughStep) ? row.step > throughStep : current.turn > afterTurn)) return false;
+      if (completed.has(row.step)) return true;
+      return current.endedSteps.has(row.step) && carryableRole(row.role);
+    });
     if (rows.length) finished.push({ turn: current.turn, rows });
   }
   const compactionRelevant = latestCompaction && (afterTurn === 0 || latestCompaction.seq > afterTurnEndSeq);
@@ -326,17 +431,17 @@ function formatArchiveMarkdown({ finished, latestCompaction }) {
 }
 
 /** Only committed visible dialogue and compaction summaries, newest first when selecting what fits. */
-export function localHistory(session, before, afterTurn) {
-  return fitHistory(collectHistory(session, before, afterTurn), HANDOFF_TEXT_BYTES).handoff;
+export function localHistory(session, before, afterTurn, { throughStep, excludeSteps } = {}) {
+  return fitHistory(collectHistory(session, before, afterTurn, throughStep, excludeSteps), HANDOFF_TEXT_BYTES).handoff;
 }
 
 /** Keep the current ACP blocks untouched and spend only the remaining text budget on the handoff. */
-export async function prepareLocalHistory(session, before, afterTurn, { prompt = [], archivePath, onReadOnlyRef, signal, throughStep } = {}) {
+export async function prepareLocalHistory(session, before, afterTurn, { prompt = [], archivePath, onReadOnlyRef, signal, throughStep, excludeSteps } = {}) {
   signal?.throwIfAborted();
   // Allow for separators when agy joins text blocks and for its prompt wrapper.
   const promptBytes = prompt.reduce((sum, block) => sum + (block.type === 'text' ? bytes(block.text) : 0) + 2, 0);
   const budget = HANDOFF_TEXT_BYTES - promptBytes - 256;
-  const collected = collectHistory(session, before, afterTurn, throughStep);
+  const collected = collectHistory(session, before, afterTurn, throughStep, excludeSteps);
   const inline = fitHistory(collected, budget);
   if (inline.truncated && archivePath) {
     let archive;

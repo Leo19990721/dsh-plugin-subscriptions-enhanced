@@ -44,7 +44,7 @@ async function deadline(work, ms, message) {
 const promptDeadline = work => deadline(work, 3_500, 'ACP cleanup waited for ordinary cancellation');
 const processCounts = () => processEvents.map(name => process.listenerCount(name));
 
-async function fixture(t, { ignoreCancel = false, closeTimeouts, ...extra } = {}) {
+async function fixture(t, { ignoreCancel = false, closeTimeouts, beforeOpen, ...extra } = {}) {
   const baseline = processCounts(), children = [], approvals = [], turns = new Map(), wire = [];
   const settings = { schedule: true, goal: true, reminders: true };
   const config = { allowScheduledTasks: { get: () => settings.schedule }, allowGoalContinuation: { get: () => settings.goal },
@@ -86,7 +86,7 @@ async function fixture(t, { ignoreCancel = false, closeTimeouts, ...extra } = {}
         };
         const request = client.request.bind(client);
         client.request = async (method, params, opts) => {
-          wire.push({ row, method });
+          wire.push({ row, method, params });
           const setup = method === 'session/new' || method === 'session/resume';
           if (setup) row.server = params.mcpServers[0];
           const result = await request(method, params, opts);
@@ -96,10 +96,17 @@ async function fixture(t, { ignoreCancel = false, closeTimeouts, ...extra } = {}
         return client;
       },
     });
-    apply(scope, { dataDir, mcp: ['*'], ...config }, () => ({ ...runtime, async dispose(...args) {
-      await runtime.dispose(...args);
-      disposed.resolve();
-    } }));
+    apply(scope, { dataDir, mcp: ['*'], ...config }, () => ({
+      ...runtime,
+      async open(signal, params) {
+        if (params?.id) await beforeOpen?.(signal, { generation, ...params });
+        return runtime.open(signal, params);
+      },
+      async dispose(...args) {
+        await runtime.dispose(...args);
+        disposed.resolve();
+      },
+    }));
     return disposed.promise;
   };
   let old, pluginScope, nextDisposal;
@@ -715,5 +722,53 @@ test('duplicate adapter startup rolls back root lineage observers', { timeout: 1
     await assert.rejects(next.await(), { code: 'DUPLICATE_ADAPTER' });
     assert.deepEqual(lineageEffects(), before);
   } finally { await next.dispose(); register(); }
+  assert.deepEqual(processCounts(), h.baseline);
+});
+
+test('HMR reload during pre-dispatch steer preserves owner.undispatched so generation 2 sends both messages', { timeout: 15_000 }, async t => {
+  const openBlocked = Promise.withResolvers(), steeredInOpen = Promise.withResolvers(), releaseOpen = Promise.withResolvers();
+  let blockedOnce = false;
+  const h = await fixture(t, {
+    async beforeOpen(signal, { generation }) {
+      if (generation === 1 && !blockedOnce) {
+        blockedOnce = true;
+        openBlocked.resolve();
+        await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }));
+        steeredInOpen.resolve();
+        await releaseOpen.promise;
+        signal.throwIfAborted();
+      }
+    },
+  });
+  const id = await h.create();
+  await get(h.select(id, model));
+  try {
+    await get(h.prompt(id, 'hold:hmr-undispatched-first'));
+    await openBlocked.promise;
+    await get(h.prompt(id, 'hmr-steer-second', { mode: 'steer' }));
+    await steeredInOpen.promise;
+    const next = await h.reload();
+    releaseOpen.resolve();
+    const sent = await promptDeadline(Promise.race([
+      h.ready('hmr-undispatched-first'),
+      h.idle(id).then(() => assert.fail(`idle before ready: end=${JSON.stringify(end(h.agent(id).session))} wire=${JSON.stringify(h.wire.map(w => [w.row.generation, w.method, w.params?.prompt]))}`)),
+    ]));
+    assert.equal(sent.generation, 2);
+    await sent.finish();
+    await promptDeadline(h.idle(id));
+    await promptDeadline(h.old);
+    assert.equal(end(h.agent(id).session).kind, 'completed');
+    const prompts = h.wire.filter(row => row.method === 'session/prompt');
+    assert.equal(prompts.length, 1);
+    assert.equal(prompts[0].row.generation, 2);
+    assert.deepEqual(prompts[0].params.prompt, [
+      { type: 'text', text: 'hold:hmr-undispatched-first' },
+      { type: 'text', text: 'hmr-steer-second' },
+    ]);
+    await next.dispose();
+    await promptDeadline(h.nextDisposal());
+  } finally {
+    releaseOpen.resolve();
+  }
   assert.deepEqual(processCounts(), h.baseline);
 });

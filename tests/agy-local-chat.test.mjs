@@ -30,7 +30,7 @@ const handoff = prompt => prompt.find(block => block.type === 'text' && block.te
 const end = (h, id) => h.events(id).findLast(e => e.type === 'turn/end')?.data.reason;
 
 async function fixture(t, options) {
-  const { bindings = new Map(), opened = [], catalogProbe, workspaceFingerprint, proxyFingerprint, recoveryFingerprint, archive, skillMirrorAccess, rawConfig, ...settings } = options;
+  const { bindings = new Map(), opened = [], catalogProbe, beforeOpen, workspaceFingerprint, proxyFingerprint, recoveryFingerprint, archive, skillMirrorAccess, rawConfig, ...settings } = options;
   let google;
   const h = await createTurnHost(t, { releasedReader: true, withCompaction: true, withRetry: true, desktopRequests: true,
     ...settings, async mountSubscription({ scope, makeSession, root }) {
@@ -39,9 +39,10 @@ async function fixture(t, options) {
       const runtime = {
         workspaceFingerprint, proxyFingerprint, recoveryFingerprint, mcpNamespace: namespaces.mcpNamespace,
         historyArchivePath: archive ? () => join(root, 'dsh-history-archive.md') : undefined,
-        async open(signal, { cwd, officialId, mode, persona, mcpServers, onPermission } = {}) {
-          opened.push({ officialId, mode, persona });
+        async open(signal, { cwd, officialId, mode, persona, mcpServers, onPermission, checkFileAccess } = {}) {
+          opened.push({ officialId, mode, persona, checkFileAccess });
           if (!mode) await catalogProbe?.();
+          else await beforeOpen?.(signal, { officialId, mode, persona, checkFileAccess });
           if (mode && !settings.localPermissions) assert.equal(mode, 'read-only');
           const session = makeSession({ signal, cwd, mcpServers, onPermission, captureHistory: false });
           try { await session.open(officialId); }
@@ -734,13 +735,193 @@ for (const mode of ['queue', 'steer', 'steer-without-ack']) {
     }
     await h.idle(id);
     assert.deepEqual(end(h, id), { kind: 'completed' });
-    assert.deepEqual(calls(h).map(({ params }) => params.prompt.at(-1).text), ['first native prompt', 'second native prompt']);
+    const [firstCall, secondCall] = calls(h).map(row => row.params);
+    assert.equal(calls(h).length, 2);
+    assert.deepEqual(firstCall.prompt, [{ type: 'text', text: 'first native prompt' }]);
+    assert.equal(secondCall.prompt[0].text, 'second native prompt');
+    if (mode === 'steer-without-ack') {
+      assert.equal(secondCall.prompt.length, 2);
+      const history = handoff(secondCall.prompt);
+      assert.equal(secondCall.prompt[1].text, history);
+      assert.match(history, /first native prompt/);
+      assert.doesNotMatch(history, /second native prompt/);
+    } else {
+      assert.deepEqual(secondCall.prompt, [{ type: 'text', text: 'second native prompt' }]);
+    }
     assert.equal(cancels, mode === 'queue' ? 0 : 1);
     assert.equal(h.events(id).filter(row => row.type === 'turn/start').length, mode === 'queue' ? 2 : 1);
     assert.equal(h.acpCalls.filter(row => row.method === 'session/resume').length, 0);
-    assert.equal(calls(h)[0].params.sessionId === calls(h)[1].params.sessionId, mode !== 'steer-without-ack');
+    assert.equal(firstCall.sessionId === secondCall.sessionId, mode !== 'steer-without-ack');
   });
 }
+
+test('pre-dispatch cold-start steer carries prior undispatched text message into one prompt without duplication', { timeout: 12_000 }, async t => {
+  const openEntered = Promise.withResolvers();
+  let chatOpens = 0;
+  const h = await fixture(t, {
+    async beforeOpen(signal) {
+      if (++chatOpens === 1) {
+        openEntered.resolve();
+        await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+      }
+    },
+  });
+  const id = await h.create();
+  ok(await h.select(id, selection));
+  ok(await h.prompt(id, '第一条冷启动消息'));
+  await openEntered.promise;
+  ok(await h.prompt(id, '第二条补发消息', { mode: 'steer' }));
+  await h.idle(id);
+  assert.deepEqual(end(h, id), { kind: 'completed' });
+  assert.equal(calls(h).length, 1);
+  assert.deepEqual(calls(h)[0].params.prompt, [
+    { type: 'text', text: '第一条冷启动消息' },
+    { type: 'text', text: '第二条补发消息' },
+  ]);
+  assert.equal(handoff(calls(h)[0].params.prompt), undefined);
+  assert.equal(h.events(id).filter(row => row.type === 'turn/start').length, 1);
+});
+
+test('pre-dispatch cold-start steer preserves pure image and restricted-mode file attachments with read-only grants', { timeout: 15_000 }, async t => {
+  const pngBytes = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGPQT2wGAAHWARTNq1LKAAAAAElFTkSuQmCC', 'base64');
+  const fileBytes = Buffer.from('carried attachment body\n', 'utf8');
+  const permissions = new Map();
+  let chatOpens = 0, gateOpen;
+  let carriedFilePath, checkAccess;
+  const opened = [];
+  const h = await fixture(t, {
+    opened,
+    localAttachments: true,
+    localPermissions: { mode: 'read-only', approval: 'never' },
+    apis: { onPermissionReply(rpcId, result) { permissions.get(rpcId)?.resolve(result); } },
+    async beforeOpen(signal, info) {
+      chatOpens++;
+      if (chatOpens === 1 || chatOpens === 3) {
+        gateOpen.resolve();
+        await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+      }
+      checkAccess = info.checkFileAccess;
+    },
+    async acpPrompt(turn) {
+      if (carriedFilePath) {
+        const ask = (rpcId, toolCall) => {
+          const wait = Promise.withResolvers();
+          permissions.set(rpcId, wait);
+          turn.ask(rpcId, toolCall);
+          return wait.promise;
+        };
+        const outside = join(h.root, 'outside.txt');
+        await writeFile(outside, 'secret');
+        assert.equal(await checkAccess([carriedFilePath], true, t.signal), true);
+        assert.equal(await checkAccess([carriedFilePath], false, t.signal), false);
+        assert.equal(await checkAccess([outside], true, t.signal), false);
+        assert.deepEqual(await ask(901, { toolCallId: 'read-carried', kind: 'read', locations: [{ path: carriedFilePath }] }),
+          { outcome: { outcome: 'selected', optionId: 'allow' } });
+        assert.deepEqual(await ask(902, { toolCallId: 'edit-carried', kind: 'edit', locations: [{ path: carriedFilePath }] }),
+          { outcome: { outcome: 'selected', optionId: 'deny' } });
+        assert.deepEqual(await ask(903, { toolCallId: 'read-outside', kind: 'read', locations: [{ path: outside }] }),
+          { outcome: { outcome: 'selected', optionId: 'deny' } });
+      }
+      turn.update('多模态补发已收到');
+      turn.reply();
+    },
+  });
+  const id = await h.create();
+  ok(await h.select(id, selection));
+
+  // Case 1: pure image + text steer during cold start
+  gateOpen = Promise.withResolvers();
+  ok(await h.prompt(id, [{ type: 'image', mediaType: 'image/png', data: pngBytes.toString('base64') }]));
+  await gateOpen.promise;
+  ok(await h.prompt(id, '这张图怎么回事', { mode: 'steer' }));
+  await h.idle(id);
+  assert.deepEqual(end(h, id), { kind: 'completed' });
+  assert.equal(calls(h).length, 1);
+  assert.equal(calls(h)[0].params.prompt.length, 2);
+  assert.equal(calls(h)[0].params.prompt[0].type, 'image');
+  assert.equal(calls(h)[0].params.prompt[0].mimeType, 'image/png');
+  assert.equal(calls(h)[0].params.prompt[0].data, pngBytes.toString('base64'));
+  assert.deepEqual(calls(h)[0].params.prompt[1], { type: 'text', text: '这张图怎么回事' });
+
+  // Case 2: file attachment + text steer during cold start on a new session in read-only mode
+  const id2 = await h.create();
+  ok(await h.select(id2, selection));
+  const uploadedFile = ok(await h.uploadBinary(id2, { bytes: fileBytes, name: 'report.txt' }));
+  carriedFilePath = h.ctx.attachments.fileHostPath(uploadedFile.file);
+  gateOpen = Promise.withResolvers();
+  ok(await h.prompt(id2, [{ type: 'file', receiptId: uploadedFile.receiptId }]));
+  await gateOpen.promise;
+  ok(await h.prompt(id2, '请看这份附件', { mode: 'steer' }));
+  await h.idle(id2);
+  assert.deepEqual(end(h, id2), { kind: 'completed' });
+  assert.equal(calls(h).length, 2);
+  const filePrompt = calls(h)[1].params.prompt;
+  assert.equal(filePrompt[0].type, 'resource_link');
+  assert.equal(filePrompt[0].name, 'report.txt');
+  assert.match(filePrompt[1].text, /report\.txt/);
+  assert.deepEqual(filePrompt[2], { type: 'text', text: '请看这份附件' });
+  assert.equal(handoff(filePrompt), undefined);
+});
+
+test('chained three-step cold-start steer dispatches all three messages in order without duplication', { timeout: 12_000 }, async t => {
+  const gates = [Promise.withResolvers(), Promise.withResolvers()];
+  let chatOpens = 0;
+  const h = await fixture(t, {
+    async beforeOpen(signal) {
+      const n = ++chatOpens;
+      if (n <= 2) {
+        gates[n - 1].resolve();
+        await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+      }
+    },
+  });
+  const id = await h.create();
+  ok(await h.select(id, selection));
+  ok(await h.prompt(id, '连发一'));
+  await gates[0].promise;
+  ok(await h.prompt(id, '连发二', { mode: 'steer' }));
+  await gates[1].promise;
+  ok(await h.prompt(id, '连发三', { mode: 'steer' }));
+  await h.idle(id);
+  assert.deepEqual(end(h, id), { kind: 'completed' });
+  assert.equal(calls(h).length, 1);
+  assert.deepEqual(calls(h)[0].params.prompt, [
+    { type: 'text', text: '连发一' },
+    { type: 'text', text: '连发二' },
+    { type: 'text', text: '连发三' },
+  ]);
+  assert.equal(handoff(calls(h)[0].params.prompt), undefined);
+});
+
+test('Stop cancellation clears undispatched steer state so it never leaks into the next turn', { timeout: 12_000 }, async t => {
+  const gates = [Promise.withResolvers(), Promise.withResolvers()];
+  let chatOpens = 0;
+  const h = await fixture(t, {
+    async beforeOpen(signal) {
+      const n = ++chatOpens;
+      if (n <= 2) {
+        gates[n - 1].resolve();
+        await new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true }));
+      }
+    },
+  });
+  const id = await h.create();
+  ok(await h.select(id, selection));
+  ok(await h.prompt(id, '已取消轮次的消息一'));
+  await gates[0].promise;
+  ok(await h.prompt(id, '已取消轮次的消息二', { mode: 'steer' }));
+  await gates[1].promise;
+  ok(await h.cancel(id));
+  await h.idle(id);
+  assert.equal(end(h, id).kind, 'aborted');
+  assert.equal(calls(h).length, 0);
+
+  ok(await h.prompt(id, '全新下一轮消息'));
+  await h.idle(id);
+  assert.deepEqual(end(h, id), { kind: 'completed' });
+  assert.equal(calls(h).length, 1);
+  assert.deepEqual(calls(h)[0].params.prompt, [{ type: 'text', text: '全新下一轮消息' }]);
+});
 
 test('stock DSH chat switches to Gemini and streams two turns in the same ACP conversation', { timeout: 25_000 }, async t => {
   let first;
