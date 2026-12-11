@@ -32,7 +32,7 @@
 
 打开 **设置 → 模型**，在「添加模型提供商」下方找到「订阅账号」。已连接的服务直接显示，点「管理」可以看账号和额度。要连接新服务，打开「添加订阅账号」，选择 Codex、Claude、Grok 或 GitHub Copilot，再点「登录」。最后一个账号退出后，服务回到「添加订阅账号」。代理和额度显示保留在「订阅选项」里。
 
-增强包沿用这些订阅的账号存储、模型 ID、额度查询和请求实现。同一个 DSH 主目录下的账号无需迁移，不需要单独安装 Codex CLI 或填写 API Key。自 `0.4.34` 起，Codex、Grok、Copilot 的出站图片限流对齐 Claude 单图缩放及 base64 预算卸载机制，Copilot 同步递归检测 `tool-result` 嵌套图片头。模型、思考强度、普通会话和子代理保持 DSH 原生路径。既有账户池保留原归属；升级只移除退役服务的成员，旧 Antigravity 所属的池停用。额度面板沿用当前 DSH 的定位和点外关闭行为。
+增强包沿用这些订阅的账号存储、模型 ID、额度查询和请求实现。同一个 DSH 主目录下的账号无需迁移，不需要单独安装 Codex CLI 或填写 API Key。自 `0.4.34` 起，Codex、Grok、Copilot 的出站图片限流对齐 Claude 单图缩放及 base64 预算卸载机制，Copilot 同步递归检测 `tool-result` 嵌套图片头。自 `0.4.36` 起，npm CLI 版本号缓存缩短为 1 小时并在每小时后台目录刷新前主动失效重拉（Codex 离线兜底版本抬升至 `0.177.3`）；`provider-settings.json` 同步支持 `hiddenModels` 黑名单字段，可隐藏指定旧模型而不锁死新发布模型的自动展示，继续兼容既有 `visibleModels` 配置。模型、思考强度、普通会话和子代理保持 DSH 原生路径。既有账户池保留原归属；升级只移除退役服务的成员，旧 Antigravity 所属的池停用。额度面板沿用当前 DSH 的定位和点外关闭行为。
 
 模型可以调用 `subscription_quota_status` 读取本机已经缓存的额度（可按 `provider` 过滤），再配合 `list_subagent_models` 选择路线。自 `0.4.34` 起返回结果包含 `health`、`unavailableReason`、`exhaustedGroups`、`cooldownUntil` 等健康状态字段，反映账户池冷却、窗口耗尽、无公开路由及 Antigravity 可用性。它不触发请求、不后台轮询，也不返回账号标识、账户余额或上游错误。数据过期标记 `stale`；未查过标记 `unavailable`，可从订阅管理页刷新；GitHub Copilot 暂无数值额度，标记 `unsupported`。
 

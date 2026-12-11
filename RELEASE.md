@@ -1,5 +1,15 @@
 # Subscriptions Enhanced
 
+## 0.4.36
+
+- 缩短 CLI 版本号缓存周期并联动目录刷新：
+  - 将 `NpmCliVersionCache` 成功缓存 TTL 从 6 小时调整为 1 小时，减少新发布模型因旧客户端版本号门控而延迟出现的情况。
+  - 每小时后台目录刷新前主动失效 `codexVersion` 和 `claudeVersion` 缓存，自动拉取最新稳定版 npm CLI 版本号。
+  - 将 Codex 离线保底版本号 `CODEX_CLIENT_VERSION` 抬升至 `0.177.3`（仅在 npm 不可达时兜底，线上仍优先动态使用最新稳定版）。
+- `provider-settings.json` 新增 `hiddenModels` 黑名单字段：
+  - 支持在配置中按模型 ID 列表隐藏指定旧模型（自动去重并校验非空字符串数组），未列入黑名单的新发布模型默认自动展示。
+  - 同时保留既有 `visibleModels` 白名单兼容逻辑；两者并存时优先执行 `hiddenModels` 隐藏规则。
+
 ## 0.4.35
 
 - 定向放行官方内置生图子代理 `image-generator`：

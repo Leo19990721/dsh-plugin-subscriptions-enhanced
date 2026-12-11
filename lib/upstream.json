@@ -7,6 +7,7 @@
     "Remove legacy Antigravity transport and sign-in",
     "Route the Google subscription to local official ACP",
     "Codex ultrafast service_tier and /speed command",
+    "Hourly CLI version cache invalidation, updated Codex fallback floor, and hiddenModels blacklist",
     "Native subagent MCP tools for Gemini",
     "Host-only writing policy for ordinary DSH models",
     "DSH quota badge positioning compatibility",
