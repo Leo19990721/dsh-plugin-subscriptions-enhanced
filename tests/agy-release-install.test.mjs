@@ -3,6 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { cp, mkdir, readFile, realpath, stat, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import net from 'node:net';
+import { zstdDecompressSync } from 'node:zlib';
 import { dirname, isAbsolute, join, relative, sep } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -120,17 +121,18 @@ function denyExternalIo(t) {
   const deny = () => { blocked++; throw new Error('External I/O is forbidden in the release fixture'); };
   t.mock.method(net.Socket.prototype, 'connect', deny);
   t.mock.method(net.Server.prototype, 'listen', deny);
-  let codexCalls = 0;
+  const encodings = [];
   t.mock.method(globalThis, 'fetch', async (input, init) => {
     if (String(input) !== 'https://chatgpt.com/backend-api/codex/responses') return deny();
     assert.equal(init.method, 'POST');
     assert.ok(new Headers(init.headers).get('authorization') === `Bearer ${fakeToken}`);
     assert.equal(new Headers(init.headers).get('chatgpt-account-id'), account);
-    const body = JSON.parse(init.body);
+    const encoding = new Headers(init.headers).get('content-encoding');
+    const body = JSON.parse(encoding === 'zstd' ? zstdDecompressSync(init.body) : init.body);
     assert.equal(body.model, model);
     assert.equal(body.instructions, 'Synthetic release smoke');
     assert.equal(body.stream, true);
-    codexCalls++;
+    encodings.push(encoding);
     const events = [
       { type: 'response.output_text.delta', item_id: 'synthetic-message', delta: 'Synthetic subscription reply' },
       { type: 'response.completed' },
@@ -139,7 +141,7 @@ function denyExternalIo(t) {
       headers: { 'content-type': 'text/event-stream' },
     });
   });
-  return { blocked: () => blocked, codexCalls: () => codexCalls };
+  return { blocked: () => blocked, codexCalls: () => encodings.length, encodings };
 }
 
 // Run in its own signed Desktop Electron Node process, without the project's
@@ -243,6 +245,7 @@ test('the release archive preserves stock Client behavior and restores the upstr
     assert.deepEqual(result.filter(chunk => chunk.type === 'text-delta').map(chunk => chunk.text), ['Synthetic subscription reply']);
     assert.deepEqual(result.at(-1)?.reason, { kind: 'stop' });
     assert.equal(io.codexCalls(), before + 1);
+    assert.equal(io.encodings.at(-1), f.active(f.entry(NEW_ID)) ? 'zstd' : null);
   }
 
   async function assertRestored({ stream = true } = {}) {

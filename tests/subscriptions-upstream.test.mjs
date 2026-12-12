@@ -2,6 +2,10 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { zstdDecompressSync } from 'node:zlib';
+import { fetch as fetchHttp } from 'undici';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Context, Service } from '@deepseek-ai/cordis';
@@ -72,7 +76,8 @@ test('bundled GPT keeps the original account, RPC and native LLM stream', async 
           assert.equal(JSON.parse(init.body).refresh_token, 'fixture-refresh');
           return Response.json({ access_token: 'fixture-renewed', expires_in: 3600 });
         case '/backend-api/codex/responses': {
-          const request = JSON.parse(init.body);
+          assert.equal(init.headers['content-encoding'], 'zstd');
+          const request = JSON.parse(zstdDecompressSync(init.body));
           assert.equal(init.headers.authorization, 'Bearer fixture-renewed');
           assert.equal(init.headers['chatgpt-account-id'], account);
           assert.equal(request.model, model);
@@ -191,6 +196,90 @@ test('bundled GPT keeps the original account, RPC and native LLM stream', async 
     await rm(home, { recursive: true, force: true });
   }
   assert.equal(routes.size, 0);
+});
+
+test('Codex reuses a finished HTTP stream across sessions and preserves the full request', { timeout: 10_000 }, async t => {
+  const home = await mkdtemp(join(tmpdir(), 'codex-transport-'));
+  const previous = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  const ctx = new Context();
+  const requests = [];
+  const delta = 'data: {"type":"response.output_text.delta","delta":"ok"}\n\n';
+  const completed = 'data: {"type":"response.completed","response":{"usage":{"input_tokens":5,"output_tokens":1}}}\n\n';
+  let mode = 'normal';
+  const server = createServer(async (req, res) => {
+    const body = Buffer.concat(await Array.fromAsync(req));
+    requests.push({ socket: req.socket, encoding: req.headers['content-encoding'], type: req.headers['content-type'], body });
+    res.setHeader('content-type', 'text/event-stream');
+    res.write(delta);
+    if (mode === 'truncated') return res.end();
+    if (mode === 'stop') return;
+    res.write(completed);
+    if (mode === 'stalled') return;
+    // The last HTTP chunk may arrive after the last logical event.
+    setTimeout(() => res.end('data: [DONE]\n\n'), 40);
+  });
+  t.after(async () => {
+    server.close();
+    server.closeAllConnections();
+    await ctx.fiber.dispose();
+    if (previous === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previous;
+    await rm(home, { recursive: true, force: true });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.mock.method(globalThis, 'fetch', (url, init) => {
+    assert.equal(url, 'https://chatgpt.com/backend-api/codex/responses');
+    return fetchHttp(`http://127.0.0.1:${server.address().port}/responses`, init);
+  });
+  const auth = join(home, 'plugins', 'subscriptions', 'auth.json');
+  await mkdir(dirname(auth), { recursive: true });
+  await writeFile(auth, JSON.stringify({ codex: { default: 'test', accounts: { test: {
+    accountId: 'test', accessToken: 'fixture', refreshToken: 'fixture', expiresAt: Date.now() + 3600000,
+  } } } }));
+  await ctx.plugin(LlmRuntime).await();
+  const models = ['gpt-a', 'gpt-b'];
+  await ctx.plugin(await import('../lib/index.js'), {
+    providers: ['codex'], models: { codex: models.map(id => ({ id, inputModalities: ['text'] })) },
+    codexClientVersion: '0.177.3', pool: { enabled: false }, remoteQuotaPort: 0,
+  }).await();
+  const text = '长对话 🗂️'.repeat(8192);
+  const ask = (n, signal) => ctx.llm.stream({ provider: 'codex', model: models[n], sessionId: `session-${n}`, signal,
+    messages: [{ role: 'user', content: [{ type: 'text', text }] }],
+  });
+  for (const n of [0, 1]) {
+    const chunks = await Array.fromAsync(ask(n));
+    assert.deepEqual(chunks.filter(c => c.type === 'text-delta').map(c => c.text), ['ok']);
+    assert.deepEqual(chunks.slice(-2).map(c => c.type), ['usage', 'finish']);
+    assert.equal(chunks.at(-1).reason.kind, 'stop');
+    await new Promise(resolve => setImmediate(resolve)); // undici marks the socket idle on the next tick
+  }
+  assert.ok(requests[0].socket === requests[1].socket, 'the follow-up should reuse the same HTTP/1.1 connection');
+  for (const [i, { encoding, type, body }] of requests.entries()) {
+    assert.equal(encoding, 'zstd');
+    assert.equal(type, 'application/json');
+    assert.ok(body.length < Buffer.byteLength(text));
+    const decoded = JSON.parse(zstdDecompressSync(body));
+    assert.equal(decoded.model, models[i]);
+    assert.equal(decoded.prompt_cache_key, `session-${i}`);
+    assert.equal(decoded.input.at(-1).content[0].text, text);
+  }
+  mode = 'truncated';
+  assert.equal((await Array.fromAsync(ask(0))).at(-1).reason.failure.code, 'STREAM_CLOSED');
+  mode = 'stop';
+  const abort = new AbortController();
+  const interrupted = [];
+  for await (const chunk of ask(0, abort.signal)) {
+    interrupted.push(chunk);
+    if (chunk.type === 'text-delta') abort.abort();
+  }
+  assert.equal(interrupted.at(-1).reason.kind, 'aborted');
+  mode = 'stalled';
+  assert.equal((await Array.fromAsync(ask(1))).at(-1).reason.kind, 'stop');
+  mode = 'normal';
+  assert.equal((await Array.fromAsync(ask(0))).at(-1).reason.kind, 'stop');
+  assert.equal(requests.length, 6, 'no replay after a terminal response');
 });
 
 test('built codex adapter downscales oversized outbound images and triggers IMAGE_OFFLOAD_REQUIRED over budget', async (t) => {

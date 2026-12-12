@@ -3,6 +3,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
+import { zstdDecompressSync } from 'node:zlib';
 import { Context, Service } from '@deepseek-ai/cordis';
 import LlmRuntime from '@deepseek-ai/dsh-llm';
 import { apply as applyAgyPlugin } from '../lib/agy-local-plugin.js';
@@ -92,7 +93,8 @@ test('Upgrade 3 (installed): built Host discovers Codex ultrafast, sends service
         });
       }
       if (path === '/backend-api/codex/responses') {
-        sentBodies.push(JSON.parse(init.body));
+        assert.equal(init.headers['content-encoding'], 'zstd');
+        sentBodies.push(JSON.parse(zstdDecompressSync(init.body)));
         const events = [
           { type: 'response.output_text.delta', item_id: 'msg-1', delta: 'Ultrafast OK' },
           { type: 'response.completed' },
