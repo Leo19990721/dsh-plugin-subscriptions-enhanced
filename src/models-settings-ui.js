@@ -320,11 +320,14 @@ export function registerEnhancedModelsSettings(ctx, connection, t, component, qu
   const agyT = ctx.locale?.bind ? ctx.locale.bind('subscriptions-enhanced-gemini') : void 0;
   ctx.on('connection/reset', loginState.clear);
   ctx.effect(() => loginState.clear, 'subscriptions-enhanced: pending authorization cleanup');
+  const subscribeModelCatalog = (provider, notify) => ctx.get('remote')?.$on?.('llm/models-updated', changed => {
+    if (changed === provider) notify();
+  });
   return ctx.slots.inject('settings.models.footer', () => ctx.slots.register({
     name: 'settings.models.footer',
     id: 'subscriptions-enhanced-accounts',
     order: 10,
-    inject: () => ({ rpc: connection.rpc, remote: ctx.get('remote'), t, ...(agyT ? { agyT } : {}), loginState, quotaState }),
+    inject: () => ({ rpc: connection.rpc, remote: ctx.get('remote'), t, ...(agyT ? { agyT } : {}), loginState, quotaState, subscribeModelCatalog }),
   }, component));
 }
 
@@ -401,6 +404,130 @@ export function createEnhancedLoginState(ttlMs = 15 * 60_000) {
   };
 }
 
+// An invalidation is a hint to re-read, not a reason to force discovery or
+// replace an in-progress edit. Keep a single read and a single trailing hint.
+export function createEnhancedModelCatalogReader({ read, apply, setBusy, setError, isSaving }) {
+  let disposed = false;
+  let dirty = false;
+  let running = false;
+  let queued = false;
+  let invalidated = false;
+  let interactive;
+  let foreground = false;
+  let readGeneration = 0;
+  let shownError;
+  const ready = () => !disposed && !dirty && !isSaving();
+  function schedule() {
+    if (queued || running || !ready() || (interactive === undefined && !invalidated)) return;
+    queued = true;
+    queueMicrotask(() => {
+      queued = false;
+      if (!ready() || (interactive === undefined && !invalidated)) return;
+      void run();
+    });
+  }
+  async function run() {
+    const requested = interactive;
+    const direct = requested !== undefined;
+    const generation = readGeneration;
+    interactive = undefined;
+    invalidated = false;
+    running = true;
+    foreground = direct;
+    if (direct) {
+      shownError = undefined;
+      setError('');
+    }
+    try {
+      const data = await read(requested === true);
+      if (generation !== readGeneration || !ready() || interactive !== undefined) return;
+      apply(data);
+      if (shownError === 'initial') {
+        shownError = undefined;
+        setError('');
+      }
+    } catch (error) {
+      // Pushed reads can return cached models. Only an explicit refresh may
+      // dismiss an explicit refresh failure; silent reads don't add errors.
+      if (direct && generation === readGeneration && ready() && interactive === undefined) {
+        shownError = requested ? 'manual' : 'initial';
+        setError(error instanceof Error ? error.message : String(error));
+      }
+    } finally {
+      running = foreground = false;
+      if (!disposed && direct && interactive === undefined) setBusy(false);
+      schedule();
+    }
+  }
+  function discardPending() {
+    readGeneration++;
+    invalidated = false;
+  }
+  return {
+    load(force = false) {
+      if (!ready() || foreground || interactive !== undefined) return;
+      interactive = force;
+      setBusy(true);
+      schedule();
+    },
+    notify() {
+      if (!ready()) return;
+      invalidated = true;
+      schedule();
+    },
+    markDirty() { dirty = true; discardPending(); },
+    pauseForSave: discardPending,
+    dispose() { disposed = true; discardPending(); },
+  };
+}
+
+// ProviderSettingsStore gives exclusions priority even when an older settings
+// document carries both lists. Only an absent allowlist follows discovery.
+export function enhancedModelIsVisible({ visibleModels, hiddenModels }, id) {
+  return !hiddenModels?.includes(id) && (visibleModels === undefined || visibleModels.includes(id));
+}
+
+export function enhancedSavedModelIds(...snapshots) {
+  return [...new Set(snapshots.flatMap(({ visibleModels, hiddenModels, modelDisplayNames, subagentSpeeds }) => [
+    ...visibleModels ?? [], ...hiddenModels ?? [], ...Object.keys(modelDisplayNames ?? {}), ...Object.keys(subagentSpeeds ?? {}),
+  ]))];
+}
+
+function updateEnhancedModelExclusions(draft, hidden) {
+  const { hiddenModels: _previous, ...rest } = draft;
+  return hidden.size ? { ...rest, hiddenModels: [...hidden] } : rest;
+}
+
+export function editEnhancedModelVisibility(draft, id, checked) {
+  if (draft.visibleModels === undefined) return setEnhancedModelSelection(draft, [id], checked);
+  if (checked) return setEnhancedModelSelection(draft, [id], true);
+  return { ...draft, visibleModels: draft.visibleModels.filter(model => model !== id) };
+}
+
+export function setEnhancedModelSelection(draft, discovered, checked) {
+  if (!checked && draft.visibleModels !== undefined) return { ...draft, visibleModels: [] };
+  const hidden = new Set(draft.hiddenModels);
+  for (const id of discovered) {
+    if (checked) hidden.delete(id);
+    else hidden.add(id);
+  }
+  const next = draft.visibleModels === undefined ? draft : {
+    ...draft, visibleModels: [...new Set([...draft.visibleModels, ...discovered])],
+  };
+  return updateEnhancedModelExclusions(next, hidden);
+}
+
+export function setEnhancedAutomaticModels(draft, automatic, known, saved) {
+  if (automatic === (draft.visibleModels === undefined)) return draft;
+  const ids = [...new Set([...known, ...saved])];
+  if (!automatic) return { ...draft, visibleModels: ids.filter(id => enhancedModelIsVisible(draft, id)) };
+  // Opting into future models must not also tick today's unchecked rows.
+  const hidden = new Set(draft.hiddenModels);
+  for (const id of ids) if (!enhancedModelIsVisible(draft, id)) hidden.add(id);
+  const { visibleModels: _manual, ...rest } = draft;
+  return updateEnhancedModelExclusions(rest, hidden);
+}
+
 const enhancedSettingsCopy = {
   en: {
     enhancedAccountsTitle: 'Subscription accounts',
@@ -418,6 +545,9 @@ const enhancedSettingsCopy = {
     enhancedLoginLabel: 'Log in to {name}',
     enhancedCancelLabel: 'Cancel {name} sign-in',
     enhancedAccountSettings: 'Account and models',
+    modelsAutomatic: 'Show new models automatically',
+    enhancedModelsSelectCurrent: 'Select all available models',
+    enhancedModelsClearCurrent: 'Clear available models',
     enhancedOpenAuthorization: 'Open authorization page',
     enhancedDeviceRestart: 'This page has no verification code for the current attempt. Cancel and start again to get a code.',
     enhancedStarting: 'Starting sign-in…',
@@ -440,6 +570,9 @@ const enhancedSettingsCopy = {
     enhancedLoginLabel: '登录 {name}',
     enhancedCancelLabel: '取消 {name} 登录',
     enhancedAccountSettings: '账号和模型设置',
+    modelsAutomatic: '自动显示新模型',
+    enhancedModelsSelectCurrent: '全选当前可用模型',
+    enhancedModelsClearCurrent: '清空当前可用模型',
     enhancedOpenAuthorization: '打开授权页面',
     enhancedDeviceRestart: '当前页面没有这次登录的验证码。请取消后重新登录以获取验证码。',
     enhancedStarting: '正在发起登录…',

@@ -1,5 +1,6 @@
 import { readFileSync, realpathSync } from 'node:fs';
 import { createServer } from 'node:http';
+import { listenLocalHttp } from './agy-local-http.js';
 import { randomUUID } from 'node:crypto';
 import { resolve } from 'node:path';
 
@@ -40,10 +41,7 @@ export async function openAgyFileHook({ readOnly, reason }, check) {
       if (!res.destroyed) res.writeHead(allowed && !signal.aborted ? 204 : 403).end();
     } catch { if (!res.destroyed) res.writeHead(403).end(); }
   });
-  await new Promise((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(0, '127.0.0.1', resolve);
-  });
+  await listenLocalHttp(server);
   server.unref();
   return {
     // Let the shell expand trusted child-only values, not paths interpolated into

@@ -1075,7 +1075,7 @@ for (const childModel of [ORDINARY_SELECTION, model]) test(`scheduled native del
     }
   }, async acpPrompt(turn) {
     try {
-      const input = turn.params.prompt[0].text;
+      const input = promptText(turn);
       if (input.includes('SCHEDULED_DELEGATE')) {
         const response = await invoke(turn, 'subagent', { name: 'worker', description: 'Run native child', prompt: 'CHILD_RECURSION_PROBE' });
         assert.match(response.result?.content[0]?.text, /started subagent worker/);

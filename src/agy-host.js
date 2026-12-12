@@ -87,7 +87,8 @@ export function mountAgyHost(ctx, { makeSession, verify = assertAgyNativeSupport
 
   async function availability() {
       if (!AGY_LOOPBACK.test(ctx.webServer.host ?? '') || ctx.connection.allowsRemoteAuthorities !== false) return 'local-only';
-    if (ctx.get('sessionProjectionCache', false) !== undefined || ctx.root?.get('sessionProjectionCache', false) !== undefined) return 'host-required';
+    if (ctx.get('sessionProjectionCache', false) !== undefined
+      || (ctx[Symbol.for('cordis.root')] ?? ctx.root)?.get('sessionProjectionCache', false) !== undefined) return 'host-required';
     if (unreaped) return 'cleanup-unconfirmed';
     if (!makeSession) return 'preview-only';
     try { await verify(ctx); }

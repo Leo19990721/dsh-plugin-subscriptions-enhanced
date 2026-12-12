@@ -27,6 +27,7 @@ const agyCopy = {
     quotaRemaining: '剩余 {percent}%',
     quotaToday: '今天 {time}',
     quotaReset: '{time} 重置',
+    quotaResetUnknown: '重置时间未知',
     quotaCredits: 'G1 积分余额',
     quotaFetched: '{time} 更新',
     quotaResetPassed: '重置时间已过，请刷新',
@@ -82,6 +83,7 @@ const agyCopy = {
     quotaRemaining: '{percent}% remaining',
     quotaToday: 'today at {time}',
     quotaReset: 'Resets {time}',
+    quotaResetUnknown: 'Reset time unknown',
     quotaCredits: 'G1 Credits balance',
     quotaFetched: 'Updated {time}',
     quotaResetPassed: 'Reset time passed; refresh to check',
@@ -512,14 +514,17 @@ function AgyQuotaWindows({ quota, t, today, dock = false }) {
           const cycle = kind === 'weekly' ? t(dock ? 'dockQuotaWeekly' : 'quotaWeekly') : kind === 'fiveHour' ? t('quotaFiveHour') : label;
           const color = remainingPercent <= 10 ? 'var(--dsw-alias-state-error-primary)'
             : remainingPercent <= 30 ? 'var(--dsw-alias-state-warn-label)' : 'var(--dsw-alias-state-success-primary)';
+          const resetTime = Date.parse(resetAt);
+          const resetLabel = !Number.isFinite(resetTime) ? t('quotaResetUnknown')
+            : resetTime <= today.getTime() ? t('quotaResetPassed')
+              : t('quotaReset', { time: agyQuotaTime(resetAt, today, t, true) });
           return h('div', { key: label + resetAt, className: 'dsh-agy-quota-window' },
             h('div', { className: 'dsh-agy-quota-line' },
               h('span', null, cycle),
               h('span', { className: 'dsh-agy-quota-summary' },
                 h('span', { className: 'dsh-agy-quota-percent', style: { color } }, dock ? t('quotaRemaining', { percent: remainingPercent }) : `${remainingPercent}%`),
                 h('span', { className: 'dsh-agy-quota-sep', 'aria-hidden': true }, '·'),
-                h('small', null, Date.parse(resetAt) <= today.getTime() ? t('quotaResetPassed')
-                  : t('quotaReset', { time: agyQuotaTime(resetAt, today, t, true) })))),
+                h('small', null, resetLabel))),
             h('div', { role: 'progressbar', 'aria-label': `${heading} · ${cycle}`, 'aria-valuenow': remainingPercent,
               'aria-valuetext': t('quotaRemaining', { percent: remainingPercent }),
               className: 'dsh-agy-quota-track' },

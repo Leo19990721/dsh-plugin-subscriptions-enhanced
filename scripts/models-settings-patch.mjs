@@ -55,6 +55,96 @@ export function patchModelsSettings(client, replaceOnce) {
 * constrained; registration depends on the slot through \`slots.inject()\`).`, 'Register the Models footer and the existing subscription chat tools.');
   replace('The Subscriptions settings page component.', 'The subscription accounts section inside the native Models page.');
 
+  // Provider visibility only. The similarly named per-account pool controls
+  // below retain their own allowlist and copy.
+  swapSection('/**\n* Row ids the editor can still show when discovery returned nothing:', '/**\n* Why the provider has no models', () => '');
+  replace('const missing = savedModelIds(draft.visibleModels, draft.modelDisplayNames, draft.subagentSpeeds).filter((id) => !known.has(id)).map((id) => ({',
+    'const savedIds = enhancedSavedModelIds(draft, catalog?.settings ?? {});\n\tconst missing = savedIds.filter((id) => !known.has(id)).map((id) => ({');
+  replace('const selected = new Set(draft.visibleModels ?? allModels.map((model) => model.id));',
+    'const automatic = draft.visibleModels === void 0;');
+  replace(`checked: draft.visibleModels === void 0,
+								onChange: (event) => {
+									const next = { ...draft };
+									if (event.target.checked) delete next.visibleModels;
+									else next.visibleModels = allModels.map((model) => model.id);
+									edit(next);
+								}`, `checked: automatic,
+								onChange: (event) => edit(setEnhancedAutomaticModels(draft, event.target.checked, known, savedIds))`);
+  replace(`onClick: () => edit({
+										...draft,
+										visibleModels: allModels.map((model) => model.id)
+									}),
+									children: t("modelsSelectAll")`, `onClick: () => edit(setEnhancedModelSelection(draft, known, true)),
+									children: t("enhancedModelsSelectCurrent")`);
+  replace(`onClick: () => edit({
+										...draft,
+										visibleModels: []
+									}),
+									children: t("modelsSelectNone")`, `onClick: () => edit(setEnhancedModelSelection(draft, known, false)),
+									children: t(automatic ? "enhancedModelsClearCurrent" : "modelsSelectNone")`);
+  replace(`checked: selected.has(model.id),
+												onChange: (event) => {
+													const next = new Set(selected);
+													if (event.target.checked) next.add(model.id);
+													else next.delete(model.id);
+													edit({
+														...draft,
+														visibleModels: [...next]
+													});
+												}`, `checked: enhancedModelIsVisible(draft, model.id),
+												onChange: (event) => edit(editEnhancedModelVisibility(draft, model.id, event.target.checked))`);
+
+  // The editor rides the model-picker's provider-scoped Remote invalidation.
+  // Pass the existing submit lock so an in-flight read cannot replace a draft
+  // during Save (including before the disabled prop has rendered).
+  replace('function ProviderModelEditor$1({ provider, rpc, t, disabled = false, onDirtyChange }, ref)',
+    'function ProviderModelEditor$1({ provider, rpc, t, disabled = false, onDirtyChange, subscribeModelCatalog, saveLock }, ref)');
+  swapSection('\tconst generation = (0, react.useRef)(0);\n\t(0, react.useEffect)(() => () => {\n\t\tgeneration.current++;',
+    '\t(0, react.useImperativeHandle)(ref, () => ({ collect() {', () => `	const reader = react.useRef();
+	(0, react.useEffect)(() => {
+		onDirtyChange?.(dirty);
+	}, [dirty]);
+	(0, react.useEffect)(() => {
+		const current = createEnhancedModelCatalogReader({
+			read: force => callSubscriptionsAuth(rpc, "providerSettings", { provider, force }),
+			apply(data) {
+				setCatalog(data);
+				setDraft(data.settings);
+				setEfforts(Object.fromEntries(data.models.map(model => [model.id, model.configured ?? ""])));
+				setContexts(Object.fromEntries(Object.entries(data.settings.contextWindows ?? {}).map(([id, value]) => [id, String(value)])));
+				setDirty(false);
+			},
+			setBusy, setError,
+			isSaving: () => saveLock.current
+		});
+		reader.current = current;
+		const unsubscribe = subscribeModelCatalog?.(provider, current.notify);
+		current.load();
+		return () => {
+			current.dispose();
+			unsubscribe?.();
+			reader.current = void 0;
+		};
+	}, [provider, rpc, subscribeModelCatalog, saveLock]);
+	function markDirty() {
+		reader.current?.markDirty();
+		setDirty(true);
+	}
+	function edit(next) {
+		markDirty();
+		setDraft(next);
+	}
+`);
+  replace('\t(0, react.useImperativeHandle)(ref, () => ({ collect() {', '\t(0, react.useImperativeHandle)(ref, () => ({\n\t\tpauseForSave: () => reader.current?.pauseForSave(),\n\t\tcollect() {');
+  for (const indent of [13, 14].map(count => '\n' + '\t'.repeat(count))) {
+    replace(indent + 'setDirty(true);', indent + 'markDirty();');
+  }
+  replace('load(true);\n\t\t\t\t\t\t},\n\t\t\t\t\t\tchildren: t("usageRefresh")', 'reader.current?.load(true);\n\t\t\t\t\t\t},\n\t\t\t\t\t\tchildren: t("usageRefresh")');
+  replace('function ProviderAccountManager({ provider, name, rpc, t, onClose })', 'function ProviderAccountManager({ provider, name, rpc, t, onClose, subscribeModelCatalog })');
+  replace('\t\tsaveLock.current = true;\n\t\tsetSaving(true);', '\t\tsaveLock.current = true;\n\t\teditor.current?.pauseForSave();\n\t\tsetSaving(true);');
+  replace('\t\t\t\t\tonDirtyChange: setModelsDirty', '\t\t\t\t\tkey: provider,\n\t\t\t\t\tsubscribeModelCatalog,\n\t\t\t\t\tsaveLock,\n\t\t\t\t\tonDirtyChange: setModelsDirty');
+  replace('\t\t\t\tprovider: managedProvider.id,\n\t\t\t\tname: managedProvider.name,', '\t\t\t\tprovider: managedProvider.id,\n\t\t\t\tname: managedProvider.name,\n\t\t\t\tsubscribeModelCatalog: props.subscribeModelCatalog,');
+
   // The upstream host broadcasts adapter updates on auth/model changes; keep
   // this UI-only move separate from the native picker and global defaults.
   replace('const t = props.t ?? fallbackTranslate$4;', `const t = props.t ?? ((key, params) => {

@@ -442,14 +442,16 @@ test('remote Antigravity Claude uses the Google quota snapshot, not a Claude sub
   t.after(f.mount());
   assert.equal(f.latest().id, id);
   const snapshot = remoteFixture();
-  snapshot.antigravity.quota.windows.push({ group: 'Claude and GPT models', label: 'Weekly limit', remainingPercent: 37, resetAt: localTime(28, 15, 50) });
+  snapshot.antigravity.quota.windows.push({ group: 'Claude and GPT models', label: 'Weekly limit', remainingPercent: 100, resetAt: null });
   f.latest().resolve(snapshot, 'REMOTE-WORKSTATION');
   await nextTick();
   dockPill(render()).props.onClick();
   const dialog = dockDialog(render());
   assert.match(nodeText(dialog), /Session host: REMOTE-WORKSTATION/);
   assert.ok(nodes(dialog).some(row => row.props?.['aria-label'] === 'Claude / GPT models'
-    && nodes(row).some(child => child.props?.['aria-valuenow'] === 37)));
+    && nodes(row).some(child => child.props?.['aria-valuenow'] === 100)
+    && nodeText(row).includes('Reset time unknown')));
+  assert.doesNotMatch(nodeText(dialog), /NaN|Invalid Date/);
   dockRefresh(render()).props.onClick();
   assert.deepEqual({ ...f.latest().options }, { scope: 'antigravity' });
   assert.deepEqual(f.calls, []);
@@ -841,8 +843,10 @@ test('quota groups, cycle names, local time and threshold colors render in both 
     page().find(n => n.props?.id?.endsWith('-manage')).props.onClick();
     page(); // Commit the expanded card and its quota check.
     agyCalls(f)[1].resolve({ ok: true, value: { windows: [
-      { group: 'Claude and GPT models', label: 'Weekly Limit Remaining', remainingPercent: 30, resetAt: at(28, 23, 2) },
+      { group: 'Claude and GPT models', label: 'Weekly Limit Remaining', remainingPercent: 100, resetAt: null },
+      { group: 'Claude and GPT models', label: 'Five Hour Limit Remaining', remainingPercent: 100, resetAt: null },
       { group: 'Gemini Models', label: 'Five Hour Limit Remaining', remainingPercent: 55, resetAt: at(22, 16, 53) },
+      { group: 'Gemini Models', label: 'Weekly Limit Remaining', remainingPercent: 30, resetAt: at(28, 23, 2) },
       { group: 'Gemini 4 Argon', label: 'Gemini 4 Argon Weekly Limit', remainingPercent: 10, resetAt: at(22, 12, 0) },
     ], credits: { remaining: 0 }, fetchedAt: at(22, 13, 47) } });
     await nextTick();
@@ -850,9 +854,14 @@ test('quota groups, cycle names, local time and threshold colors render in both 
     assert.deepEqual(rendered.filter(n => n.props?.className === 'dsh-agy-quota-group').map(n => n.props['aria-label']),
       lang === 'zh' ? ['Gemini 模型', 'Claude / GPT 模型', 'Gemini 4 Argon'] : ['Gemini models', 'Claude / GPT models', 'Gemini 4 Argon']);
     assert.deepEqual(rendered.filter(n => n.props?.className === 'dsh-agy-quota-percent').map(n => [n.children[0], n.props.style.color]), [
-      ['55%', 'var(--dsw-alias-state-success-primary)'], ['30%', 'var(--dsw-alias-state-warn-label)'], ['10%', 'var(--dsw-alias-state-error-primary)'],
+      ['55%', 'var(--dsw-alias-state-success-primary)'], ['30%', 'var(--dsw-alias-state-warn-label)'],
+      ['100%', 'var(--dsw-alias-state-success-primary)'], ['100%', 'var(--dsw-alias-state-success-primary)'],
+      ['10%', 'var(--dsw-alias-state-error-primary)'],
     ]);
     const labels = rendered.flatMap(n => n.children.filter(child => typeof child === 'string'));
+    const unknown = lang === 'zh' ? '重置时间未知' : 'Reset time unknown';
+    assert.equal(labels.filter(label => label === unknown).length, 2);
+    assert.doesNotMatch(labels.join(' '), /NaN|Invalid Date/);
     for (const label of lang === 'zh'
       ? ['周额度', '5 小时额度', '今天 16:53 重置', '11/28 23:02 重置', '13:47 更新', 'G1 积分余额', '重置时间已过，请刷新']
       : ['Weekly quota', '5-hour quota', 'Resets today at 16:53', 'Resets 11/28 23:02', 'Updated 13:47', 'G1 Credits balance', 'Reset time passed; refresh to check']) {

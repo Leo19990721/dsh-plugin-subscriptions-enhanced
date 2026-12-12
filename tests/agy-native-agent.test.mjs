@@ -109,11 +109,14 @@ async function host(t, { workspaces = [] } = {}) {
   } });
   await mount(Loader);
   await mount(TypertRegistry);
+  const settingsTypes = SessionController.prototype.modelCatalog ? undefined : await import('@deepseek-ai/dsh-api-settings-controller/typert');
   const registrations = await mount({ inject: ['typert'], apply(scope) {
+    if (settingsTypes) scope.typert.register(settingsTypes.TYPERT);
     scope.typert.register(nativeTypes.TYPERT);
     scope.typert.register(presetTypes.TYPERT);
   } });
-  await mount(SessionStore);
+  await mount(SessionStore ?? (await import('@deepseek-ai/dsh-session-store')).SessionStore);
+  if (!SessionStore) await mount((await import('@deepseek-ai/dsh-session-data-persisted')).PersistedSessionDataService);
   await mount(SessionProjectionRegistry);
   await mount(AgentRegistry);
   await mount(AgentPresetRegistry, { default: 'fixture' });
@@ -121,7 +124,8 @@ async function host(t, { workspaces = [] } = {}) {
   await mount(SqliteSessionQueryEngine, { path: ':memory:', openAt: 'never' });
   await mount(RemoteAccessService);
   await mount(TypertGatewayService, {});
-  await mount(SessionController, { nativeOpen: false });
+  await mount(SessionController, settingsTypes ? {} : { nativeOpen: false });
+  if (settingsTypes) await mount((await import('@deepseek-ai/dsh-api-settings-controller')).ModelController);
   await mount({ inject: ['agentPresets'], async apply(scope) {
     const release = await scope.agentPresets.register({ id: 'fixture', plugins: [] });
     scope.effect(() => release);
@@ -465,7 +469,7 @@ function fakeAcpChild(handle) {
 }
 
 integration('mounted Gemini Host uses the browser witness and reopens via ACP list and load', async t => {
-  const [[{ AGY_API, mountAgyHost }, { AgySession }, { AgyAcpClient }], { HostConnectionService }] = await Promise.all([
+  const [[{ AGY_API, mountAgyHost }, { AgySession }, { AgyAcpClient }], { HostConnectionService, ConnectionAuthentication }] = await Promise.all([
     Promise.all([import('../src/agy-host.js'), import('../src/agy-session.js'), import('../src/agy-acp-client.js')]),
     import('@deepseek-ai/dsh-client-connection'),
   ]);
@@ -483,7 +487,9 @@ integration('mounted Gemini Host uses the browser witness and reopens via ACP li
   } });
   let anotherOwnerId;
   const caller = new WeakMap();
-  const carrier = await mount({ name: 'real Host Connection with synthetic admission', apply(scope) {
+  const auth = ConnectionAuthentication ? ['connection.authentication'] : [];
+  if (ConnectionAuthentication) await mount(ConnectionAuthentication);
+  const carrier = await mount({ name: 'real Host Connection with synthetic admission', inject: auth, apply(scope) {
     new HostConnectionService(scope, [], {
       isAuthenticated: request => caller.get(request) === 'browser',
       authenticateApi: request => caller.get(request) === 'other-owner' ? anotherOwnerId : undefined,
@@ -493,7 +499,16 @@ integration('mounted Gemini Host uses the browser witness and reopens via ACP li
   } });
   const connection = ctx.connection;
   const trustHeaders = { host: new URL(origin).host, origin, 'sec-fetch-site': 'same-origin', 'content-type': 'application/json' };
-  connection.authorizeConnect({ url: '/connect', headers: trustHeaders }, {});
+  if (ConnectionAuthentication) {
+    await mount({ inject: ['connection', ...auth], apply(scope) {
+      const other = scope.connection.createPeer({ principal: { kind: 'owner' }, interactions: 'none' });
+      anotherOwnerId = other.id;
+      scope.connection.authentication.register({ authenticate(request) {
+        if (caller.get(request) === 'browser') return scope.connection.browserPeer;
+        if (caller.get(request) === 'other-owner') return other;
+      } });
+    } });
+  } else connection.authorizeConnect({ url: '/connect', headers: trustHeaders }, {});
   assert.notEqual(anotherOwnerId, undefined);
   assert.notEqual(anotherOwnerId, connection.browserPeer.id);
   await gatewayReady.promise;
@@ -580,7 +595,7 @@ integration('mounted Gemini Host uses the browser witness and reopens via ACP li
       },
     }) });
   }
-  const plugin = await mount({ name: 'mounted Gemini ACP fixture', inject: ['connection', 'webServer', 'workspaceRegistry'], apply(scope) {
+  const plugin = await mount({ name: 'mounted Gemini ACP fixture', inject: ['connection', ...auth, 'webServer', 'workspaceRegistry'], apply(scope) {
     mountAgyHost(scope, { makeSession, async verifyWorkspace(_ctx, id) { assert.equal(id, workspaceId); return cwd; } });
   } });
 
@@ -588,7 +603,7 @@ integration('mounted Gemini Host uses the browser witness and reopens via ACP li
   try {
     // The same admitted API owner can still call ordinary native endpoints.
     // The mounted witness does not replace the Gateway or change its services.
-    const ordinary = await post('/api/session/modelCatalog', { args: {} }, 'other-owner');
+    const ordinary = await post(ctx.get('modelController') ? '/api/models/catalog' : '/api/session/modelCatalog', { args: {} }, 'other-owner');
     assert.equal(ordinary.ok, true);
     assert.deepEqual(ordinary.value.default, { provider: 'fixture', model: 'fixture-model' });
     assert.deepEqual(await post(AGY_API, { action: 'open', workspaceId }, 'other-owner'), { status: 403 });

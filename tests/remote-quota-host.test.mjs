@@ -12,14 +12,17 @@ const rawGoogle = { fetchedAt, token: privateValue, credits: { remaining: 1234, 
   { group: 'Gemini Models', label: 'Five Hour Limit Remaining', remainingPercent: 80, resetAt, Cookie: privateValue },
   { group: `~account:${privateValue}`, label: privateValue, remainingPercent: 25, resetAt },
   { group: 'Gemini', label: 'Weekly limit', remainingPercent: 83, resetAt: privateValue },
+  { group: 'Claude and GPT models', label: 'Weekly Limit Remaining', remainingPercent: 100, resetAt: null },
+  { group: 'Claude and GPT models', label: 'Five Hour Limit Remaining', remainingPercent: 100, resetAt: null, detail: privateValue },
+  null,
 ] };
 const tick = () => new Promise(resolve => setImmediate(resolve));
 const localURL = port => `http://127.0.0.1:${port}`;
 
 async function bind(t) {
   const held = createServer();
-  held.listen(0, '127.0.0.1');
-  await once(held, 'listening');
+  const { listenLocalHttp } = await import('../src/agy-local-http.js');
+  await listenLocalHttp(held);
   t.after(() => held.listening && new Promise(resolve => held.close(resolve)));
   return { held, port: held.address().port, release: () => new Promise(resolve => held.close(resolve)) };
 }
@@ -80,6 +83,8 @@ test('GET exposes exactly the v1 anonymous snapshot and never calls any loader',
     antigravity: { status: 'ok', busy: false, failed: false, quota: { fetchedAt, credits: { remaining: 1234 }, windows: [
       { group: 'Gemini', label: '5-hour limit', remainingPercent: 80, resetAt },
       { group: 'Other', label: 'Limit', remainingPercent: 25, resetAt },
+      { group: 'Claude and GPT models', label: 'Weekly limit', remainingPercent: 100, resetAt: null },
+      { group: 'Claude and GPT models', label: '5-hour limit', remainingPercent: 100, resetAt: null },
     ] } },
     subscriptions: { busy: false, providers: [
       { provider: 'codex', accounts: [account('pro', '')] },

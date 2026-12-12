@@ -4,13 +4,13 @@ import { join } from 'node:path';
 import { agyStateKey } from './agy-local-lifecycle.js';
 import { agyReadOnlyRef, isAgyReadOnlyRefPath, matchesAgyReadOnlyRef, withinAgyWritableRoots } from './agy-local-storage.js';
 import { LlmAdapter, LlmError, createUserMessage, resolveRetryPolicy, isAgentLoopRequest } from '@deepseek-ai/dsh-llm';
-import { auxiliaryPrompt, backgroundSummary, carriedLocalSubmissions, currentGoalContext, isBackgroundNotice, isCarryableSubmission,
+import { agyHostRoot, auxiliaryPrompt, backgroundSummary, carriedLocalSubmissions, currentGoalContext, isBackgroundNotice, isCarryableSubmission,
   isLocalCollaboration, prepareLocalHistory, localPrompt, localSubmissionContent, localSubmissions, previousLocalAttachments, readCurrentGoal,
   verifyLocalAttachment } from './agy-local-context.js';
 import { backgroundEvent, backgroundWave, trackAgyTool } from './agy-local-background.js';
-import { agyMcpDeclarations, agyMcpTerminalTools, agyMcpTools, openAgyMcp } from './agy-local-mcp.js';
+import { agyMcpDeclarations, agyMcpTerminalTools, agyMcpTools, captureAgyToolSet, openAgyMcp } from './agy-local-mcp.js';
 import { isAgyClaudeModel, isLocalAgyModel } from './agy-identity.js';
-import { normalizeGoogleQuota, peekGoogleQuota } from './subscription-quota.js';
+import { normalizeGoogleQuota, peekGoogleQuota, shouldRefreshGoogleQuota } from './subscription-quota.js';
 import { redactRemoteGoogleQuota, remoteGoogleQuotaView } from './remote-quota-host.js';
 import { resolveAgyPresetPersona } from './agy-local-persona.js';
 import { agyProgress, agyQuotaReset, agyUsage } from './agy-local-progress.js';
@@ -26,6 +26,11 @@ const NO_RETRY = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'Google s
 const DSH_CONTEXT_BUDGET = 1_000_000;
 const CATALOG_RETRY_MS = 5_000;
 const RECOVERY_CHECK_MS = 3_000;
+const QUOTA_RETRY_MS = 5 * 60_000;
+const READY_CATALOG_RECHECK_MS = 60 * 60_000;
+const UNAVAILABLE_RECHECK_MS = 5 * 60_000;
+const SIGNED_OUT_RECHECK_MS = 10 * 60_000;
+const MISSING_CLI_RECHECK_MS = 15 * 60_000;
 const ACP_IDLE_MS = 10 * 60_000;
 const GC_START_DELAY_MS = 30_000;
 const GC_INTERVAL_MS = 60 * 60_000;
@@ -175,8 +180,10 @@ function executionPolicy(agent, ctx) {
   const policy = approval?.overrideOf(agent.session) ?? approval?.config?.policy ?? 'ask';
   const mode = sandbox?.mode === 'danger-full-access' ? (policy === 'never' ? 'full' : 'review')
     : sandbox?.mode === 'workspace-write' ? 'workspace-write' : 'read-only';
-  return { mode, approval, approvalPolicy: policy, workspaceRoot: sandbox?.workspaceRoot, additionalWritableRoots: [...(sandbox?.additionalWritableRoots ?? [])], cwd: (agent.ctx.get('workingDirectory')
-    ?? ctx.get('workingDirectory'))?.get(agent.session) ?? agent.session.header.cwd ?? sandbox?.workspaceRoot };
+  const directory = agent.ctx.get('workingDirectory') ?? ctx.get('workingDirectory');
+  // Never run local ACP in a stale local directory after the Host switches to a remote target.
+  const cwd = directory?.host?.(agent.session) ? undefined : directory?.get(agent.session) ?? agent.session.header.cwd ?? sandbox?.workspaceRoot;
+  return { mode, approval, approvalPolicy: policy, workspaceRoot: sandbox?.workspaceRoot, additionalWritableRoots: [...(sandbox?.additionalWritableRoots ?? [])], cwd };
 }
 
 async function permitsAgyPaths(paths, policy, readOnlyAccess, read, signal) {
@@ -192,6 +199,7 @@ export async function agyLocalPermission(ctx, agent, params, signal, readOnlyAcc
   const policy = executionPolicy(agent, ctx);
   const { toolCall, options } = params;
   if (signal.aborted || !Array.isArray(options) || !options.length || options.length > 16) return cancelledPermission;
+
   const ids = options.map(option => option?.optionId);
   if (ids.some(id => typeof id !== 'string' || !id) || new Set(ids).size !== ids.length) return cancelledPermission;
   const choice = kind => {
@@ -303,7 +311,7 @@ function createHostOwner(root) {
 /** Install an ordinary DSH adapter; it owns the ACP process, not the chat surface. */
 export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(config, { logger: ctx.logger }), authorize = () => true) {
   const pluginLifetime = new AbortController();
-  const root = ctx.root ?? ctx;
+  const root = agyHostRoot(ctx);
   const logger = ctx.logger;
   const agents = ctx.get?.('agents'), sessions = ctx.get?.('sessions');
   const owner = root[hostOwner] ??= createHostOwner(root);
@@ -368,10 +376,12 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
   const rootListeners = [];
   let shutdown, disposal, stopping, released;
   const allowedMcp = config.mcp;
-  let catalog, catalogError, images = false, loading, authInFlight, quotaFlight, quotaCache;
+  let catalog, catalogError, images = false, loading, backgroundCatalog = false, authInFlight, quotaFlight, quotaCache;
   let remoteQuota, remoteQuotaFailed = false;
+  let quotaFailed = false, quotaNeedsHealthCheck = false, quotaNeedsRead = false;
+  let quotaRetryAt = -Infinity, backgroundQuota, wasReady = false, signedOutByUser = false;
   let status = 'unchecked';
-  let failedAt = -Infinity, failedProxyFingerprint, observation, recoveryTimer;
+  let failedAt = -Infinity, checkedAt = -Infinity, failedProxyFingerprint, observation, recoveryTimer;
 
   function stopRecovery() {
     clearTimeout(recoveryTimer);
@@ -381,7 +391,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
   const proxyChanged = fingerprint => fingerprint !== undefined && fingerprint !== failedProxyFingerprint;
 
   function watchRecovery() {
-    if (!runtime.recoveryFingerprint || recoveryTimer || loading || status !== 'unavailable' || pluginLifetime.signal.aborted) return;
+    if (!runtime.recoveryFingerprint || recoveryTimer || loading || signedOutByUser || status !== 'unavailable' || pluginLifetime.signal.aborted) return;
     recoveryTimer = setTimeout(async () => {
       recoveryTimer = undefined;
       try {
@@ -403,6 +413,15 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
   function refresh(options, { imageSupport = false, notify = true, reasoning = new Map(), emptyStatus = 'unavailable', fault, fingerprint } = {}) {
     const next = modelRows(options, imageSupport, reasoning);
     const nextStatus = next.length ? 'ready' : emptyStatus;
+    if (nextStatus === 'ready') {
+      wasReady = true;
+      signedOutByUser = false;
+      if (status !== 'ready') {
+        quotaRetryAt = -Infinity;
+        quotaNeedsRead = true;
+      }
+    }
+    checkedAt = Date.now();
     // The native send controller checks listModels before stream(). Retain
     // the last verified IDs across a transient outage for that admission;
     // stream() still probes again before dispatching to an available model.
@@ -414,7 +433,9 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
     status = nextStatus;
     if (status === 'signed-out' || status === 'missing-cli') clearQuota();
     if (status === 'unavailable') {
-      failedAt = Date.now();
+      if (quotaCache) quotaCache.failed = true;
+      if (remoteQuota) remoteQuotaFailed = true;
+      failedAt = checkedAt;
       failedProxyFingerprint = fingerprint;
       watchRecovery();
     } else {
@@ -425,21 +446,25 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
     if (notify && changed && !pluginLifetime.signal.aborted) ctx.emit('llm/models-updated', GOOGLE);
   }
 
-  function probeCatalog(force, fingerprint) {
-    if (loading || pluginLifetime.signal.aborted) return loading;
+  function probeCatalog(force, fingerprint, backgroundSignal) {
+    if (loading || pluginLifetime.signal.aborted || backgroundSignal?.aborted) return loading;
     stopRecovery();
+    backgroundCatalog = Boolean(backgroundSignal);
     const notify = force || status !== 'unchecked';
+    const signal = backgroundSignal
+      ? AbortSignal.any([pluginLifetime.signal, backgroundSignal, AbortSignal.timeout(25_000)]) : pluginLifetime.signal;
     return loading = (async () => {
       let session;
       // Remember what was in use at the start: changes while ACP is opening
       // must still be detectable if that attempt fails.
       fingerprint ??= await observeRecovery();
-      if (pluginLifetime.signal.aborted) return;
+      if (pluginLifetime.signal.aborted || backgroundSignal?.aborted) return;
       try {
-        session = await runtime.open(pluginLifetime.signal);
+        signal.throwIfAborted();
+        session = await runtime.open(signal);
         const initial = session.options;
         const reasoning = new Map([[initial.model.currentValue, reasoningOf(initial.thoughtLevel)]]);
-        const probe = AbortSignal.any([pluginLifetime.signal, AbortSignal.timeout(5_000)]);
+        const probe = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
         // The catalog uses an isolated session. Model setters only, no inference.
         for (const { value } of initial.model.options) {
           if (probe.aborted) break;
@@ -453,21 +478,25 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
             if (!session.options) break;
           }
         }
-        if (!pluginLifetime.signal.aborted) refresh(initial, {
+        if (!signal.aborted) refresh(initial, {
           imageSupport: session.capabilities?.promptCapabilities?.image === true, notify, reasoning, fingerprint,
         });
+        else signal.throwIfAborted();
       } catch (error) {
-        if (!pluginLifetime.signal.aborted) {
-          const fault = asLocalError(error);
+        if (!pluginLifetime.signal.aborted && !backgroundSignal?.aborted) {
+          const fault = signal.aborted ? asLocalError({ code: ACP.TIMEOUT }) : asLocalError(error);
           const emptyStatus = fault.code === 'AGY_LOGIN_REQUIRED' ? 'signed-out' : fault.code === 'AGY_CLI_UNAVAILABLE' ? 'missing-cli' : 'unavailable';
           refresh(undefined, { notify, emptyStatus, fault, fingerprint });
         }
       } finally { await session?.close().catch(() => {}); }
-    })().finally(() => { loading = undefined; watchRecovery(); });
+    })().finally(() => { loading = undefined; backgroundCatalog = false; watchRecovery(); });
   }
 
   async function inspect(force = false, forSend = false) {
     const pending = loading;
+    // The hourly probe has its own ACP session. Already verified models stay
+    // usable for foreground sends while it runs, unless the user asks to recheck.
+    if (pending && backgroundCatalog && status === 'ready' && !force) return { status, modelCount: catalog?.length ?? 0 };
     if (pending) await pending;
     if (!loading && !pluginLifetime.signal.aborted) {
       const unavailable = status === 'unavailable';
@@ -674,6 +703,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
       chats.clear();
       clearQuota();
       await runtime.logout(signal);
+      signedOutByUser = true;
       return inspect(true);
     })().finally(() => { authInFlight = undefined; });
     try { return await authInFlight; }
@@ -685,9 +715,49 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
 
   function clearQuota() {
     quotaCache = remoteQuota = undefined;
-    remoteQuotaFailed = false;
+    quotaFailed = quotaNeedsHealthCheck = quotaNeedsRead = remoteQuotaFailed = false;
+    quotaRetryAt = -Infinity;
     quotaFlight?.controller.abort();
     quotaFlight = undefined;
+  }
+
+  function updateQuotaFailure(failed) {
+    quotaFailed = quotaNeedsHealthCheck = failed;
+    quotaRetryAt = failed ? Date.now() + QUOTA_RETRY_MS : -Infinity;
+    if (quotaCache) quotaCache.failed = failed || status === 'unavailable';
+  }
+
+  function refreshQuotaInBackground(lifetime) {
+    if (lifetime.aborted || pluginLifetime.signal.aborted) return;
+    return backgroundQuota ??= run().finally(() => { backgroundQuota = undefined; });
+
+    async function run() {
+      const now = Date.now();
+      if (authBusy() || quotaFlight || signedOutByUser) return;
+      const retryHealth = status === 'unchecked'
+        || status === 'ready' && (quotaNeedsHealthCheck || now - checkedAt >= READY_CATALOG_RECHECK_MS)
+        || status === 'unavailable' && now - checkedAt >= UNAVAILABLE_RECHECK_MS
+        // Don't keep starting ACP on an unconfigured, never-used installation.
+        || (wasReady || config.executable) && (status === 'signed-out' && now - checkedAt >= SIGNED_OUT_RECHECK_MS
+          || status === 'missing-cli' && now - checkedAt >= MISSING_CLI_RECHECK_MS);
+      if (retryHealth) {
+        quotaNeedsHealthCheck = false;
+        await probeCatalog(true, undefined, lifetime);
+      }
+      if (lifetime.aborted || pluginLifetime.signal.aborted || status !== 'ready' || authBusy() || quotaFlight || loading) return;
+      const refreshedAt = Date.now();
+      if (refreshedAt < quotaRetryAt || (!quotaNeedsRead && !shouldRefreshGoogleQuota(peekGoogleQuota(quotaCache, refreshedAt), refreshedAt))) return;
+      const signal = AbortSignal.any([lifetime, AbortSignal.timeout(25_000)]);
+      try { await fetchQuota(signal); }
+      catch {
+        // When this is the last waiter, a timeout cancels the underlying query
+        // before it can publish a failure. A disposed loop is not a failure.
+        if (signal.aborted && !lifetime.aborted && !pluginLifetime.signal.aborted && !quotaFlight && !authBusy() && status === 'ready') {
+          remoteQuotaFailed = true;
+          updateQuotaFailure(true);
+        }
+      }
+    }
   }
 
   function startQuotaFlight() {
@@ -704,16 +774,19 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
     }).then(quota => {
       if (quotaFlight === flight && !signal.aborted) {
         const sample = normalizeGoogleQuota(quota);
-        if (sample) quotaCache = { sample, failed: false };
-        else if (quotaCache) quotaCache.failed = true;
+        if (sample) {
+          quotaNeedsRead = false;
+          quotaCache = { sample, failed: false };
+        }
+        updateQuotaFailure(!sample);
         const remote = redactRemoteGoogleQuota(quota);
         if (remote) remoteQuota = remote;
-        remoteQuotaFailed = !remote;
+        remoteQuotaFailed = !remote || status === 'unavailable';
       }
       complete((resolve, reject) => signal.aborted ? reject(signal.reason) : resolve(quota));
     }, error => {
       if (quotaFlight === flight && !signal.aborted) {
-        if (quotaCache) quotaCache.failed = true;
+        updateQuotaFailure(true);
         remoteQuotaFailed = true;
       }
       complete((_, reject) => reject(error));
@@ -750,7 +823,12 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
   class LocalGoogle extends LlmAdapter {
     providerInfo() { return { id: GOOGLE, name: 'Google Antigravity' }; }
     providerRetryPolicy() { return NO_RETRY; }
-    async listModels() { await inspect(); return catalog ?? []; }
+    async listModels() {
+      // DSH can list all providers together. A background Google probe must not
+      // hold that shared listing; its models-updated event publishes the result.
+      if (!backgroundCatalog) await inspect();
+      return catalog ?? [];
+    }
     async resolveModel(provider, id) {
       if (provider !== GOOGLE || !isLocalAgyModel(id)) throw chooseOfficialModel();
       await inspect();
@@ -964,6 +1042,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
           if (!syncing.sealed && chat.bridge) {
             const control = AbortSignal.any([acpSignal, syncing.signal]);
             chat.bridge.setTurn({ wave: syncing, agent, mode: executionPolicy(agent, ctx).mode, servers: allowedMcp,
+              directTools: chat.epoch.directTools,
               modelSelection: agent.model.current(), allowSubagents: Boolean(agentCtx.get('subagents')),
               signal: control, canCall: current });
           }
@@ -1053,13 +1132,16 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
         const modelSelection = { provider: GOOGLE, model: request.model, reasoningEffort: request.reasoningEffort };
         let tools = new Map();
         if (useMcp) {
-          const toolSet = await toolsService.resolve({ agent, signal: turnSignal, modelSelection });
+          const toolSet = await captureAgyToolSet(toolsService, { agent, signal: turnSignal, modelSelection });
           try { tools = agyMcpTools(agentCtx, agent, toolSet, allowedMcp, Boolean(subagents), mode); }
-          finally { toolSet.dispose(); }
+          finally { toolSet.dispose?.(); }
         }
+        const terminalTools = agyMcpTerminalTools(tools);
+        const declarations = agyMcpDeclarations(tools, terminalTools);
+        const directTools = new Map(declarations.map(({ name }) => [name, tools.get(name)]));
         let wireOpen = false, setPromptBusy;
         const lease = new AbortController();
-        const mcpTurn = { agent, servers: allowedMcp, modelSelection, allowSubagents: Boolean(subagents), mode,
+        const mcpTurn = { agent, servers: allowedMcp, modelSelection, allowSubagents: Boolean(subagents), mode, directTools,
           signal: AbortSignal.any([acpSignal, lease.signal]),
           onMcpCount: count => setPromptBusy?.(count > 0),
           canCall: () => wireOpen && sameOwner(chat) && samePolicy() };
@@ -1069,8 +1151,6 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
         const compaction = agent.session.snapshotEvents().findLast(event => event.type === 'compaction/summary' && event.seq < step)?.seq ?? -1;
         // On-demand calls use the current lease. Reopen when the bridge,
         // cached declarations or restricted-mode instructions must change.
-        const terminalTools = agyMcpTerminalTools(tools);
-        const declarations = agyMcpDeclarations(tools, terminalTools);
         const nativeSchedules = tools.has('schedule_create') || tools.has('schedule_edit');
         const nativeTodo = tools.has('todo_write');
         const nativeReadImage = tools.has('read_image');
@@ -1227,6 +1307,8 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
               chat.armedScheduled = chat.armed && scheduled;
               chat.armedPluginReminder = chat.armed && pluginReminder;
               chat.armedModel = model;
+              // A background wake belongs to the last dispatched ACP prompt, not the next preparation.
+              chat.epoch.directTools = directTools;
               chat.activeTools ??= new Set();
               chat.policy = samePolicy; chat.refs = readOnlyAccess;
               foregroundPermission = chat.foregroundPermission = (params, control, bridge) => samePolicy()
@@ -1468,12 +1550,12 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
       && (event.data.provider !== GOOGLE || event.data.model !== chat.armedModel)) {
       chat.armed = false;
       if (chat.bg || chat.activeTools?.size) abandon(chat);
-    } else if (event.type === 'working-directory/change' && chat.running && !chat.bg && chat.policy) {
+    } else if (['working-directory/change', 'workspace-root/change'].includes(event.type) && !event.data.host && chat.running && !chat.bg && chat.policy) {
       // DSH's working_directory tool may change cwd mid-prompt. Do not cut
       // off its MCP reply. The old lease stops accepting calls via samePolicy;
       // no detached work can wake from this process, and the next prompt reopens.
       chat.armed = false;
-    } else if ((chat.running || chat.armed) && ['sandbox/mode', 'approval/policy', 'permission/preset', 'working-directory/change'].includes(event.type)) {
+    } else if ((chat.running || chat.armed) && ['sandbox/mode', 'approval/policy', 'permission/preset', 'working-directory/change', 'workspace-root/change'].includes(event.type)) {
       const epoch = chat.epoch;
       queueMicrotask(() => {
         if (chat.epoch === epoch && (chat.running || chat.armed) && chat.policy && !chat.policy()) abandon(chat);
@@ -1521,9 +1603,10 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
     // The Host joins reclamation. This fiber must release the adapter now.
     finishRuntimeIfIdle();
   }, 'Google subscription ACP');
-  return { inspect, login, logout, fetchQuota, matchesBackground, matchesScheduledBackground,
+  return { inspect, login, logout, fetchQuota, refreshQuotaInBackground, matchesBackground, matchesScheduledBackground,
     peekQuota: now => peekGoogleQuota(quotaCache, now),
-    peekHealth: () => ({ status, errorCode: catalogError?.code }),
+    peekHealth: () => pluginLifetime.signal.aborted ? { status: 'closed' } : authBusy() ? { status: 'auth-changing' }
+      : ({ status, errorCode: catalogError?.code, ...(quotaFailed ? { quotaFailed } : {}) }),
     peekRemoteQuota: now => remoteGoogleQuotaView(remoteQuota, Boolean(quotaFlight), remoteQuotaFailed, now),
     publicRoutes: () => catalog?.map(row => row.id) ?? [],
     stopAutomation(kind) {

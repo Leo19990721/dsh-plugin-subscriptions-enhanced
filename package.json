@@ -1,6 +1,6 @@
 {
   "name": "dsh-subscriptions-enhanced",
-  "version": "0.4.40",
+  "version": "0.4.41",
   "private": true,
   "type": "module",
   "description": "Manage DSH subscriptions and use Gemini and Claude through the local official Antigravity CLI.",
@@ -41,6 +41,11 @@
     "@deepseek-ai/dsh-attachment": "*",
     "@deepseek-ai/dsh-web": "*",
     "@deepseek-ai/dsh-tools": "*",
+    "@deepseek-ai/dsh-client-connection": "*",
+    "@deepseek-ai/dsh-host-authentication-desktop": "*",
+    "@deepseek-ai/dsh-scope": "*",
+    "@deepseek-ai/dsh-session-data": "*",
+    "@deepseek-ai/dsh-session-store": "*",
     "@deepseek-ai/dsh-session": "*"
   },
   "peerDependenciesMeta": {
@@ -51,6 +56,11 @@
     "@deepseek-ai/dsh-attachment": { "optional": true },
     "@deepseek-ai/dsh-web": { "optional": true },
     "@deepseek-ai/dsh-tools": { "optional": true },
+    "@deepseek-ai/dsh-client-connection": { "optional": true },
+    "@deepseek-ai/dsh-host-authentication-desktop": { "optional": true },
+    "@deepseek-ai/dsh-scope": { "optional": true },
+    "@deepseek-ai/dsh-session-data": { "optional": true },
+    "@deepseek-ai/dsh-session-store": { "optional": true },
     "@deepseek-ai/dsh-session": { "optional": true }
   }
 }

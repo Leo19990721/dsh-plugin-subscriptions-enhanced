@@ -1,13 +1,13 @@
 import { join } from 'node:path';
 import { resolveDshHome } from '@deepseek-ai/dsh-home-paths';
-import { AGY_API, AGY_LOOPBACK, exactKeys, installAgyWitness, readAgyEnvelope } from './agy-ingress.js';
+import { AGY_API, AGY_LOOPBACK, agyConnectionInject, exactKeys, installAgyWitness, readAgyEnvelope } from './agy-ingress.js';
 import { GOOGLE, mountLocalGoogle } from './agy-local-host.js';
 import { createLocalAgy } from './agy-local-runtime.js';
 import { defaultOn, installAgyLineage } from './agy-local-lineage.js';
 import { installScheduleAdmission } from './agy-local-schedule.js';
 
 export const name = 'subscriptions-enhanced-google-local';
-export const inject = ['llm', 'agents', 'connection', 'webServer', 'tools'];
+export const inject = ['llm', 'agents', ...agyConnectionInject, 'tools'];
 const headers = { 'cache-control': 'no-store' };
 
 
@@ -22,10 +22,11 @@ export function apply(ctx, config = {}, makeRuntime = createLocalAgy) {
   // cannot authorize a prompt, change a tool set or read any session data.
   let appendDisplayRecord;
   const loadDisplayRecord = enabled
-    ? import('@deepseek-ai/dsh-session').then(({ appendPluginRecord }) => {
-      if (typeof appendPluginRecord === 'function') appendDisplayRecord = appendPluginRecord;
-      return appendDisplayRecord;
-    }).catch(() => undefined)
+    ? import('@deepseek-ai/dsh-session').then(session => session.appendPluginRecord ? session : import('@deepseek-ai/dsh-session-store'))
+      .then(({ appendPluginRecord }) => {
+        if (typeof appendPluginRecord === 'function') appendDisplayRecord = appendPluginRecord;
+        return appendDisplayRecord;
+      }).catch(() => undefined)
     : Promise.resolve(undefined);
   if (enabled) {
     const home = resolveDshHome();
@@ -52,7 +53,8 @@ export function apply(ctx, config = {}, makeRuntime = createLocalAgy) {
       throw error;
     }
     ctx.provide?.('antigravityQuota', { peek: google.peekQuota, publicRoutes: google.publicRoutes,
-      health: google.peekHealth, remotePeek: google.peekRemoteQuota, refresh: google.fetchQuota });
+      health: google.peekHealth, remotePeek: google.peekRemoteQuota, refresh: google.fetchQuota,
+      refreshInBackground: google.refreshQuotaInBackground });
     updateAutomation();
   }
   function updateAutomation() {

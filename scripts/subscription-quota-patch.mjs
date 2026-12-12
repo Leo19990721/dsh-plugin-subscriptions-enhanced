@@ -1,7 +1,7 @@
 // Pool routing and the existing interactive usage RPC already share this cache.
 // Keep its lifetime independent of routing, and never call those fetch paths from peek.
 export function patchSubscriptionQuota(host, replace) {
-  host = 'import { createSubscriptionQuota, registerSubscriptionQuota, shouldRefreshGoogleQuota, summarizePoolQuota } from "./subscription-quota.js";\n'
+  host = 'import { createSubscriptionQuota, registerSubscriptionQuota, summarizePoolQuota } from "./subscription-quota.js";\n'
     + 'import { createRemoteQuotaState, REMOTE_QUOTA_DEFAULT_PORT, startRemoteQuotaServer } from "./remote-quota-host.js";\n' + host;
   host = replace(host, '\tlet poolUsage;', `\tlet poolUsage, remoteQuota;
 	const knownAccountCounts = /* @__PURE__ */ new Map();
@@ -16,7 +16,7 @@ export function patchSubscriptionQuota(host, replace) {
 		poolHealthPeek: (provider, now, totalAccounts) => poolHealth?.peekProvider(provider, now, totalAccounts),
 		poolAccountCount,
 		googlePeek: (now) => google.ctx.get("antigravityQuota")?.peek(now),
-		googleHealth: () => google.ctx.get("antigravityQuota")?.health?.(),
+		googleHealth: () => google.ctx.get("antigravityQuota")?.health() ?? { status: "inactive" },
 		googleRoutes: () => google.ctx.get("antigravityQuota")?.publicRoutes()
 	});`);
   host = replace(host, '\t/** Drop records of one provider, or of a single account when given (auth changes). */\n\tclear(provider, account) {', `\tpeekProvider(provider, now = Date.now(), totalAccounts) {
@@ -141,17 +141,10 @@ export function patchSubscriptionQuota(host, replace) {
     'usageFetchers.grok = async (account, signal, savedSession) => fetchGrokUsage(savedSession ?? await tokens.session(account),');
   host = replace(host, '\tpoolUsage = new PoolUsageTracker(fetcherFor);', `\tpoolUsage = new PoolUsageTracker(fetcherFor);
 	const quotaPreemptMs = { codex: CODEX_PREEMPT_MS, claude: CLAUDE_PREEMPT_MS, grok: GROK_PREEMPT_MS };
-	let googleQuotaRetryAt = 0;
+	ctx.effect(() => startCatalogRefresh(lifetime => google.ctx.get("antigravityQuota")?.refreshInBackground(lifetime),
+		void 0, 60_000), "subscriptions-enhanced: background Antigravity quota cache");
 	ctx.effect(() => startCatalogRefresh(async lifetime => {
-		const googleQuota = google.ctx.get("antigravityQuota");
-		const now = Date.now();
 		await Promise.allSettled([
-			(async () => {
-				if (now < googleQuotaRetryAt || !shouldRefreshGoogleQuota(googleQuota, now)) return;
-				const signal = AbortSignal.any([lifetime, AbortSignal.timeout(25_000)]);
-				try { await googleQuota.refresh(signal); }
-				catch { googleQuotaRetryAt = Date.now() + USAGE_TTL_MS; }
-			})(),
 			...(poolConfig?.enabled === false ? [] : Object.entries(usageFetchers).map(async ([provider, fetchUsage]) => {
 				const signal = AbortSignal.any([lifetime, AbortSignal.timeout(POOL_USAGE_TIMEOUT_MS)]);
 				const accounts = await withAbortSignal(() => accountTokens.get(provider).list(), signal);

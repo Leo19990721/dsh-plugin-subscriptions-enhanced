@@ -1,8 +1,8 @@
 import { hasAgyNativeTurnHost } from './agy-compatibility.js';
-import { AGY_API, exactKeys, installAgyWitness, readAgyEnvelope } from './agy-ingress.js';
+import { AGY_API, agyConnectionInject, exactKeys, installAgyWitness, readAgyEnvelope } from './agy-ingress.js';
 
 export const name = 'subscriptions-enhanced-antigravity-status';
-export const inject = ['connection', 'webServer'];
+export const inject = agyConnectionInject;
 
 const privateHeaders = { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' };
 const empty = status => new Response(null, { status, headers: privateHeaders });

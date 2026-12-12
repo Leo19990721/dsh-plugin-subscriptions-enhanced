@@ -30,7 +30,6 @@ async function setup(t, opts = {}) {
     },
   });
   return Object.assign(host, { mounted, owner,
-    modelCatalog: () => host.post('session', 'modelCatalog', {}),
     editQueue: (sessionId, itemId, action, who) => host.post('session', 'updateQueue', { request: { sessionId, itemId, action } }, who),
   });
 }
@@ -118,7 +117,11 @@ test('unsupported inputs and callers cannot put a Google draft into the native i
   rejected(await h.prompt(id, []));
   await assert.rejects(h.invoke('session', 'prompt', { request: { sessionId: id, requestId: randomUUID(),
     mode: 'queue', content: [{ type: 'text', text: 'synthetic direct' }] } }, 'browser'));
-  assert.throws(() => h.agent(id).followup(createUserMessage({ content: [{ type: 'text', text: 'scheduled synthetic' }], source: { kind: 'user' } })), /当前 DSH 窗口/);
+  assert.throws(() => h.agent(id).followup(createUserMessage({ content: [{ type: 'text', text: 'scheduled synthetic' }], source: { kind: 'user' } })), error => {
+    if (error instanceof AggregateError) assert.equal(error.errors.length, 1);
+    assert.match((error.errors?.[0] ?? error).message, /当前 DSH 窗口/);
+    return true;
+  });
   const input = { ...GOOGLE, sessionId: id, messages: [{ role: 'user', content: [{ type: 'text', text: 'synthetic auxiliary' }] }] };
   for (const request of [input, { ...input, purpose: 'session-title' }, { ...input, purpose: 'compaction' }, markAgentLoopRequest({ ...input })]) {
     const chunks = [];

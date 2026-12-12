@@ -11,7 +11,8 @@ import { auxiliaryPrompt, backgroundSummary, carriedLocalSubmissions, HANDOFF_TE
 import { agentsSkillsPath, agyBrainMediaAccess, agySkillMirrorAccess, AGY_RULE_CHUNK_BYTES, inventoryAgyWorkspace, isAgyReadOnlyRefPath, matchesAgyReadOnlyRef,
   removeAgySessionCaches, splitAgyRules, syncAgyRules, syncAgySkills, withinAgyWritableRoots } from '../src/agy-local-storage.js';
 import { agyProgress } from '../src/agy-local-progress.js';
-import { createLocalAgy } from '../src/agy-local-runtime.js';
+import { createLocalAgy, parseAgyQuota } from '../src/agy-local-runtime.js';
+import { createSubscriptionQuota, normalizeGoogleQuota, peekGoogleQuota } from '../src/subscription-quota.js';
 import { agySubagentHookConfig, decideAgySubagentHook } from '../src/agy-local-subagent-hook.js';
 import { installAgyLineage } from '../src/agy-local-lineage.js';
 import { verifiedAgyExecutable } from '../src/agy-launch.js';
@@ -279,6 +280,38 @@ test('each ACP launch fingerprints the current exact child proxy environment', a
   assert.notEqual(catalog.proxyFingerprint, session.proxyFingerprint);
   await catalog.close();
   await assert.rejects(runtime.proxyFingerprint(AbortSignal.abort()), { name: 'AbortError' });
+});
+
+test('official usage retains complete rows and Claude windows without reset timestamps', () => {
+  const fetchedAt = '2026-12-12T16:00:00.000Z', resetAt = '2026-12-12T18:53:30Z';
+  const usage = [
+    `Gemini Models\tFive Hour Limit Remaining\t95%\t${resetAt}`,
+    'Claude and GPT models\tWeekly Limit Remaining\t100%',
+    'Claude and GPT models\tFive Hour Limit Remaining\t100%\t',
+    'Invalid Percent\tWeekly Limit Remaining\t101%',
+    'Invalid Time\tWeekly Limit Remaining\t50%\tfixture-not-a-date',
+    'Extra Column\tWeekly Limit Remaining\t75%\t\tunexpected',
+    'Claude and GPT models\tWeekly Limit Remaining\t0%',
+  ].join('\r\n');
+  const parsed = parseAgyQuota(usage, 'Remaining credits\t0', fetchedAt);
+  assert.deepEqual(parsed.windows, [
+    { group: 'Gemini Models', label: 'Five Hour Limit Remaining', remainingPercent: 95, resetAt },
+    { group: 'Claude and GPT models', label: 'Weekly Limit Remaining', remainingPercent: 100, resetAt: null },
+    { group: 'Claude and GPT models', label: 'Five Hour Limit Remaining', remainingPercent: 100, resetAt: null },
+  ]);
+  const publicQuota = createSubscriptionQuota({ googleHealth: () => ({ status: 'ready' }),
+    googleRoutes: () => ['gemini-4-neon', 'claude-opus-5-5'],
+    googlePeek: now => peekGoogleQuota({ sample: normalizeGoogleQuota(parsed), failed: false }, now) });
+  const [view] = publicQuota.peek('antigravity', Date.parse(fetchedAt) + 60_000).providers;
+  assert.equal(view.status, 'ok');
+  assert.equal(view.health, 'healthy');
+  assert.equal(view.exhaustedGroups, undefined);
+  assert.deepEqual(view.windows, [
+    { group: 'gemini', period: 'five-hour', remainingPercent: 95, resetAt: '2026-12-12T18:53:30.000Z' },
+    { group: 'claude-gpt', period: 'weekly', remainingPercent: 100, resetAt: null },
+    { group: 'claude-gpt', period: 'five-hour', remainingPercent: 100, resetAt: null },
+  ]);
+  assert.throws(() => parseAgyQuota('Too Short\tWeekly Limit Remaining', 'Remaining credits\t0', fetchedAt), { code: 'quota-output-invalid' });
 });
 
 test('quota reads both fixed commands concurrently via the verified CLI', async () => {

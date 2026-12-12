@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isDeepStrictEqual } from 'node:util';
-import { goalRoundSource, isLocalCollaboration, isPluginReminder, isScheduleNotice, matchesOriginalInboxMessage, nativeJobRegistration, ownEvents, readCurrentGoal, scheduleOccurrences } from './agy-local-context.js';
+import { agyHostRoot, goalRoundSource, isLocalCollaboration, isPluginReminder, isScheduleNotice, matchesOriginalInboxMessage, nativeJobRegistration, ownEvents, readCurrentGoal, scheduleOccurrences } from './agy-local-context.js';
 
 const JOB_ORIGIN_RECORD = 'plugin:subscriptions-enhanced/agy-job-origin';
 const jobOrigins = new Set(['trusted', 'scheduled', 'goal', 'denied']);
@@ -111,7 +111,7 @@ function retainSettlements(host, registry, state, scopes, { markCallback, callba
 // Authority is tied to an exact live DSH Agent and a committed inbox occurrence.
 export function installAgyLineage(ctx, matchesBackground = () => false, scheduleEnabled = () => true,
   matchesScheduledBackground = () => false, schedule, goalEnabled = () => true, appendRecord, pluginRemindersEnabled = () => true) {
-  const host = ctx.root ?? ctx;
+  const host = agyHostRoot(ctx);
   const registry = ctx.get('agents');
   const scopes = host[lineageScopes] ??= new Map();
   const scopeKey = registry?.[original] ?? registry;

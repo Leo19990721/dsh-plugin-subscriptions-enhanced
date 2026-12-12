@@ -5,13 +5,25 @@ import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { Context, Service } from '@deepseek-ai/cordis';
-import { SessionStore } from '@deepseek-ai/dsh-session';
+import * as sessions from '@deepseek-ai/dsh-session';
+const modern = !sessions.SessionStore;
+const { SessionStore } = modern ? await import('@deepseek-ai/dsh-session-store') : sessions;
+const ArrayData = modern && (await import('@deepseek-ai/dsh-session-data')).ArraySessionData;
 import { AgentModel } from '@deepseek-ai/dsh-agent';
 import { apply } from '../src/writing-host.js';
 
 const require = createRequire(join(process.env.DSH_INSTALL_DIR, 'package.json'));
-const { load } = require('js-yaml');
-const { entryListSchema } = await import('@deepseek-ai/cordis-plugin-include');
+const { entryListSchema, parseEntryYaml } = await import('@deepseek-ai/cordis-plugin-include');
+const load = parseEntryYaml ?? require('js-yaml').load;
+function inMemorySession(ctx, id) {
+  const meta = { cwd: process.cwd() };
+  if (!modern) return ctx.sessions.create(id, { meta });
+  const data = new ArrayData({ header: sessions.buildSessionHeader(id, meta), events: [], inheritedEventCount: 0 }, ctx.get('sessionData'));
+  const session = ctx.sessions.prepare(data, { mode: 'create' });
+  ctx.effect(() => ctx.sessions.enter(session));
+  ctx.sessions.announce(session);
+  return session;
+}
 
 test('writing composition exactly matches the installed Minimal plugins on this DSH release', async () => {
   const installed = load(await readFile(join(process.env.DSH_INSTALL_DIR, '../dsh-web-app/presets/minimal.patch.yml'), 'utf8'), { schema: entryListSchema });
@@ -43,7 +55,7 @@ test('native Session acceptance rejects category before append and remains usabl
   } });
   try {
     await base.inertia;
-    session = ctx.sessions.create('writing-native-fixture', { meta: { cwd: process.cwd() } });
+    session = inMemorySession(ctx, 'writing-native-fixture');
     agent = { id: session.id, session, ctx, status: 'idle' };
     agent.model = new AgentModel(() => ({ lastUsed: codex, pending: null }), session, {});
     agents.set(agent.id, agent);
@@ -51,7 +63,10 @@ test('native Session acceptance rejects category before append and remains usabl
     await writing.inertia;
     assert.equal(writing.state, 2);
     const before = session.seq;
-    assert.throws(() => agent.model.select(gemini), /非 Gemini/);
+    assert.throws(() => agent.model.select(gemini), error => {
+      if (!modern) return /非 Gemini/.test(error.message);
+      return error instanceof AggregateError && error.errors.some(item => /非 Gemini/.test(item.message));
+    });
     assert.equal(session.seq, before, 'real append boundary veto precedes durable log mutation');
     agent.model.select({ ...codex, reasoningEffort: 'high' });
     assert.equal(session.seq, before + 1);
@@ -83,6 +98,7 @@ async function nativeSelectFixture(t, localGoogle) {
     listProviders: () => models.map(({ provider }) => ({ id: provider })),
     listModels: async id => models.filter(({ provider }) => provider === id).map(({ model }) => ({ id: model })),
     resolveModelInfo: async () => ({}), resolveCallConfig: async selection => selection,
+    isModelInCatalog: async () => true,
   };
   const base = ctx.plugin({ apply(scope) {
     new SessionStore(scope);
@@ -93,16 +109,18 @@ async function nativeSelectFixture(t, localGoogle) {
         preset = mode;
         agent.session.append('agent-preset/selected', { agentPreset: mode });
         scope.emit('agent-preset/selected', agent.id, mode);
-      } }, llm, sessionController: { async modelCatalog() {
-        return { default: deploymentDefault, groups: models.map(({ provider, model }) => ({ id: provider, models: [{ id: model }] })) };
-      } },
+      } }, llm, sessionController: {}, [modern ? 'modelController' : 'sessionController']: {
+        async [modern ? 'catalog' : 'modelCatalog']() {
+          return { default: deploymentDefault, groups: models.map(({ provider, model }) => ({ id: provider, models: [{ id: model }] })) };
+        },
+      },
       agentDefaultModel: { saveSelection: async selection => { saved++; deploymentDefault = selection; } },
     })) Object.assign(new Service(scope, key, true), value);
   } });
   t.after(() => base.dispose());
   await base.inertia;
   function makeAgent(id) {
-    const session = ctx.sessions.create(id, { meta: { cwd: process.cwd() } });
+    const session = inMemorySession(ctx, id);
     const agent = { id, session, ctx, status: 'idle', maintaining: false,
       model: new AgentModel(() => ({ lastUsed: null, pending: session.snapshotEvents().findLast(event => event.type === 'model/selection')?.data ?? null }), session, {
         get provider() { return deploymentDefault.provider; }, get model() { return deploymentDefault.model; },
@@ -128,12 +146,18 @@ async function nativeSelectFixture(t, localGoogle) {
     set blank(value) { blank = value; } };
 }
 
+// The native controller turns Cordis 4.2's AggregateError into a RemoteError;
+// its nested reason is verified directly at the append boundary above.
+const modelRejected = reason => error => error.code === 'session/model-unavailable' && (modern
+  ? error.message === 'one or more listeners of event "internal/dispatch" failed'
+  : reason.test(error.message));
+
 test('native command keeps started modes fixed and pairs blank model choices in both directions', async t => {
   const f = await nativeSelectFixture(t, false);
   const { agent, codex, gemini, commands } = f;
   const { session } = agent;
   const before = session.seq;
-  await assert.rejects(commands.selectModel({ sessionId: agent.id, ...gemini }), error => error.code === 'session/model-unavailable' && /非 Gemini/.test(error.message));
+  await assert.rejects(commands.selectModel({ sessionId: agent.id, ...gemini }), modelRejected(/非 Gemini/));
   assert.equal(session.seq, before);
   assert.equal(f.saved, 0);
   assert.deepEqual(await commands.selectModel({ sessionId: agent.id, ...codex, reasoningEffort: 'high' }), { selected: { ...codex, reasoningEffort: 'high' } });
@@ -181,7 +205,7 @@ test('production native commands leave ordinary modes fixed and guard writing at
   assert.deepEqual(writer.model.current(), localGemini);
   assert.equal(f.saved, 3, 'automatic writing pick never changes the deployment default');
   const beforeRejection = writer.session.seq;
-  await assert.rejects(select(writer, codex), error => error.code === 'session/model-unavailable' && /只能选择 Gemini/.test(error.message));
+  await assert.rejects(select(writer, codex), modelRejected(/只能选择 Gemini/));
   assert.equal(writer.session.seq, beforeRejection);
   assert.equal(f.saved, 3, 'a rejected choice never saves a model default');
   const manual = { ...gemini, reasoningEffort: 'high' };

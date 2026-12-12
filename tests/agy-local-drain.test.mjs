@@ -235,7 +235,7 @@ test('Cordis hot unload preserves concurrent active ACP and hands the completed 
 
 test('Stop and native agent disposal each reap only their own draining ACP', { timeout: 12_000 }, async t => {
   const h = await fixture(t, { ignoreCancel: true });
-  const owned = await h.ctx.agentLoop.createAgent(h.ctx, { sessionId: randomUUID(), meta: { cwd: h.cwd } });
+  const owned = await h.ctx.agents.create({ sessionId: randomUUID(), meta: { cwd: h.cwd } });
   const [stopped, disposed, other] = await Promise.all([h.start('stopped'), h.start('disposed', owned.agent.id), h.start('other')]);
   const oldRecord = h.agent(stopped.id).session;
   await h.reload();
@@ -290,7 +290,7 @@ test('replacement preserves the group-owned LLM, Agents, Tools and attachment se
   const h = await fixture(t, { isolatedServices });
   for (const name of isolatedServices) {
     assert.ok(h.ctx.get(name));
-    assert.equal(h.ctx.root.get(name), undefined);
+    assert.equal((h.ctx[Symbol.for('cordis.root')] ?? h.ctx.root).get(name), undefined);
   }
   const row = await h.start('isolated');
   await h.reload();
@@ -423,7 +423,7 @@ test('the replacement retries the retired lease and can reopen after Windows rel
 
 test('a new Session object waits for the old disk rollback before choosing its binding', { timeout: 12_000 }, async t => {
   const h = await fixture(t);
-  const owned = await h.ctx.agentLoop.createAgent(h.ctx, { sessionId: randomUUID(), meta: { cwd: h.cwd } });
+  const owned = await h.ctx.agents.create({ sessionId: randomUUID(), meta: { cwd: h.cwd } });
   const old = await h.start('late-rollback', owned.agent.id);
   const agent = owned.agent, path = join(h.root, 'agy', agyStateKey(old.id), 'binding.json');
   const stopping = Promise.withResolvers(), blocked = Promise.withResolvers(), release = Promise.withResolvers();
@@ -447,7 +447,7 @@ test('a new Session object waits for the old disk rollback before choosing its b
     await blocked.promise;
     await owned.dispose();
     assert.equal(h.agent(old.id), undefined);
-    const { agent: restored } = await h.ctx.agentLoop.resume(h.ctx, { resumeSessionId: old.id });
+    const { agent: restored } = await h.ctx.agents.resume({ resumeSessionId: old.id });
     assert.notEqual(restored.session, agent.session);
     await get(h.prompt(old.id, 'hold:replacement'));
     await assert.rejects(deadline(h.ready('replacement'), 200, 'rollback pending'), /rollback pending/u);

@@ -255,7 +255,9 @@ test('native ordinary parent can spawn, message, and resume a Gemini child', { t
     assert.equal(reader.header.origin, 'subagent');
     assert.equal(reader.header.parentSession, id);
     const persisted = await reader.read();
-    assert.deepEqual(users(persisted.events)[0].source, { kind: 'user' }, 'native manager child prompt lacks an owner principal or RPC ID');
+    assert.deepEqual(users(persisted.events)[0].source, h.ctx.get('sessionData')
+      ? { kind: 'agent-message', form: 'relay', senderSessionId: id } : { kind: 'user' },
+    'native manager child prompt lacks an owner principal or RPC ID');
   } finally { await reader.close(); }
   const parent = users(h.events(id));
   assert.ok(parent.some(row => row.source.kind === 'agent-message' && row.source.senderSessionId === child.id && contentText(row.content).includes('Gemini child relay')));
@@ -364,7 +366,7 @@ test('failed subagent-settled appends read-only diagnostics to ACP prompt withou
       turn.reply();
     },
   });
-  h.ctx.root[diagKey] = {
+  (h.ctx[Symbol.for('cordis.root')] ?? h.ctx.root)[diagKey] = {
     async resolveDiagnostic(childId) {
       seenChildIds.push(childId);
       if (mode === 'throw') throw new Error('diagnostic lookup failed');
@@ -805,7 +807,7 @@ test('direct plugin wakeup on a Codex subagent cannot relay to its Neon parent',
     nativeSubagents: { spawn: { agentOptions: ORDINARY_SELECTION } },
     async *ordinaryStream(request) {
       const last = request.messages.findLast(message => message.source?.kind !== 'runtime-context');
-      if (last?.source?.kind === 'user') {
+      if (last?.role === 'user' && contentText(last.content).includes('hold live codex child')) {
         workerId = request.sessionId;
         workerLive.resolve();
         await releaseWorker.promise;

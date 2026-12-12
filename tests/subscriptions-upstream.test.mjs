@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { createServer } from 'node:http';
-import { once } from 'node:events';
+import { listenLocalHttp } from '../lib/agy-local-http.js';
 import { zstdDecompressSync } from 'node:zlib';
 import { fetch as fetchHttp } from 'undici';
 import { dirname, join } from 'node:path';
@@ -227,8 +227,7 @@ test('Codex reuses a finished HTTP stream across sessions and preserves the full
     else process.env.DSH_HOME = previous;
     await rm(home, { recursive: true, force: true });
   });
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
+  await listenLocalHttp(server);
   t.mock.method(globalThis, 'fetch', (url, init) => {
     assert.equal(url, 'https://chatgpt.com/backend-api/codex/responses');
     return fetchHttp(`http://127.0.0.1:${server.address().port}/responses`, init);

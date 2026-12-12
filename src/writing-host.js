@@ -4,6 +4,14 @@ import { AGY_NATIVE_PRESET } from './agy-identity.js';
 export const inject = ['agents', 'agentPresets', 'llm', 'sessionController'];
 export const name = 'subscriptions-enhanced-writing';
 
+// The shared account/model catalog moved to settings in DSH 0.3. A read must
+// never invoke initializeDefaultModel or replace a saved deployment default.
+function catalogReader(ctx) {
+  const models = ctx.get?.('modelController');
+  if (typeof models?.catalog === 'function') return () => models.catalog();
+  if (typeof ctx.sessionController?.modelCatalog === 'function') return () => ctx.sessionController.modelCatalog();
+}
+
 /** Host-only policy: no Client service, Slot, endpoint replacement or default write. */
 export class WritingController {
   constructor(ctx, { localGoogle = false } = {}) {
@@ -43,7 +51,9 @@ export class WritingController {
     const preset = this.ctx.agentPresets.composedPreset(agent.ctx);
     if (!this.needsModel(agent, preset)) return;
     signal?.throwIfAborted();
-    const catalog = await this.ctx.sessionController.modelCatalog();
+    const read = catalogReader(this.ctx);
+    if (!read) throw new Error('模型目录尚未就绪，请等待服务启动。');
+    const catalog = await read();
     const selection = matchingSelection(catalog, preset, agent.model.current(), this.localGoogle);
     await this.ctx.llm.resolveCallConfig(selection, signal);
     signal?.throwIfAborted();
@@ -132,9 +142,10 @@ export function apply(ctx, config) {
     const originalList = rawPresets.list;
     if (typeof originalList === 'function') {
       const hasGeminiModel = async () => {
-        if (typeof ctx.sessionController?.modelCatalog !== 'function') return true;
+        const read = catalogReader(ctx);
+        if (!read) return true;
         try {
-          const catalog = await ctx.sessionController.modelCatalog();
+          const catalog = await read();
           return Boolean(catalog?.groups?.some(group => group.models?.some(model => isGemini({ provider: group.provider, model: model.id }))));
         } catch { return false; }
       };

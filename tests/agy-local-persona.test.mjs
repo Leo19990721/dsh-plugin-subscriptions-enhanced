@@ -30,7 +30,8 @@ async function fixture(t) {
     assert.equal(fiber.state, 2);
   }
   await mount(Loader, { baseUrl });
-  await mount(SessionStore);
+  await mount(SessionStore ?? (await load('dsh-session-store')).SessionStore);
+  if (!SessionStore) await mount((await load('dsh-session-data-persisted')).PersistedSessionDataService);
   await mount(SessionProjectionRegistry);
   await mount(AgentRegistry);
   await mount(SystemPrompt, { personaPrefix: 'private global prefix', personaSuffix: 'private global suffix' });

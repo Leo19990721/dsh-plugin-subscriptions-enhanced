@@ -79,7 +79,7 @@ function marker(name, execute = () => 'synthetic-ok', description = name) {
 }
 
 test('installed Windows tools reveal on the same DSH step and restricted sessions can use native file and terminal tools', { timeout: 12_000, skip: process.platform !== 'win32' }, async t => {
-  const pluginPath = join(process.env.DSH_PROFILE_DIR, 'node_modules', 'dsh-windows-mcp', 'lib', 'index.js');
+  const pluginPath = join(process.env.DSH_WINDOWS_MCP_TEST_DIR ?? join(process.env.DSH_PROFILE_DIR, 'node_modules', 'dsh-windows-mcp'), 'lib', 'index.js');
   const desktopNames = ['App', 'Click', 'Clipboard', 'Drag', 'FileSystem', 'Move', 'Process', 'Registry', 'Screenshot',
     'Scroll', 'Shortcut', 'Snapshot', 'Type', 'WaitFor', 'Window', 'ControlStatus', 'Key', 'Dialog'].map(name => `mcp__windows__${name}`);
   const first = Promise.withResolvers();
@@ -381,7 +381,7 @@ test('ASAR Codex child keeps relay authority after a real job notice; the active
       await mount(await import('@deepseek-ai/dsh-tool-pwsh'));
     }, async *ordinaryStream(request) {
       const last = request.messages.findLast(row => row.source?.kind !== 'runtime-context');
-      if (last?.source?.kind === 'user') return yield* nativeCall('pwsh', {
+      if (last?.role === 'user' && last.content.some(row => row.text?.includes('Child jobs fixture'))) return yield* nativeCall('pwsh', {
         description: 'Run a harmless fixture job', command: 'Write-Output synthetic', run_in_background: true,
       });
       if (last.role === 'tool' && !sent) {
@@ -504,7 +504,9 @@ test('cold ASAR Codex child resumes a pending native job notice and relays witho
   const id = await h.create(); good(await h.select(id, GOOGLE)); good(await h.prompt(id, 'Delegate the background check'));
   const pending = await notice.promise;
   const activeChild = h.agent(childId);
-  assert.equal(users(h, childId, 'user')[0].source.rpcId, undefined, 'delegated prompt is not an owner RPC');
+  const childInput = h.events(childId).find(event => event.type === 'user/message' && event.data.content.some(block => block.text?.includes('Start delegated job')));
+  assert.deepEqual(childInput.data.source, h.ctx.get('sessionData') ? { kind: 'agent-message', form: 'relay', senderSessionId: id }
+    : { kind: 'user' }, 'delegated prompt is not an owner RPC');
   assert.ok(h.events(childId).some(event => event.type === 'plugin:subscriptions-enhanced/agy-job-origin' && event.data.origin === 'trusted'));
   await h.idle(id);
   await h.ctx.sessions.flush(h.agent(id).session); await h.ctx.sessions.flush(activeChild.session);
@@ -565,13 +567,19 @@ for (const mixed of [false, true]) test(`native working-directory change closes 
   const changed = Promise.withResolvers(), letFinish = Promise.withResolvers(), opened = [], apis = {};
   let directory, sequence = 0;
   const h = await fixture(t, { nativeWorkingDirectory: true, opened, apis,
-    async mountTools({ mount, cwd }) {
+    async mountTools({ mount, cwd, ctx }) {
       directory = apis.expectedAcpCwd = join(cwd, 'next');
       await mkdir(directory);
-      await mount(await import('@deepseek-ai/dsh-tool-working-directory'));
+      if (!ctx.get('sessionData')) await mount(await import('@deepseek-ai/dsh-tool-working-directory'));
     }, async acpPrompt(turn) {
       if (++sequence === 1) {
-        try { assert.equal(responseText(await invoke(turn, 'working_directory', { cd: directory })), directory); }
+        try {
+          if (h.ctx.get('sessionData')) {
+            // The model tool was removed. Exercise the Host's actual change and inbox notice instead.
+            assert.equal(await h.ctx.workingDirectory.set(h.agent(id), directory, t.signal), directory);
+            assert.ok(h.events(id).some(row => row.type === 'workspace-root/change' && row.data.cwd === directory));
+          } else assert.equal(responseText(await invoke(turn, 'working_directory', { cd: directory })), directory);
+        }
         catch (error) { changed.reject(error); throw error; }
         changed.resolve(); await letFinish.promise;
       }
@@ -605,7 +613,7 @@ test('native /goal child and relay keep native tools; hot disable reaps an activ
       if (prompt.startsWith('<goal_round>')) {
         result(await call(turn, 'subagent', { name: `worker${++round}`, description: 'Delegate in goal round', prompt: 'GOAL_CHILD_START' }));
         finish(turn);
-      } else if (prompt.startsWith('GOAL_CHILD_START')) {
+      } else if (prompt.split('\n').includes('GOAL_CHILD_START')) {
         assert.ok(result(await catalog(turn, 'schedule_create')));
         const rrule = `DTSTART:${new Date(Date.now() + 300_000).toISOString().replace(/[-:]/gu, '').replace(/\.\d{3}/u, '')}\nRRULE:FREQ=DAILY;COUNT=1`;
         const attempted = result(await invoke(turn, 'schedule_create', { title: 'Goal child scope', prompt: 'Do not deliver', rrule, target: 'this_session' }));

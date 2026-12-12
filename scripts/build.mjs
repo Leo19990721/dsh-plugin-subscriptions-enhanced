@@ -3,6 +3,7 @@ import { readFile, writeFile, mkdir, copyFile } from 'node:fs/promises';
 import { dirname, resolve, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
+import { patchAccountRefresh } from './account-refresh-patch.mjs';
 import { patchCatalogFreshness } from './catalog-freshness-patch.mjs';
 import { patchCodexUltrafastClient, patchCodexUltrafastHost } from './codex-ultrafast-patch.mjs';
 import { patchModelsSettings } from './models-settings-patch.mjs';
@@ -28,6 +29,7 @@ function replaceOnce(source, old, next) {
 }
 host = retireAntigravityHost(host);
 host = patchTransport(host, replaceOnce);
+host = patchAccountRefresh(host, replaceOnce);
 host = patchCatalogFreshness(patchOutboundImages(patchSubscriptionQuota(patchCodexUltrafastHost(host, replaceOnce), replaceOnce), replaceOnce), replaceOnce);
 host = 'import * as writing from "./writing-host.js";\nimport * as agy from "./agy-local-plugin.js";\nimport * as codexTaste from "./codex-taste-host.js";\n' + host;
 host = replaceOnce(host, 'const Config = z.object({', `const Config = z.object({
@@ -54,6 +56,30 @@ host = replaceOnce(host, 'const name = "dsh-plugin-subscriptions";', `const name
 host = replaceOnce(host, '\tconst handles = /* @__PURE__ */ new Map();', '\tconst handles = /* @__PURE__ */ new Map();\n\tctx.effect(() => () => { handles.clear(); });');
 host = replaceOnce(host, 'const resolveAttachments = () => ctx.get("attachments");', 'const resolveAttachments = ctx.get.bind(ctx, "attachments");');
 host = replaceOnce(host, 'resolveLlm: () => ctx.get("llm"),', 'resolveLlm: ctx.get.bind(ctx, "llm"),');
+// Pool membership keys are private routing state, never diagnostic labels.
+host = replaceOnce(host, '/** Display form of one member (account shown when pinned). */', '/** Public route label without the subscription account. */');
+host = replaceOnce(host, 'return member.account === void 0 ? `${member.provider}/${member.model}` : `${member.provider}/${member.account}/${member.model}`;', 'return `${member.provider}/${member.model}`;');
+host = replaceOnce(host, 'every member is cooling down; ${cooling.key} (${cooling.reason})', 'every member is cooling down (${cooling.reason})');
+host = replaceOnce(host, 'Account route unavailable: ${this.options.provider}/${account}/${model}', 'Account route unavailable: ${this.options.provider}/${model}');
+host = replaceOnce(host, 'failed to resolve (${error instanceof Error ? error.message : String(error)})', 'failed to resolve (${describeFailure(error)})');
+host = replaceOnce(host, '\t\t\t\tlastFailure = error;\n\t\t\t\tthis.warnOnce(', '\t\t\t\tlastFailure = describeFailure(error);\n\t\t\t\tthis.warnOnce(');
+host = replaceOnce(host, 'has no usable member`, "NO_ADAPTER", { ...lastFailure === void 0 ? {} : { cause: lastFailure } }', 'has no usable member${lastFailure ? ` (${lastFailure})` : ""}`, "NO_ADAPTER"');
+host = replaceOnce(host, `\t\t\t...failure$1?.status === void 0 ? {} : { status: failure$1.status },
+\t\t\t...failure$1?.requestId === void 0 ? {} : { requestId: failure$1.requestId },
+\t\t\t...last === void 0 ? {} : { cause: last.error }`, `\t\t\t...Number.isInteger(failure$1?.status) ? { status: failure$1.status } : {}`);
+host = replaceOnce(host, `/** \`CODE: message\` for an LlmError, the message alone otherwise. */
+function describeFailure(error) {
+\tif (error instanceof LlmError) return \`\${error.code}: \${error.message}\`;
+\treturn error instanceof Error ? error.message : String(error);
+}`, `/** Account routes, arbitrary causes and provider messages are not public pool labels. */
+function describeFailure(error) {
+\tconst code = error instanceof LlmError && (error.code === "NO_ADAPTER" || classifyPoolFailure(error).action === "switch") ? error.code : "TRANSPORT";
+\tconst status = error?.failure?.status ?? error?.status;
+\treturn code + (Number.isInteger(status) && status >= 100 && status < 600 ? " HTTP " + status : "");
+}`);
+for (const suffix of ['is not an object', 'is missing accessToken', 'has no usable accessToken']) {
+  host = replaceOnce(host, 'subscriptions auth store: entry "${provider}/${account}" ' + suffix, 'subscriptions auth store: entry for "${provider}" ' + suffix);
+}
 // Distinguish a failed status read from a confirmed empty account list.
 host = replaceOnce(host, '\t\t\t\tbusy: false,\n\t\t\t\taccounts: [],\n\t\t\t\tdetail:', '\t\t\t\tbusy: false,\n\t\t\t\taccounts: [],\n\t\t\t\tstatusUnavailable: true,\n\t\t\t\tdetail:');
 client = replaceOnce(client, 'id: "dsh-plugin-subscriptions", factory:', `id: ${JSON.stringify(packageName)}, factory:`);
@@ -93,7 +119,7 @@ await mkdir(join(root, 'lib'), { recursive: true });
 await writeFile(join(root, 'lib/index.js'), host);
 await writeFile(join(root, 'lib/client.js'), client);
 for (const name of ['subscription-quota.js', 'remote-quota-host.js', 'codex-taste-host.js', 'codex-taste-texts.json', 'writing-policy.js', 'writing-host.js', 'agy-local-plugin.js', 'agy-local-host.js', 'agy-local-runtime.js', 'agy-local-lifecycle.js',
-  'agy-local-background.js', 'agy-local-context.js', 'agy-local-progress.js', 'agy-local-tool-data.js', 'agy-local-proxy.js', 'agy-local-mcp.js', 'agy-local-lineage.js', 'agy-local-schedule.js', 'agy-local-storage.js', 'agy-local-persona.js', 'agy-local-file-hook.js', 'agy-local-subagent-hook.js',
+  'agy-local-http.js', 'agy-local-background.js', 'agy-local-context.js', 'agy-local-progress.js', 'agy-local-tool-data.js', 'agy-local-proxy.js', 'agy-local-mcp.js', 'agy-local-lineage.js', 'agy-local-schedule.js', 'agy-local-storage.js', 'agy-local-persona.js', 'agy-local-file-hook.js', 'agy-local-subagent-hook.js',
   'agy-ingress.js', 'agy-identity.js', 'agy-launch.js', 'agy-acp-client.js', 'agy-session.js', 'agy-turn-session.js', 'agy-turn-options.js']) {
   await copyFile(join(root, 'src', name), join(root, 'lib', name));
 }

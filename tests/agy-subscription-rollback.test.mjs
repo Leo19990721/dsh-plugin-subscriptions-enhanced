@@ -132,3 +132,39 @@ test('stock rc.5 retains the saved Google route even with an empty inbox and sen
   assert.equal(messages.at(-1).role, 'user');
   assert.deepEqual(messages.at(-1).content, [text(draft)]);
 });
+
+test('stock Host reads V4 external queue records and uses its current ordinary selection when next woken', options, async t => {
+  // Same durable events as a selected external route with an unclaimed prompt.
+  // No ACP runtime is mounted and neither adapter nor request resolves outside this fixture.
+  const h = await createTurnHost(t, { releasedReader: true });
+  const id = SessionId('synthetic-v4-before-rollback');
+  const selected = { provider: 'turn:antigravity', model: 'synthetic-pro' };
+  const queued = createUserMessage({ content: [{ type: 'text', text: 'synthetic-external-queued-marker' }], source: { kind: 'user' } });
+  assert.equal(SESSION_FORMAT_VERSION, 4, 'This characterization is for the released V4 reader');
+  const writer = await h.ctx.sessionPersistence.create({ version: 4, id, createdAt: 1000, isSeeded: false, cwd: h.cwd, agentPreset: 'fixture' });
+  try {
+    await writer.append([
+      { seq: 0, time: 1001, type: 'model/selection', data: selected },
+      { seq: 1, time: 1002, type: 'agent/inbox/spliced', data: { target: 'next-turn', start: 0, inserted: [queued] } },
+    ]);
+  } finally { await writer.close(); }
+  const { agent } = await h.ctx.agents.resume({ resumeSessionId: id, agentOptions: ORDINARY_SELECTION });
+  assert.deepEqual(agent.model.current(), selected);
+  assert.deepEqual(agent.inbox.nextTurn.map(item => item.id), [queued.id]);
+  assert.deepEqual(h.ordinaryCalls, []);
+  assert.equal(h.ledger, undefined);
+
+  assert.deepEqual(ok(await h.select(id, ORDINARY_SELECTION)), { selected: ORDINARY_SELECTION });
+  assert.deepEqual(agent.inbox.nextTurn.map(item => item.id), [queued.id], 'old selectModel does not clear, park or reauthorize the queued item');
+  assert.deepEqual(ok(await h.prompt(id, 'synthetic-ordinary-wakeup')), { accepted: true });
+  await h.idle(id);
+  assert.equal(h.agent(id), agent);
+  assert.deepEqual(agent.inbox.nextTurn, []);
+  assert.deepEqual(h.acpCalls, []);
+  assert.ok(h.ordinaryCalls.length > 0);
+  const first = h.ordinaryCalls[0];
+  assert.equal(first.provider, ORDINARY_SELECTION.provider);
+  assert.equal(first.model, ORDINARY_SELECTION.model);
+  assert.ok(first.messages.some(message => message.role === 'user' && message.content[0]?.text === 'synthetic-external-queued-marker'),
+    'the old reader delivered the previously parked text to the ordinary adapter');
+});

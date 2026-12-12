@@ -31,7 +31,7 @@ const integration = (name, run) => test(name, {
 }, async t => {
   const cli = JSON.parse(await readFile(join(install, 'package.json'), 'utf8'));
   assert.equal(cli.name, '@deepseek-ai/dsh');
-  if (cli.version !== '0.2.2-rc.5') return t.skip(`This characterization targets DSH 0.2.2-rc.5, found ${cli.version}`);
+  t.diagnostic(`DSH ${cli.version} · isolated projection cache and JSONL store`);
   await using resources = new AsyncDisposableStack();
   await run(t, resources);
 });
@@ -82,21 +82,22 @@ async function host(t, resources, { withUploads = false } = {}) {
   await mount(Loader);
   await mount(TypertRegistry);
   await mount({ inject: ['typert'], apply(scope) { scope.typert.register(TYPERT); } });
-  await mount(SessionStore);
-  await mount(SessionProjectionRegistry);
-  await mount(AgentRegistry);
-  await mount(Presets, { default: 'fixture' });
-  await mount(SessionTitleService, { fallbackMaxWords: 1, fallbackMaxBytes: 32, maxTitleBytes: 100 });
   await mount(Storage);
   await mount(storageJson, { root: storageRoot });
   await mount(storageDomain, { backend: 'json' });
   await mount(jsonl, { root: logRoot, compression: 'none' });
+  await mount(SessionStore ?? (await import('@deepseek-ai/dsh-session-store')).SessionStore);
+  if (!SessionStore) await mount((await import('@deepseek-ai/dsh-session-data-persisted')).PersistedSessionDataService);
+  await mount(SessionProjectionRegistry);
+  await mount(AgentRegistry);
+  await mount(Presets, { default: 'fixture' });
+  await mount(SessionTitleService, { fallbackMaxWords: 1, fallbackMaxBytes: 32, maxTitleBytes: 100 });
   await mount(Workspace);
   await mount(Query, { path: ':memory:', openAt: 'never' });
   await mount(LlmRuntime);
   await mount(Access);
   if (withUploads) {
-    const [{ HostConnectionService }, { LocalAttachmentStore }, { CommandRuntime }, { FileUploads }] = await Promise.all([
+    const [{ HostConnectionService, ConnectionAuthentication }, { LocalAttachmentStore }, { CommandRuntime }, { FileUploads }] = await Promise.all([
       import('@deepseek-ai/dsh-client-connection'), import('@deepseek-ai/dsh-attachment-local'),
       import('@deepseek-ai/dsh-commands'), import('@deepseek-ai/dsh-client-file-upload'),
     ]);
@@ -104,13 +105,14 @@ async function host(t, resources, { withUploads = false } = {}) {
     // fixture directory. Connection receives an in-process Peer, no sockets.
     await mount(LocalAttachmentStore, { dshHome: cwd });
     await mount(CommandRuntime);
-    await mount({ name: 'in-process connection', apply(scope) {
+    if (ConnectionAuthentication) await mount(ConnectionAuthentication);
+    await mount({ name: 'in-process connection', inject: ConnectionAuthentication ? ['connection.authentication'] : [], apply(scope) {
       new HostConnectionService(scope, [], { isAuthenticated: () => false, authenticateApi: () => undefined });
     } });
     await mount(FileUploads);
   }
   await mount(Gateway, {});
-  await mount(Controller, { nativeOpen: false });
+  await mount(Controller, SessionStore ? { nativeOpen: false } : {});
   const { ctx: owner } = await mount({ name: 'live-only session fixture owner', inject: ['sessions'], apply() {} });
   const domain = projectionCacheDomainSpec.name;
   const tableDir = join(storageRoot, domain, 'sessions');
@@ -147,7 +149,16 @@ async function host(t, resources, { withUploads = false } = {}) {
   }
   async function ordinary() {
     const id = `ordinary-${randomUUID()}`;
-    const session = owner.sessions.prepare(id, { meta: { cwd } });
+    let session;
+    if (SessionStore) session = owner.sessions.prepare(id, { meta: { cwd } });
+    else {
+      const { ArraySessionData } = await import('@deepseek-ai/dsh-session-data');
+      const { buildSessionHeader, checkSessionLog } = await import('@deepseek-ai/dsh-session');
+      const data = new ArraySessionData(checkSessionLog(id, buildSessionHeader(id, { cwd }), [], undefined, 'snapshot'), ctx.sessionData);
+      resources.defer(() => data.close());
+      session = owner.sessions.prepare(data, { mode: 'create' });
+      await data.flush();
+    }
     const detach = owner.sessions.enter(session);
     resources.defer(detach);
     const empty = await checkpointAfter(id, () => owner.sessions.announce(session));
@@ -192,6 +203,13 @@ async function host(t, resources, { withUploads = false } = {}) {
   };
 }
 
+function cachedSnapshot(ctx, header, keys) {
+  if (ctx.sessionProjectionCache.cachedSnapshot) return ctx.sessionProjectionCache.cachedSnapshot(header, keys);
+  const { asOfSeq, values, meta } = ctx.sessionProjections.getProjectionsFromCache(header, keys);
+  assert.equal(meta.title.error, false);
+  return { asOfSeq, values };
+}
+
 function assertStored(record, first, watermark, title, last = first, count = 1) {
   assert.equal(record.rows.title.seq, watermark);
   assert.equal(record.rows.title.val, title);
@@ -203,7 +221,7 @@ function assertStored(record, first, watermark, title, last = first, count = 1) 
   });
 }
 
-integration('shared rc.5 cache blocks Gemini before publication; ordinary turn/end still stores the first full message', async (t, resources) => {
+integration('shared projection cache blocks Gemini before publication; ordinary turn/end still stores the first full message', async (t, resources) => {
   const h = await host(t, resources);
   await assertAgyNativeSupport(h.owner); // Same native capability graph, before the cache mounts.
   await h.mountCache();
@@ -217,7 +235,7 @@ integration('shared rc.5 cache blocks Gemini before publication; ordinary turn/e
   const blocked = { code: 'agy/native-unavailable', message: /共享会话投影缓存/ };
   const shadow = h.owner.isolate('sessionProjectionCache');
   assert.equal(shadow.get('sessionProjectionCache', false), undefined);
-  assert.equal(h.original(shadow.root.get('sessionProjectionCache', false)), h.original(cache));
+  assert.equal(h.original((shadow[Symbol.for('cordis.root')] ?? shadow.root).get('sessionProjectionCache', false)), h.original(cache));
   for (const owner of [h.owner, shadow]) {
     await assert.rejects(assertAgyNativeSupport(owner), blocked);
     await assert.rejects(publishAgyAgent(owner, {
@@ -243,7 +261,7 @@ integration('shared rc.5 cache blocks Gemini before publication; ordinary turn/e
   const afterTurn = await h.checkpointAfter(session.id, () => { terminal = h.end(session, 1); });
   assertStored(afterTurn, first, terminal.seq, 'Synthetic');
   // The displayed title is truncated, and its private input is still on disk.
-  assert.deepEqual(cache.cachedSnapshot(session.header, ['title', 'titleInput']), {
+  assert.deepEqual(cachedSnapshot(h.ctx, session.header, ['title', 'titleInput']), {
     asOfSeq: terminal.seq, values: { title: 'Synthetic' },
   });
   const manual = 'Manual ordinary title';
@@ -251,7 +269,7 @@ integration('shared rc.5 cache blocks Gemini before publication; ordinary turn/e
   const second = h.begin(session, 2, 'Synthetic later prompt with different text');
   const afterRename = await h.checkpointAfter(session.id, () => { terminal = h.end(session, 2); });
   assertStored(afterRename, first, terminal.seq, manual, second, 2);
-  assert.equal(cache.cachedSnapshot(session.header).values.title, manual);
+  assert.equal(cachedSnapshot(h.ctx, session.header).values.title, manual);
   assert.ok(h.writes.every(write => write.key === session.id));
   await h.noJsonl();
 });
@@ -273,7 +291,7 @@ integration('detaching an open, manually titled Session queues its first full me
   assertStored(detached, first, first.seq, manual);
   assert.deepEqual(h.writes.map(write => write.value), [empty, detached]);
   await h.mountCache();
-  assert.deepEqual(h.ctx.sessionProjectionCache.cachedSnapshot(session.header, ['title']), {
+  assert.deepEqual(cachedSnapshot(h.ctx, session.header, ['title']), {
     asOfSeq: first.seq, values: { title: manual },
   });
   await h.noJsonl();
@@ -286,7 +304,9 @@ integration('stopping the cache before detaching leaves an uncheckpointed open t
   const manual = 'Title before cache stops';
   h.ctx.sessionTitle.rename(session, manual);
   const first = h.begin(session, 1, 'Synthetic uncheckpointed ordinary first message');
-  assert.deepEqual(h.ctx.sessionProjections.checkpoint(session).titleInput.val.first,
+  const input = session.readonlyView ? session.readonlyView().getStates().states.titleInput
+    : h.ctx.sessionProjections.checkpoint(session).titleInput.val;
+  assert.deepEqual(input.first,
     { seq: first.seq, text: first.data.content[0].text });
 
   await cacheFiber.dispose(); // Cancels the dirty interval; detach now has no cache listener.

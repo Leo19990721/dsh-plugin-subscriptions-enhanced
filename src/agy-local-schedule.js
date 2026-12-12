@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { join, normalize } from 'node:path';
 import { LlmError } from '@deepseek-ai/dsh-llm';
-import { scheduleOccurrences } from './agy-local-context.js';
+import { agyHostRoot, scheduleOccurrences } from './agy-local-context.js';
 import { agyPathKey, isLocalAgyPath } from './agy-launch.js';
 
 const ledgerWriters = Symbol.for('dsh-subscriptions-enhanced.agy-ledger-writers');
@@ -33,7 +33,7 @@ export function installScheduleAdmission(ctx, dataDir, enabled, profileDir, file
   const profile = normalize(profileDir || dataDir);
   const profileKey = createHash('sha256').update(process.platform === 'win32' ? profile.toLowerCase() : profile).digest('hex');
   const file = join(dataDir, `scheduler-admission-${profileKey}.json`);
-  const writers = (ctx.root ?? ctx)[ledgerWriters] ??= new Map();
+  const writers = agyHostRoot(ctx)[ledgerWriters] ??= new Map();
   const key = agyPathKey(file), writer = {};
   let ledger = writers.get(key);
   if (!ledger) {
@@ -367,12 +367,16 @@ export function installScheduleAdmission(ctx, dataDir, enabled, profileDir, file
     for (const [id, ids] of candidates) {
       if (!ownsLedger() || !enabled()) return;
       if (scope.get('workspaceRegistry')?.archivedSessionIds.includes(id) || recovery.has(id)) continue;
-      const inspect = scope.get('sessionQuery')?.inspectSession;
-      if (typeof inspect !== 'function') return;
       let eligible;
       try {
-        eligible = await scope.sessionQuery.inspectSession(id, session => {
-          if (!ownsLedger()) return false;
+        const observation = await scope.sessionQuery.observeSession(id, { signal: lifecycle.signal });
+        try {
+          if (!ownsLedger()) return;
+          const { header, inheritedEventCount, projections } = observation;
+          if (header.id !== id || projections?.meta?.modelSelection?.error) continue;
+          // Reconcile only this immutable cut; observing a cold session must not resume it.
+          const session = { id, header, inheritedEventCount,
+            snapshotEvents: start => observation.events.slice(start) };
           const relayIds = new Set([...ids].filter(messageId => isCallback(rows.get(identity(session, messageId)))));
           if (relayIds.size) {
             // Keep unresolved claims; prune only missing or terminal occurrences.
@@ -384,11 +388,11 @@ export function installScheduleAdmission(ctx, dataDir, enabled, profileDir, file
             }
             if (dirty) save();
           }
-          if (session.header.origin === 'subagent') return false;
-          const model = scope.get('sessionProjections')?.snapshot(session, ['modelSelection']).values.modelSelection;
+          if (header.origin === 'subagent') continue;
+          const model = projections?.values.modelSelection;
           const pendingWork = recoverable(session, ids, true);
-          return (model?.next ?? model?.pending ?? model?.lastUsed)?.provider === 'antigravity' && pendingWork.length > 0 ? ids : false;
-        }, lifecycle.signal);
+          eligible = (model?.next ?? model?.pending ?? model?.lastUsed)?.provider === 'antigravity' && pendingWork.length > 0 ? ids : false;
+        } finally { observation[Symbol.dispose](); }
       } catch (error) {
         if (ownsLedger() && error?.code === 'SESSION_QUERY_SESSION_NOT_FOUND') {
           let dirty = false;

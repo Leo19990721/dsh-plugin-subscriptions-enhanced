@@ -13,7 +13,7 @@ import { AGY_API, AGY_METHOD } from '../lib/agy-ingress.js';
 import { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy';
 import { setApprovalPolicy } from '@deepseek-ai/dsh-user-approval';
 import { apply as applyGoogle } from '../lib/agy-local-plugin.js';
-import { agyMcpDeclarations, agyMcpTerminalTools, agyMcpTools, mcpToolResult } from '../lib/agy-local-mcp.js';
+import { agyMcpDeclarations, agyMcpTerminalTools, agyMcpTools, captureAgyToolSet, mcpToolResult } from '../lib/agy-local-mcp.js';
 import { mountLocalGoogle } from '../lib/agy-local-host.js';
 import { AGY_TOOL_CARD, AGY_TOOL_RECORD } from '../lib/agy-local-tool-data.js';
 import { agyToolDefinition } from '../src/agy-tool-cards-client.js';
@@ -236,6 +236,35 @@ test('default discovery honors native scope and bridges single-call Host tools, 
   for (const prefixes of [[], ['remote'], ['office']]) assert.equal(agyMcpTools(ctx, agent, toolSet, prefixes).size, 0);
 });
 
+test('native tool revocation and PTC roots never expose hidden bindings to MCP', async t => {
+  const h = await createTurnHost(t, { releasedReader: true, localMcpMarker: 'private binding' });
+  const agent = h.agent(await h.create());
+  const { tools } = h.ctx;
+  const capture = () => captureAgyToolSet(tools, { agent, modelSelection: ORDINARY_SELECTION, signal: t.signal });
+  const snapshot = await capture();
+  const name = 'mcp__custom-server__fixture';
+  try {
+    assert.ok(agyMcpTools(h.ctx, agent, snapshot).has(name));
+    const release = agent.ctx.get('tools').restrict({ deny: [name] });
+    try {
+      const restricted = await capture();
+      try { assert.equal(agyMcpTools(h.ctx, agent, restricted).has(name), false); }
+      finally { restricted.dispose?.(); }
+    } finally { await release(); }
+    if (typeof tools.setRoot === 'function') {
+      const { PtcToolRegistry } = await import('@deepseek-ai/dsh-tool-registry-ptc');
+      const registry = new PtcToolRegistry(agent.ctx, { name: 'run_code', runtime: { language: 'typescript' } });
+      const clear = agent.ctx.get('tools').setRoot(registry);
+      try {
+        const ptc = await capture();
+        assert.deepEqual(ptc.declarations.map(row => row.name), ['run_code']);
+        assert.equal(agyMcpTools(h.ctx, agent, ptc).size, 0);
+        assert.equal(agyMcpTools(h.ctx, agent, snapshot).has(name), false, 'old root declaration revoked');
+      } finally { await clear(); }
+    }
+  } finally { snapshot.dispose?.(); }
+});
+
 test('Desktop permission switches replace the ACP bridge and expose the installed shell across all permission modes', { timeout: 25_000 }, async t => {
   let prompting;
   const h = await createTurnHost(t, { releasedReader: true, desktopRequests: true, nativeWorkingDirectory: true, withWorkingDirectory: true,
@@ -319,7 +348,7 @@ test('MCP conversion preserves ordered text, raster bytes, and reviewed structur
     structuredContent: { images: ['image'] }, isError: false,
   });
   assert.deepEqual((await mcpToolResult({}, 'mcp__fixture__get', { ...result, content: [], value: { structuredContent: { nested: [1] } } })).structuredContent, { nested: [1] });
-  for (const name of ['read_image', 'image_generate', 'local_list_sessions', 'local_read_session', 'local_create_session',
+  for (const name of ['document_render', 'document_convert', 'document_recalculate', 'read_image', 'image_generate', 'local_list_sessions', 'local_read_session', 'local_create_session',
     'local_send_message', 'local_wait_sessions', 'local_interrupt_session', 'local_get_operation']) {
     assert.deepEqual((await mcpToolResult({}, name, { isError: false, content: [], value: { attachmentId: 'att-1' } })).structuredContent, { attachmentId: 'att-1' });
   }
@@ -405,7 +434,7 @@ test('installed DSH ToolExecutionPipeline publishes todo and file events and kee
       const fs = ctx.fs;
       Object.assign(fs, {
         async lstat(file, options) { const found = await lstat(resolve(options.cwd, file)); return { type: found.isFile() ? 'file' : 'directory' }; },
-        resolve: (file, options) => resolve(options.cwd, file),
+        resolve: (file, options) => resolve(options?.cwd ?? cwd, file),
         async stat(file) { const found = await stat(file); return { type: found.isFile() ? 'file' : 'directory' }; }, processPath: path => path,
       });
       const [todo, present, ask, service] = await Promise.all(['dsh-tool-todo', 'dsh-tool-present', 'dsh-tool-ask-user', 'dsh-user-questions']

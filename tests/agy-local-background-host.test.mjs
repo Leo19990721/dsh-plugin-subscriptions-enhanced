@@ -66,6 +66,31 @@ test('native followup drains synchronous post-response frames and repeated waves
   assert.equal(h.agent(id).status, 'idle'); assert.equal(h.ordinaryCalls.length, 0);
 });
 
+test('background permission and MCP calls keep the direct tool identity of the dispatched prompt', { timeout: 10_000 }, async t => {
+  const replied = Promise.withResolvers(), executed = [];
+  const name = 'image_generate';
+  const register = (ctx, version) => ctx.tools.register({
+    name, description: 'Same schema', parameters: { type: 'object', properties: {}, additionalProperties: false },
+    output: { schema: { type: 'string' }, render: (_args, value) => [text(value)] },
+    execute() { executed.push(version); return version; },
+  });
+  let release;
+  const h = await fixture(t, {
+    localPermissions: { mode: 'read-only', approval: 'never' },
+    mountTools({ ctx }) { release = register(ctx, 'original'); },
+    apis: { onPermissionReply(id, value) { if (id === 'replacement') replied.resolve(value.outcome); } },
+  });
+  const turn = await start(h), server = turn.mcpServers[0];
+  release(); register(h.ctx, 'replacement');
+  turn.ask('replacement', { toolCallId: 'replacement', kind: 'other', name: `mcp_${server.name}_${name}` });
+  const decision = await replied.promise;
+  const response = await rpc(server, 'tools/call', { name, arguments: {} });
+  turn.update('finished'); turn.delta(usage); await h.idle(h.id);
+  assert.deepEqual(executed, []);
+  assert.deepEqual(decision, { outcome: 'selected', optionId: 'deny' });
+  assert.equal(response.error?.code, -32602);
+});
+
 test('a background-admitted Gemini parent can dispatch and resume a real native DSH subagent', { timeout: 12000 }, async t => {
   const childGate = Promise.withResolvers(); t.after(() => childGate.resolve());
   const h = await fixture(t, { nativeSubagents: { spawn: { agentOptions: model } }, send(turn) {

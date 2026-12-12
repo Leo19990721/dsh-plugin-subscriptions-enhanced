@@ -1,6 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isDeepStrictEqual } from 'node:util';
-import { exactKeys, isAgyBrowserRequest } from './agy-ingress.js';
+import { agyBrowserPeer, exactKeys, isAgyBrowserRequest } from './agy-ingress.js';
 
 const MAX_BODY = 512 * 1024;
 const MAX_TEXT = 64 * 1024;
@@ -98,7 +98,7 @@ export function observeAgySubscriptionRequests(ctx) {
       const evidence = storage.getStore();
       const request = evidence?.request;
       if (!evidence?.active || !evidence.browser || evidence.used || !request || request.sessionId !== agent.id || evidence.peer.signal.aborted
-        || evidence.peer !== ctx.connection.browserPeer || ctx.connection.allowsRemoteAuthorities !== false
+        || !agyBrowserPeer(ctx, evidence.peer) || ctx.connection.allowsRemoteAuthorities !== false
         || inserted.source?.kind !== 'user' || inserted.source.principal !== undefined) return;
       if (previous === undefined) {
         if (evidence.method !== 'prompt' || request.mode !== 'queue' || target !== 'next-turn' || evidence.agent !== agent

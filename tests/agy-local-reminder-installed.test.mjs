@@ -291,7 +291,7 @@ test('Desktop V4: plugin-origin Gemini dispatch, send_message, settlement and na
           return { done: job.promise, cancel: () => job.resolve({ status: 'killed' }) };
         } });
       } finally { releaseWorker.resolve(); }
-    } else if (body.startsWith('PLUGIN_WORK_ASSIGNMENT')) {
+    } else if (body.split('\n').includes('PLUGIN_WORK_ASSIGNMENT')) {
       workerActive.resolve();
       await releaseWorker.promise;
     } else if (body.includes('PLUGIN_WORK_CONTINUE')) {

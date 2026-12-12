@@ -111,16 +111,28 @@ test('on-demand discovery tracks current exact tools, while cached direct declar
     async execute(args, exec) { assert.ok(exec.agent); callsByTool.push([exec.name, args.value, args.details]); return args.value; },
   });
   const fixtureTools = Array.from({ length: 90 }, (_, i) => def(`mcp__fixture__tool_${i}`, `Large tool ${i} — ${'参数'.repeat(800)}`));
-  let registerCore;
+  let registerCore, refresh = () => {};
   const h = await fixture(t, { localMcpMarker: 'keeps the bridge mounted', async mountTools({ ctx }) {
     for (const tool of fixtureTools) ctx.tools.register(tool);
-    ctx.tools.register(def(browser, 'Take a Playwright accessibility snapshot'), { when: () => activeBrowser });
-    registerCore = () => ctx.tools.register(def('image_generate', `Core version ${coreVersion}`), { when: () => activeCore });
+    const { AgentToolRegistry } = await import('@deepseek-ai/dsh-tools/pipeline');
+    const conditional = AgentToolRegistry ? new AgentToolRegistry() : ctx.tools;
+    if (AgentToolRegistry) {
+      ctx.tools.include(conditional);
+      refresh = () => {
+        for (const agent of ctx.agents.list()) conditional.set(agent, [
+          ...(activeBrowser ? [browser] : []), ...(activeCore ? ['image_generate'] : []),
+        ]);
+      };
+      ctx.on('agent/created', refresh, { global: true });
+    }
+    conditional.register(def(browser, 'Take a Playwright accessibility snapshot'), { when: () => activeBrowser });
+    registerCore = () => conditional.register(def('image_generate', `Core version ${coreVersion}`), { when: () => activeCore });
   }, acpPrompt: turn => check.resolve(turn) });
   let offCore = registerCore();
   const id = await h.create();
   ok(await h.select(id, selection));
   async function inTurn(callback) {
+    refresh();
     check = Promise.withResolvers();
     ok(await h.prompt(id, 'synthetic discovery test'));
     const turn = await Promise.race([check.promise, h.idle(id).then(() => assert.fail(JSON.stringify(end(h, id))))]);
@@ -170,7 +182,7 @@ test('on-demand discovery tracks current exact tools, while cached direct declar
   });
   assert.equal(endpoints[1], endpoints[0], 'on-demand-only changes keep the ACP connection');
   activeCore = true;
-  const idleListing = await inTurn(async ({ listing, call, invoke }) => {
+  const idleListing = await inTurn(async ({ listing, call, invoke, catalog }) => {
     const rows = await listing();
     assert.deepEqual(rows.map(tool => tool.name), ['tool_catalog', 'tool_call', 'image_generate']);
     assert.ok(rows.every(row => row._meta['antigravity/alwaysLoad'] === true));
@@ -180,13 +192,24 @@ test('on-demand discovery tracks current exact tools, while cached direct declar
     offCore();
     assert.equal((await invoke('image_generate', '{"value":"revoked"}')).error.code, -32602);
     assert.equal((await listing()).at(-1).description, 'Core version 1', 'a withdrawn definition cannot poison the generation schema cache');
+    offCore = registerCore(); // Same name and schema, different native definition.
+    refresh();
+    assert.equal((await call('image_generate', { value: 'replaced' })).error?.code, -32602, 'direct call must not run its replacement');
+    assert.equal((await invoke('image_generate', '{"value":"replaced fallback"}')).error?.code, -32602);
+    assert.equal((await catalog({ name: 'image_generate' })).code, -32602);
+    activeBrowser = true;
+    refresh();
+    assert.equal((await invoke(browser, '{"value":"lazy reveal"}')).result.isError, false);
   });
   assert.equal((await idleListing()).at(-1).name, 'image_generate', 'declared schemas remain stable during idle refresh');
+  await inTurn(async ({ call }) => assert.equal((await call('image_generate', { value: 'next prompt' })).result.isError, false));
+  assert.equal(endpoints[3], endpoints[2], 'the new prompt refreshes identities without reopening identical declarations');
+  offCore();
   coreVersion = 2;
   offCore = registerCore();
   await inTurn(async ({ listing }) => assert.equal((await listing()).at(-1).description, 'Core version 2'));
   assert.notEqual(endpoints[2], endpoints[1], 'new core declaration required reopening');
-  assert.notEqual(endpoints[3], endpoints[2], 'same-name definition with changed schema/description required reopening');
+  assert.notEqual(endpoints[4], endpoints[3], 'same-name definition with changed schema/description required reopening');
   assert.equal(new Set(turnIds).size, 1, 'reopen uses the same durable ACP conversation');
   const [first, ...resumed] = h.acpCalls.flatMap(({ method, params }) =>
     ['session/new', 'session/resume'].includes(method) ? params.mcpServers : []);
@@ -195,7 +218,8 @@ test('on-demand discovery tracks current exact tools, while cached direct declar
   assert.ok(resumed.every(server => server.name === first.name), 'reopening keeps the session namespace');
   assert.equal(new Set([first, ...resumed].map(server => server.headers[0].value)).size, 3, 'each bridge has an independent Bearer token');
   assert.deepEqual(callsByTool, [[browser, '按需调用 — 🎨', { '多语言': [{ text: '中文 "引号"', count: 2 }, null, true] }],
-    ['image_generate', 'direct', undefined], ['image_generate', 'fallback', undefined]]);
+    ['image_generate', 'direct', undefined], ['image_generate', 'fallback', undefined],
+    [browser, 'lazy reveal', undefined], ['image_generate', 'next prompt', undefined]]);
 });
 
 test('catalog retries transient failures after cooldown and broadcasts recovery', async t => {
@@ -330,7 +354,7 @@ test('local recovery wakes the installed catalog on change only, and stops on re
   await advance(3_000);
   assert.deepEqual(updates, [selection.provider]);
   assert.equal(probes, 3);
-  const catalog = ok(await h.post('session', 'modelCatalog', {})).groups.find(row => row.id === selection.provider);
+  const catalog = ok(await h.modelCatalog()).groups.find(row => row.id === selection.provider);
   assert.deepEqual(catalog.models.map(row => row.id), ['gemini-3.1-pro-high', 'gemini-3-flash']);
   const ready = observations;
   await advance(9_000);
@@ -1012,7 +1036,7 @@ test('stock DSH chat switches to Gemini and streams two turns in the same ACP co
   } });
   const id = await h.create();
   const session = h.agent(id).session;
-  const catalog = ok(await h.post('session', 'modelCatalog', {}));
+  const catalog = ok(await h.modelCatalog());
   const group = catalog.groups.find(row => row.id === selection.provider);
   assert.equal(group.name, 'Google Antigravity');
   assert.ok(group.models.some(row => row.id === selection.model));
@@ -1094,7 +1118,7 @@ test('native model catalog advertises exact ACP efforts; a stored xhigh downgrad
     config[1].options = changed.currentValue === flash.model ? effortRows('low', 'medium', 'high') : effortRows('low', 'medium', 'high', 'xhigh');
   } } });
   const id = await h.create();
-  const catalog = ok(await h.post('session', 'modelCatalog', {})).groups.find(row => row.id === 'antigravity').models;
+  const catalog = ok(await h.modelCatalog()).groups.find(row => row.id === 'antigravity').models;
   assert.deepEqual(catalog.find(row => row.id === neon.model).reasoning,
     { efforts: ['low', 'medium', 'high', 'xhigh'].map(id => ({ id, name: id })), defaultEffort: 'low' });
   assert.deepEqual(catalog.find(row => row.id === flash.model).reasoning,
@@ -1138,7 +1162,7 @@ test('installed Antigravity catalog, standard Claude selection and thought-level
   await taste.await();
   assert.equal(taste.state, 2);
   const id = await h.create();
-  const google = ok(await h.post('session', 'modelCatalog', {})).groups.find(row => row.id === 'antigravity');
+  const google = ok(await h.modelCatalog()).groups.find(row => row.id === 'antigravity');
   assert.deepEqual(google.models.map(({ id, name }) => [id, name]).sort(),
     [[opus.model, 'Claude Opus 5.5'], [sonnet.model, 'Claude Sonnet 5.5'], [selection.model, 'Gemini 3 Flash']]);
   for (const { value } of claudeModels) {
@@ -1150,9 +1174,15 @@ test('installed Antigravity catalog, standard Claude selection and thought-level
   assert.equal(calls(h).length, 0, 'catalog capability probes do not send a prompt');
   const writingId = await h.create({ agentPreset: 'writing' });
   assert.equal(h.agent(writingId).model.current().model, selection.model);
+  const prior = h.agent(writingId).model.current();
+  const defaults = [...h.selects];
   const rejected = await h.select(writingId, opus);
   assert.equal(rejected.ok, false);
-  assert.match(rejected.error.message, /写作模式只能选择 Gemini/u);
+  assert.equal(rejected.error.code, 'session/model-unavailable');
+  if (h.ctx.get('modelController')) assert.equal(rejected.error.message, 'one or more listeners of event "internal/dispatch" failed');
+  else assert.match(rejected.error.message, /写作模式只能选择 Gemini/u);
+  assert.deepEqual(h.agent(writingId).model.current(), prior);
+  assert.deepEqual(h.selects, defaults);
 
   const chosen = { ...opus, reasoningEffort: 'medium' };
   assert.deepEqual(ok(await h.select(id, chosen)), { selected: chosen });

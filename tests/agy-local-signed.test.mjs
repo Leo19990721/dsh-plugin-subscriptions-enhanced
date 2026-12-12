@@ -66,7 +66,7 @@ test('the built bundle streams local file tools and restores the official conver
   await writeFile(join(h.root, 'fixture-rules.md'), `# Synthetic rule\nIf the user asks for the global rules marker, it is ${global}. Do not open this file.\n`);
   const id = await h.create();
   const session = h.agent(id).session;
-  const catalog = ok(await h.post('session', 'modelCatalog', {}));
+  const catalog = ok(await h.modelCatalog());
   assert.ok(catalog.groups.some(group => group.id === selected.provider && group.models.some(row => row.id === model)), 'agy reported the requested Gemini');
   ok(await h.select(id, ORDINARY_SELECTION));
   ok(await h.prompt(id, `The previous-model marker to carry forward is ${history}.`));

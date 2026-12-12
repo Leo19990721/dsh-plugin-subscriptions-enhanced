@@ -78,17 +78,33 @@ test('pool peek prefers fresh samples, uses the lowest remaining window, and dis
   assert.equal(peekGoogleQuota(undefined, NOW).status, 'unavailable');
 });
 
-test('Google background refresh needs a ready account and due quota, without duplicating a running refresh', () => {
-  const google = { health: () => ({ status: 'ready' }), remotePeek: () => ({ busy: false }), peek: () => ({ status: 'unavailable', windows: [] }) };
-  assert.equal(shouldRefreshGoogleQuota(google, NOW), true);
-  assert.equal(shouldRefreshGoogleQuota({ ...google, health: () => ({ status: 'signed-out' }) }, NOW), false);
-  assert.equal(shouldRefreshGoogleQuota({ ...google, remotePeek: () => ({ busy: true }) }, NOW), false);
-  const fresh = { ...google, peek: () => ({ status: 'ok', updatedAt: new Date(NOW).toISOString(), windows: [] }) };
+test('historical empty pool windows do not establish current exhaustion after reset or refresh failure', () => {
+  const entry = { at: NOW, snapshot: { windows: [{ kind: 'weekly', usedPercent: 100, resetsAt: Date.parse(resetAt) }] } };
+  const quota = createSubscriptionQuota({ poolPeek: (_provider, now) => summarizePoolQuota([entry], now) });
+  const row = now => quota.peek('codex', now).providers[0];
+  assert.equal(row(NOW).health, 'exhausted');
+  for (const now of [Date.parse(resetAt), NOW + 1]) {
+    if (now === NOW + 1) entry.expired = true;
+    const previous = row(now);
+    assert.equal(previous.status, 'stale');
+    assert.equal(previous.health, 'degraded');
+    assert.equal(previous.unavailableReason, 'quota_stale');
+    assert.equal(previous.exhaustedGroups, undefined);
+    assert.equal(previous.windows[0].remainingPercent, 0);
+  }
+  entry.expired = false;
+  entry.snapshot.windows[0].usedPercent = 20;
+  assert.equal(row(NOW + 2).health, 'healthy');
+});
+
+test('Google quota is due when missing, aged, or a known reset boundary passes', () => {
+  assert.equal(shouldRefreshGoogleQuota({ status: 'unavailable', windows: [] }, NOW), true);
+  const fresh = { status: 'ok', updatedAt: new Date(NOW).toISOString(), windows: [] };
   assert.equal(shouldRefreshGoogleQuota(fresh, NOW), false);
-  const oldReset = { ...google, peek: () => ({ status: 'stale', updatedAt: new Date(NOW).toISOString(),
-    windows: [{ resetAt: new Date(NOW - 1).toISOString() }] }) };
+  const oldReset = { ...fresh, status: 'stale', windows: [{ resetAt: new Date(NOW - 1).toISOString() }] };
   assert.equal(shouldRefreshGoogleQuota(oldReset, NOW), false, 'an already passed reset in a newly fetched sample should not cause another request');
   assert.equal(shouldRefreshGoogleQuota(oldReset, NOW + 300_000), true);
+  assert.equal(shouldRefreshGoogleQuota({ ...oldReset, updatedAt: new Date(NOW - 2).toISOString() }, NOW), true);
 });
 
 test('subscription_quota_status surfaces health, cooldowns, exhausted groups, and codex free no_routes without leaks', () => {
@@ -215,6 +231,35 @@ test('subscription_quota_status surfaces health, cooldowns, exhausted groups, an
   });
   allZero.setPublicRoutes('claude', ['claude-opus-5']);
   assert.equal(allZero.peek('claude', NOW).providers[0].health, 'exhausted');
+});
+
+test('Google quota health separates known route coverage from cache failures and expired samples', () => {
+  const expired = new Date(NOW - 1).toISOString();
+  const window = (group, remainingPercent, reset = resetAt) => ({ group, period: 'weekly', remainingPercent, resetAt: reset });
+  const view = (windows, publicRoutes, health = { status: 'ready' }, status = 'ok') => createSubscriptionQuota({
+    googlePeek: () => ({ status, updatedAt: new Date(NOW).toISOString(), windows }),
+    googleRoutes: () => publicRoutes, googleHealth: () => health,
+  }).peek('antigravity', NOW).providers[0];
+  const both = ['gemini-4-neon', 'claude-opus-5-5'];
+  const geminiUsed = [window('gemini', 0)];
+  assert.equal(view(geminiUsed, both).health, 'degraded', 'a Gemini-only sample does not exhaust an unobserved Claude model');
+  assert.deepEqual(view(geminiUsed, both).exhaustedGroups, ['gemini']);
+  assert.equal(view(geminiUsed, [both[0]]).health, 'exhausted');
+  assert.equal(view([...geminiUsed, window('claude-gpt', 0)], both).health, 'exhausted');
+  assert.equal(view([window('gemini-4-neon', 0)], [both[0], 'gemini-4-hydrogen']).health, 'degraded');
+  assert.equal(view([window('other', 0)], [both[0]]).health, 'degraded');
+  const stale = view([window('gemini', 0, expired)], both, { status: 'ready' }, 'stale');
+  assert.equal(stale.health, 'degraded');
+  assert.equal(stale.exhaustedGroups, undefined);
+  assert.equal(stale.unavailableReason, 'quota_stale');
+  assert.equal(view([], both, { status: 'ready' }, 'unavailable').health, 'degraded');
+  const failed = view([], both, { status: 'ready', quotaFailed: true }, 'unavailable');
+  assert.equal(failed.health, 'degraded');
+  assert.equal(failed.unavailableReason, 'quota_refresh_failed');
+  const network = view(geminiUsed, both, { status: 'unavailable', errorCode: 'AGY_CONNECTION_FAILED' });
+  assert.equal(network.status, 'stale');
+  assert.equal(network.health, 'unavailable');
+  assert.match(formatQuotaRow(network), /AGY_CONNECTION_FAILED/u);
 });
 
 test('built usage tracker shares a refresh flight, respects cooldown, and ignores an invalidated result', async () => {

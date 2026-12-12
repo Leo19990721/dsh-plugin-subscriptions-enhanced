@@ -26,7 +26,7 @@ function checkNoProjectionCache(ctx) {
   // rc.5's shared cache checkpoints every announced Session, even without a
   // sessionPersistence writer. It has no per-Session exclusion API.
   if (ctx.get('sessionProjectionCache', false) !== undefined
-    || ctx.root?.get('sessionProjectionCache', false) !== undefined) {
+    || (ctx[Symbol.for('cordis.root')] ?? ctx.root)?.get('sessionProjectionCache', false) !== undefined) {
     throw unavailable('此 DSH Host 的共享会话投影缓存无法排除此会话。');
   }
 }
@@ -251,7 +251,21 @@ export async function publishAgyAgent(ctx, {
     current: () => undefined,
     select() { throw new RemoteError('session/model-unavailable', 'Gemini 会话的模型由官方 Antigravity 管理。', {}); },
   });
-  const session = sessions.prepare(id, { meta: { cwd, agentPreset: AGY_NATIVE_PRESET } });
+  // This isolated preview must never create a persistence writer. Bind a new
+  // in-memory log to the Host's state registry, not its persisted create().
+  const meta = { cwd, agentPreset: AGY_NATIVE_PRESET };
+  const sessionData = ctx.get('sessionData');
+  let session, data;
+  if (sessionData) {
+    const [{ ArraySessionData }, { checkSessionLog, buildSessionHeader }] = await Promise.all([
+      import('@deepseek-ai/dsh-session-data'), import('@deepseek-ai/dsh-session'),
+    ]);
+    data = new ArraySessionData(checkSessionLog(id, buildSessionHeader(id, meta), [], undefined, 'snapshot'), sessionData);
+    try {
+      session = sessions.prepare(data, { mode: 'create' });
+      await data.flush();
+    } catch (error) { await data.close(); throw error; }
+  } else session = sessions.prepare(id, { meta });
   if (typeof session?.append !== 'function') throw unavailable('缺少原生 Session 日志接口。');
   const lifetime = new AbortController();
   let agentScope, dispatch, detachSession, detachAgent, announcement;
@@ -373,6 +387,7 @@ export async function publishAgyAgent(ctx, {
   const retired = Promise.withResolvers();
   const lifecycle = ctx.effect(function* () {
     yield () => retired.resolve();
+    if (data) yield () => data.close();
     agentScope = scope.createScope(ctx, agent, { parent: SCOPE_PARENT });
     yield agentScope.rawDispose;
     yield () => detachSession?.();

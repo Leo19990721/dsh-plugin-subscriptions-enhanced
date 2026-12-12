@@ -134,15 +134,18 @@ export async function createTurnHost(t, {
   const acpConfig = structuredClone(initialAcpConfig);
   const [native, cordis, loader, registry, sessionMod, projections, agentMod, titles, cache, storage, storageJson,
     storageDomain, jsonl, presets, query, access, gateway, workspaces, workspaceController, workspaceTypes,
-    llm, connectionMod, system, tools, toolExecutor] = await Promise.all([
+    llm, connectionMod, system, tools] = await Promise.all([
     releasedReader ? loadReleasedRuntime() : loadTurnRuntimeFixture(process.env.DSH_INSTALL_DIR), ...[
       'cordis', 'cordis-plugin-loader', 'dsh-typert-registry', 'dsh-session', 'dsh-session-projection', 'dsh-agent',
       'dsh-session-title', 'dsh-session-projection-cache', 'dsh-storage', 'dsh-storage-json', 'dsh-storage-domain',
       'dsh-session-persistence-jsonl', 'dsh-agent-preset-registry', 'dsh-session-query-sqlite', 'dsh-api-remote-access',
       'dsh-api-gateway', 'dsh-workspace', 'dsh-api-workspace-controller',
-      'dsh-api-workspace-controller/typert', 'dsh-llm', 'dsh-client-connection', 'dsh-system-prompt', 'dsh-tools', 'dsh-tool-executor-native',
+      'dsh-api-workspace-controller/typert', 'dsh-llm', 'dsh-client-connection', 'dsh-system-prompt', 'dsh-tools',
     ].map(name => import(`@deepseek-ai/${name}`)),
   ]);
+  const hasToolRoots = typeof tools.ToolsService.prototype.setRoot === 'function';
+  const hasModelsController = typeof native.SessionController.prototype.modelCatalog !== 'function';
+  const settingsTypes = hasModelsController ? await import('@deepseek-ai/dsh-api-settings-controller/typert') : undefined;
   if (root === undefined) {
     root = await mkdtemp(join(parent, prefix));
     const allocated = { test: t, live: false, configurations: new Map() };
@@ -194,9 +197,12 @@ export async function createTurnHost(t, {
     const caller = new WeakMap();
     let apiPeerId;
     const ready = Promise.withResolvers();
-    await mount({ name: 'in-process transport', apply(scope) {
+    const desktopAuth = connectionMod.ConnectionAuthentication && await import('@deepseek-ai/dsh-host-authentication-desktop');
+    const syntheticSecret = randomUUID().replaceAll('-', '') + 'fixtureOnly';
+    if (desktopAuth) await mount(connectionMod.ConnectionAuthentication);
+    await mount({ name: 'in-process transport', inject: desktopAuth ? ['connection.authentication'] : [], apply(scope) {
       scope.provide('fs', {
-        ...(nativeWorkingDirectory ? {
+        ...(nativeWorkingDirectory || hasModelsController ? {
           resolve: (path, options) => resolve(options?.cwd ?? cwd, path),
           async stat(path, signal) {
             signal?.throwIfAborted();
@@ -256,8 +262,24 @@ export async function createTurnHost(t, {
       }
     } });
     const connection = ctx.connection;
-    connection.authorizeConnect({ url: '/connect', headers }, {});
-    assert.ok(apiPeerId && apiPeerId !== connection.browserPeer.id);
+    let browser = connection.browserPeer;
+    function identify(request, who) {
+      caller.set(request, who === 'owner' ? 'api' : who);
+      if (desktopAuth && who === 'browser') request.headers.cookie = `dsh-desktop-session=${syntheticSecret}`;
+    }
+    if (desktopAuth) {
+      await mount(desktopAuth, { readSecret: () => syntheticSecret });
+      await mount({ inject: ['connection', 'connection.authentication'], apply(scope) {
+        const apiPeer = scope.connection.createPeer({ principal: { kind: 'owner' }, interactions: 'none' });
+        apiPeerId = apiPeer.id;
+        scope.connection.authentication.register({ authenticate: request => caller.get(request) === 'api' ? apiPeer : undefined });
+      } });
+      const request = { url: '/api', headers: { ...headers } };
+      identify(request, 'browser');
+      browser = connection.admit(request).peer;
+      assert.notEqual(browser, connection.browserPeer);
+    } else connection.authorizeConnect({ url: '/connect', headers }, {});
+    assert.ok(apiPeerId && apiPeerId !== browser.id);
     await mount(loader.Loader);
     await mount(registry.TypertRegistry);
     const uploadTypes = hasUploads ? await import('@deepseek-ai/dsh-client-file-upload/typert') : undefined;
@@ -265,10 +287,12 @@ export async function createTurnHost(t, {
     await mount({ inject: ['typert'], apply(scope) {
       scope.typert.register(native.TYPERT);
       scope.typert.register(workspaceTypes.TYPERT);
+      if (settingsTypes) scope.typert.register(settingsTypes.TYPERT);
       if (uploadTypes) scope.typert.register(uploadTypes.TYPERT);
       if (subagentTypes) scope.typert.register(subagentTypes.TYPERT);
     } });
-    await mount(sessionMod.SessionStore);
+    await mount(sessionMod.SessionStore ?? (await import('@deepseek-ai/dsh-session-store')).SessionStore);
+    if (!sessionMod.SessionStore) await mount((await import('@deepseek-ai/dsh-session-data-persisted')).PersistedSessionDataService);
     await mount(projections.SessionProjectionRegistry);
     await mount(agentMod.AgentRegistry);
     await mount(presets.default, { default: 'fixture' });
@@ -295,7 +319,7 @@ export async function createTurnHost(t, {
       ctx.on('approval/request', input => Promise.resolve(localPermissions.request(input)), { global: true });
     }
     await mount(tools.ToolsService, {});
-    await mount(toolExecutor);
+    await mount(await import(hasToolRoots ? '@deepseek-ai/dsh-tool-registry-native' : '@deepseek-ai/dsh-tool-executor-native'));
     await mount(access.default);
     let guest;
     if (nativeSubagents) {
@@ -424,10 +448,14 @@ export async function createTurnHost(t, {
       await mount((await import('@deepseek-ai/dsh-jobs-local')).LocalJobRegistry);
       await mount(await import('@deepseek-ai/dsh-tool-jobs'));
     }
-    if (nativeWorkingDirectory) await mount((await import('@deepseek-ai/dsh-working-directory')).WorkingDirectoryService, { defaultDirectory: cwd });
+    if (nativeWorkingDirectory) {
+      await mount((await import('@deepseek-ai/dsh-working-directory')).WorkingDirectoryService, { defaultDirectory: cwd });
+      if (native.AgentLoop.inject.includes('sessionData')) await mount(await import('@deepseek-ai/dsh-working-directory-context'));
+    }
     if (mountTools) await mountTools({ mount, ctx, cwd, root });
-    await mount(native.AgentLoop, { agents: [], maxParallelToolCalls: 1 });
-    await mount(native.SessionController, { nativeOpen: false });
+    await mount(native.AgentLoop, hasToolRoots ? {} : { agents: [], maxParallelToolCalls: 1 });
+    await mount(native.SessionController, hasModelsController ? {} : { nativeOpen: false });
+    if (hasModelsController) await mount((await import('@deepseek-ai/dsh-api-settings-controller')).ModelController);
     await mount(workspaceController.WorkspaceController);
     if (nativeSubagents) {
       assert.equal(releasedReader, true, 'native subagents use the unmodified installed loop');
@@ -463,7 +491,7 @@ export async function createTurnHost(t, {
     if (withRetry) await mount(await import('@deepseek-ai/dsh-llm-retry'), {});
     if (withCheckpoint) await mount(await import('@deepseek-ai/dsh-session-checkpoint-policy'));
     if (mountSubscription) await mount({ name: 'synthetic subscription binding',
-      inject: ['agentDefaultModel', 'agentLoop', 'agents', 'attachments', 'connection', 'fileUploads', 'fs', 'llm', 'sessionController',
+      inject: ['agentDefaultModel', 'agentLoop', 'agents', 'attachments', 'connection', ...(desktopAuth ? ['connection.authentication'] : []), 'fileUploads', 'fs', 'llm', 'sessionController',
         'sessionPersistence', 'sessionProjections', 'sessions', 'storageDomain', 'systemPrompt', 'tools', 'typertGateway', 'webServer',
         'workspaceRegistry', ...(withWorkingDirectory ? ['workingDirectory'] : []), ...(localPermissions ? ['sandboxPolicy', 'approval'] : [])],
       async apply(scope) { await mountSubscription({ scope, cwd, root, workspace, makeSession, probe, acpConfig, apis }); },
@@ -492,13 +520,13 @@ export async function createTurnHost(t, {
       const metadata = { url: path, method: 'POST', headers: requestHeaders, socket: { remoteAddress } };
       const request = mountSubscription
         ? Object.assign(Readable.from(body == null ? [] : [Buffer.from(body)], { objectMode: false }), metadata) : metadata;
-      caller.set(request, who === 'owner' ? 'api' : who);
+      identify(request, who);
       const admission = connection.admit(request);
       if (!admission.peer) {
         request.destroy?.();
         return new Response(admission.rejection === 401 ? 'unauthorized' : 'forbidden', { status: admission.rejection });
       }
-      assert.equal(admission.peer.id, who === 'browser' ? connection.browserPeer.id : apiPeerId);
+      assert.equal(admission.peer.id, who === 'browser' ? browser.id : apiPeerId);
       const dispatch = (bytes, fetchHeaders = requestHeaders) => shared.fetch(new Request(origin + path, {
         method: 'POST', headers: fetchHeaders, body: bytes, duplex: 'half', signal: requestSignal,
       }), admission.peer);
@@ -540,7 +568,7 @@ export async function createTurnHost(t, {
     async function localCarrierPost(namespace, method, args, who = 'browser') {
       const endpoint = `${namespace}/${method}`;
       const request = { url: '/dsh-session-hosts/call', method: 'POST', socket: { remoteAddress: '127.0.0.1' }, headers: { host: headers.host } };
-      caller.set(request, who === 'owner' ? 'api' : who);
+      identify(request, who);
       const { peer } = connection.admit(request);
       assert.ok(peer);
       const payload = { args };
@@ -589,6 +617,7 @@ export async function createTurnHost(t, {
     return {
       root, cwd, ctx, workspace, records, acpCalls, acpExits, ordinaryCalls, selects, ledger, apis, makeSession, probe,
       requestPost, post, localCarrierPost, uploadBinary, invoke, agent, follow, dispose: release,
+      modelCatalog: () => hasModelsController ? post('models', 'catalog') : post('session', 'modelCatalog'),
       catalog: (sessionId, who) => post('session', 'modelCatalog', { request: { audience: 'conversation', sessionId } }, who),
       async create(options = {}) {
         const result = await post('session', 'create', { request: { workspaceId: workspace.id, ...options } });

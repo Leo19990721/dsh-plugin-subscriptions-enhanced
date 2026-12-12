@@ -8,13 +8,16 @@ import { Loader } from '@deepseek-ai/cordis-plugin-loader';
 import { AgentRegistry, assembleContextFor } from '@deepseek-ai/dsh-agent';
 import { AgentLoop } from '@deepseek-ai/dsh-agent-loop';
 import { createUserMessage, LlmAdapter, LlmRuntime } from '@deepseek-ai/dsh-llm';
-import { SessionId, SessionStore } from '@deepseek-ai/dsh-session';
+import * as session from '@deepseek-ai/dsh-session';
+const { SessionId } = session;
+const modern = !session.SessionStore;
+const { SessionStore } = modern ? await import('@deepseek-ai/dsh-session-store') : session;
 import * as JsonlSessionPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import { SessionProjectionRegistry } from '@deepseek-ai/dsh-session-projection';
 import { assertV4RowAdmission } from '@deepseek-ai/dsh-session-format-v3-to-v4';
 import { SystemPrompt, renderPrompt } from '@deepseek-ai/dsh-system-prompt';
 import { ToolsService } from '@deepseek-ai/dsh-tools';
-import * as NativeTools from '@deepseek-ai/dsh-tool-executor-native';
+const NativeTools = modern ? await import('@deepseek-ai/dsh-tool-registry-native') : await import('@deepseek-ai/dsh-tool-executor-native');
 import { Config, name } from '../lib/index.js';
 import { name as producerName } from '../lib/codex-taste-host.js';
 import texts from '../lib/codex-taste-texts.json' with { type: 'json' };
@@ -36,7 +39,8 @@ const skipped = [
 ];
 const text = value => ({ type: 'text', text: value });
 const textOf = message => message.content.filter(b => b.type === 'text').map(b => b.text).join('');
-const systemOf = request => request.messages.filter(m => m.role === 'system').map(textOf).join('\n');
+const systemOf = request => request.messages.filter(m => m.role === 'system')
+  .flatMap(m => m.content.filter(block => block.type === 'text').map(block => block.text)).join('\n\n');
 const tastings = events => events.filter(e => e.type === 'user/message' && e.data.source.kind === sourceKind);
 
 async function fixture(t) {
@@ -75,6 +79,7 @@ async function fixture(t) {
   // The fixture runs the released native loop and V4 disk codec, with no real
   // account, web server, provider calls or plugin-manager operation.
   await mount(Loader, { baseUrl: new URL('../package.json', import.meta.url).href });
+  if (modern) await mount((await import('@deepseek-ai/dsh-session-data-persisted')).default);
   await mount(SessionStore);
   await mount(SessionProjectionRegistry);
   await mount(JsonlSessionPersistence, { root: join(home, 'jsonl'), compression: 'none' });
@@ -83,7 +88,7 @@ async function fixture(t) {
   await mount(SystemPrompt, { personaPrefix: 'Fixture host persona.' });
   await mount(ToolsService);
   await mount(NativeTools);
-  await mount(AgentLoop, { agents: [] });
+  await mount(AgentLoop, modern ? {} : { agents: [] });
   await mount({ inject: ['llm'], apply(scope) {
     const adapter = new SyntheticAdapter();
     scope.llm.registerAdapter([...new Set([sol, publicGpt, ...skipped].map(selection => selection.provider))], adapter);
@@ -239,7 +244,14 @@ test('installed Desktop: changing model or hot config enables the next step and 
   await h.checkPrompt(root, '');
   const skippedTurn = await h.turn(root, 'after switch to DeepSeek', source);
   assert.equal(tastings(skippedTurn.events).length, 0, 'no new steering enters while off-route');
-  assert.equal(systemOf(skippedTurn.request).includes(texts.main.trim()), false);
+  if (modern) {
+    const update = skippedTurn.events.findLast(e => e.type === 'system/message')?.data.message;
+    const section = update?.source.sections.find(s => s.name === sectionName);
+    assert.equal(section?.state, 'active');
+    assert.equal(update.content[section.contentIndex].text, '');
+    assert.match(update.content[section.noticeIndex[0]].text, /no longer apply/);
+    assert.ok(skippedTurn.request.messages.some(m => m.id === update.id), 'revocation reaches the model');
+  } else assert.equal(systemOf(skippedTurn.request).includes(texts.main.trim()), false);
   assert.ok(skippedTurn.request.messages.some(message => message.id === admitted.data.id), 'historical cues stay in the request');
   root.model.select(astra);
   await h.checkPrompt(root, texts.main);
@@ -261,8 +273,17 @@ test('installed Desktop: changing model or hot config enables the next step and 
 
   h.ctx.loader.remove(rowId);
   await bundle.await();
-  assert.equal((await h.assemble(root)).sections.some(section => section.name === sectionName), false);
-  assert.equal(tastings((await h.turn(root, 'unmounted', source)).events).length, 0);
+  const retired = (await h.assemble(root)).sections.find(section => section.name === sectionName);
+  if (modern) assert.match(retired?.text, /earlier instructions.*no longer apply/);
+  else assert.equal(retired, undefined);
+  const off = await h.turn(root, 'unmounted', source);
+  assert.equal(tastings(off.events).length, 0);
+  if (modern) {
+    const updates = events => events.filter(e => e.type === 'system/message').flatMap(e => e.data.message.source.sections)
+      .filter(s => s.name === sectionName && s.state === 'retired');
+    assert.equal(updates(off.events).length, 1);
+    assert.equal(updates((await h.turn(root, 'still off', source)).events).length, 0);
+  }
   await h.mountTaste();
   await h.updateTaste({});
   await h.checkPrompt(root, texts.main);

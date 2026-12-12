@@ -3,7 +3,7 @@ import { lstatSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { isAgentLoopRequest, LlmAdapter, LlmError, resolveRetryPolicy } from '@deepseek-ai/dsh-llm';
-import { AGY_LOOPBACK } from './agy-ingress.js';
+import { AGY_LOOPBACK, agyBrowserPeer } from './agy-ingress.js';
 import { isLocalAgyPath, sameAgyPath } from './agy-launch.js';
 import { observeAgySubscriptionRequests } from './agy-subscription-ingress.js';
 import { openAgySubscriptionReceipts } from './agy-subscription-ledger.js';
@@ -100,7 +100,7 @@ export async function mountAgySubscription(ctx, { cli, blockedPaths = [] }) {
 
   function authority(agent, evidence, selection) {
     return evidence !== undefined && evidence.agent === agent && sameSelection(evidence.selection, selection)
-      && evidence.peer === ctx.connection.browserPeer && !evidence.peer.signal.aborted
+      && agyBrowserPeer(ctx, evidence.peer)
       && isDeepStrictEqual(evidence.workspace, workspaceOf(agent));
   }
 
