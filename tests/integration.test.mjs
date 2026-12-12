@@ -87,15 +87,18 @@ test('mounted Desktop Host refresh reads real tracker, honors cooldown, and neve
     };
     const refresh = () => fetch(base + '/refresh', { method: 'POST', body: '{"scope":"subscriptions","provider":"codex"}' });
     const codex = snapshot => snapshot.subscriptions.providers[0].accounts[0];
-    assert.equal(codex(await read(value => codex(value))).status, 'unavailable');
-    assert.equal(upstream, 0, 'GET does not leave the memory cache');
+    for (let i = 0; i < 50 && !upstream; i++) await wait(10);
+    assert.equal(upstream, 1, 'the background scheduler populates usage without a client request');
+    const automatic = codex(await read(value => codex(value)?.status === 'ok'));
+    assert.equal(automatic.windows[0].usedPercent, 12);
+    assert.equal(upstream, 1, 'GET does not leave the memory cache');
     const accepted = await refresh();
     assert.equal(accepted.status, 202);
     assert.equal((await accepted.json()).refreshing, true);
     const fresh = codex(await read(value => !value.refreshing));
     assert.equal(fresh.windows[0].usedPercent, 12);
     assert.equal(fresh.status, 'ok');
-    assert.equal(upstream, 1);
+    assert.equal(upstream, 2, 'a forced refresh after automatic population uses one additional request');
     assert.doesNotMatch(JSON.stringify(fresh), /fixture|998733771|credit|token/i);
     assert.equal(clear.mock.callCount(), 0);
     fails = true;
@@ -107,7 +110,7 @@ test('mounted Desktop Host refresh reads real tracker, honors cooldown, and neve
     assert.ok(stale.retryAt > Date.now());
     await (await refresh()).json();
     await read(value => !value.refreshing);
-    assert.equal(upstream, 2, 'forcing a refresh does not bypass the tracker negative cache');
+    assert.equal(upstream, 3, 'forcing a refresh does not bypass the tracker negative cache');
     assert.equal(clear.mock.callCount(), 0, 'remote force never invokes the local onUsageForced callback');
 
     const endpoint = 'subscriptions-auth.usage';

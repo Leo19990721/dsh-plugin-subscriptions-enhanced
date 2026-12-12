@@ -15,6 +15,7 @@ const excluded = [undefined, null, {}, { provider: 'codex' }, codex(''), openai(
 const message = kind => Object.freeze({ role: kind === 'tool' ? 'tool' : 'user', source: Object.freeze({ kind }) });
 const fixtureMessage = input => ({ ...input, role: 'user', id: 'synthetic-message' });
 const user = message('user');
+const relay = message('agent-message');
 const enter = messages => Object.freeze({ kind: 'enter', messages: Object.freeze(messages), startsRequestSeries: true });
 const agent = (current = () => sol, origin) => ({ session: { header: { origin } }, model: { current } });
 
@@ -62,33 +63,40 @@ test('the default prompt is an ordered literal section and follows live model se
   assert.equal(f.section.text({ agent: child, modelSelection: selected }), '');
 });
 
-test('only native input sources steer, before their unchanged originals', async () => {
+test('mixed input keeps its order and provenance, with one short cue per collaboration class', async () => {
   const f = await fixture();
-  const inputs = ['user', 'coordinator', 'agent-message', 'subagent-report', 'subagent-settled', 'schedule', 'goal', 'webhook',
-    'tool', 'runtime-context', 'model-selection', 'extension-defined', `plugin:${name}`].map(message);
+  const content = Object.freeze([{ type: 'text', text: 'Agent sender sent a message: please review.' }]);
+  const human = Object.freeze({ ...user, content, source: Object.freeze({ kind: 'user', rpcId: 'web-request' }) });
+  const localAi = Object.freeze({ ...human, source: Object.freeze({ kind: 'user', rpcId: 'local-op:receipt-123' }) });
+  const settled = Object.freeze({ ...message('subagent-settled'),
+    source: Object.freeze({ kind: 'subagent-settled', form: 'notice', stopReason: 'error', summary: 'Child failed', senderSessionId: 'child' }),
+    content: Object.freeze([{ type: 'text', text: 'Provider returned QUOTA; no result was produced.' }]),
+  });
+  const inputs = [human, localAi, message('agent-message'), user, message('subagent-report'), settled,
+    Object.freeze({ ...localAi, id: 'second-local' }), message('agent-message'),
+    ...['schedule', 'goal', 'webhook', 'tool', 'runtime-context', 'model-selection', 'extension-defined', `plugin:${name}`].map(message)];
   const decision = enter(inputs);
-  for (const [origin, keys] of [[undefined, ['userSteer', undefined, 'agentSteer', 'agentSteer', 'agentSteer']],
-    ['subagent', Array(5).fill('subSteer')]]) {
-    const result = await f.step({ agent: agent(() => sol, origin) }, decision);
-    assert.equal(result.kind, 'enter');
+  for (const origin of [undefined, 'subagent']) {
+    const root = agent(() => sol, origin);
+    const humanInput = enter([human, user]);
+    assert.equal(await f.step({ agent: root }, humanInput), humanInput, 'normal users get no repeated prompt');
+    const result = await f.step({ agent: root }, decision);
     assert.equal(result.startsRequestSeries, true);
-    let index = 0;
-    for (let i = 0; i < inputs.length; i++) {
-      if (keys[i]) {
-        assert.deepEqual(result.messages[index++], { role: 'user', id: 'synthetic-message',
-          source: { kind: 'plugin:dsh-subscriptions-enhanced', form: 'instructions' },
-          content: [{ type: 'text', text: texts[keys[i]] }] });
-      }
-      assert.equal(result.messages[index++], inputs[i]);
-    }
-    assert.equal(result.messages.length, index);
+    const cue = key => ({ role: 'user', id: 'synthetic-message', source: { kind: `plugin:${name}`, form: 'instructions' },
+      content: [{ type: 'text', text: texts[key] }] });
+    assert.deepEqual(result.messages[1], cue('localCollaborationSteer'));
+    assert.deepEqual(result.messages[3], cue('collaborationSteer'));
+    assert.deepEqual(result.messages[6], cue('resultSteer'));
+    const originals = result.messages.filter((_, i) => i !== 1 && i !== 3 && i !== 6);
+    assert.equal(originals.length, inputs.length);
+    originals.forEach((original, index) => assert.equal(original, inputs[index]));
     assert.equal(decision.messages, inputs);
   }
 });
 
 test('non-enter, nonmatching, aborted and unsteered decisions pass through by reference', async () => {
   const f = await fixture(undefined, () => assert.fail('must not create a message'));
-  const decision = enter([user]);
+  const decision = enter([relay]);
   const rejected = Object.freeze({ kind: 'reject' });
   const unknown = Object.freeze({ kind: 'other' });
   for (const selection of excluded) assert.equal(await f.step({ agent: agent(() => selection) }, decision), decision);
@@ -110,14 +118,19 @@ test('independent roots still contribute a system section; their native children
   assert.equal(await f.step({ agent: root }, input), input);
   assert.equal(f.section.text({ agent: child }), texts.sub);
   const outcome = await f.step({ agent: child }, input);
-  assert.equal(outcome.messages[0].content[0].text, texts.subSteer);
-  assert.equal(outcome.messages[2].content[0].text, texts.subSteer);
+  assert.equal(outcome.messages[0], user);
+  assert.equal(outcome.messages[1].content[0].text, texts.collaborationSteer);
+  assert.equal(outcome.messages[2], input.messages[1]);
+  const coordinator = message('coordinator');
+  const assignment = await f.step({ agent: child }, enter([coordinator, relay]));
+  assert.equal(assignment.messages[0].content[0].text, texts.collaborationSteer);
+  assert.deepEqual(assignment.messages.slice(1), [coordinator, relay]);
 });
 
 test('the switch disables both hooks, including a disable while next is pending', async () => {
   const f = await fixture({ enabled: false }, () => assert.fail('disabled plugin must not create a message'));
   const root = agent();
-  const decision = enter([user]);
+  const decision = enter([relay]);
   assert.equal(f.section.text({ agent: root }), '');
   assert.equal(await f.step({ agent: root }, decision), decision);
   let enabled = true;
@@ -133,7 +146,7 @@ test('the switch disables both hooks, including a disable while next is pending'
 
 test('an in-flight pre-step cannot inject after the Host is disposed', async () => {
   const f = await fixture(undefined, () => assert.fail('unloaded plugin must not create a message'));
-  const decision = enter([user]);
+  const decision = enter([relay]);
   const downstream = Promise.withResolvers();
   const pending = f.listener({ agent: agent() }, () => downstream.promise);
   f.dispose();
@@ -145,13 +158,13 @@ test('the captured pre-step route wins if the next selection changes during the 
   let selected = sol;
   const f = await fixture();
   const agentWithLiveModel = agent(() => selected);
-  const decision = enter([user]);
+  const decision = enter([relay]);
   const capture = { agent: agentWithLiveModel, modelSelection: selected };
   const output = await f.listener(capture, async () => {
     selected = { provider: 'deepseek', model: 'deepseek-v4' };
     return decision;
   });
-  assert.equal(output.messages[0].content[0].text, texts.userSteer);
+  assert.equal(output.messages[0].content[0].text, texts.collaborationSteer);
   assert.equal(await f.step({ agent: agentWithLiveModel }, decision), decision);
 });
 
@@ -166,21 +179,18 @@ test('a portable Host without the optional LLM peer avoids manufacturing message
   try {
     const portable = await import(url);
     const f = await fixture(undefined, undefined, (ctx, config) => portable.apply(ctx, config));
-    const root = agent(), decision = enter([user]);
+    const root = agent(), decision = enter([relay]);
     assert.equal(f.section.text({ agent: root }), texts.main);
     assert.equal(await f.step({ agent: root }, decision), decision);
   } finally { hooks.deregister(); }
 });
 
-test('the six compiled texts include research defaults and the Chinese rule only in steering', () => {
-  const steer = 'When replying in Chinese, state conclusions directly and avoid defensive negative openings like 「不等于」「不代表」「并非」「不能排除」unless an explicit negation is needed.';
-  assert.deepEqual(Object.keys(texts), ['main', 'sub', 'independent', 'userSteer', 'subSteer', 'agentSteer']);
+test('behavior lives in role recipes; event cues remain brief', () => {
   for (const key of ['main', 'sub', 'independent']) {
-    assert.ok(texts[key].includes(key === 'independent' ? '### Research' : '## When the task involves research'));
-    assert.equal(texts[key].includes(steer), false);
+    for (const pattern of [/\bprogress\b/i, /\bpause\b/i, /\bquota\b/i, /\bChinese\b/]) assert.match(texts[key], pattern);
   }
-  for (const key of ['userSteer', 'subSteer', 'agentSteer']) {
-    assert.equal(texts[key].split(steer).length, 2);
-    assert.ok(texts[key].trim().endsWith(steer));
+  assert.doesNotMatch(Object.values(texts).join('\n'), /\bAgentNotify\b|\bLeo\b/);
+  for (const key of ['localCollaborationSteer', 'collaborationSteer', 'resultSteer']) {
+    assert.ok(Buffer.byteLength(texts[key]) < 200);
   }
 });

@@ -219,14 +219,17 @@ export async function inventoryAgyWorkspace({ cwd, agentsFile, agentsHome, globa
   return { rules, skills, skillsFingerprint, fingerprint: hash.digest('hex') };
 }
 
-async function useSourceFile({ path, stamp: expected }, use) {
-  const checkPath = async () => (await fileEntry(path))?.stamp === expected;
+async function useSourceFile({ path, stamp: expected }, use, identify = stamp) {
+  const checkPath = async () => {
+    const entry = await ordinaryEntry(path, 'file');
+    return entry && identify(entry) === expected;
+  };
   if (!await checkPath()) throw new Error('Workspace context source changed');
   const handle = await open(path, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   try {
     const unchanged = async () => {
       const stat = await handle.stat({ bigint: true });
-      return stat.isFile() && stamp(stat) === expected;
+      return stat.isFile() && identify(stat) === expected;
     };
     if (!await unchanged() || !await checkPath()) throw new Error('Workspace context source changed');
     const result = await use(handle);
@@ -422,7 +425,12 @@ export async function loadAgyMcpNamespaceKey(stateDir) {
     } finally { await unlink(stage).catch(error => { if (!absent(error)) throw error; }); }
   }
   const existing = await ordinaryEntry(path, 'file');
-  const hex = existing?.size === 64n ? await useSourceFile({ path, stamp: stamp(existing) }, handle => handle.readFile('utf8')) : undefined;
+  // A concurrent publisher can remove the staging link while we read. This
+  // changes ctime and link count, but not the published file or its contents.
+  const keyStamp = stat => [stat.dev, stat.ino, stat.size, stat.mtimeNs].join(':');
+  const hex = existing?.size === 64n
+    ? await useSourceFile({ path, stamp: keyStamp(existing) }, handle => handle.readFile('utf8'), keyStamp)
+    : undefined;
   if (!hex || !/^[0-9a-f]{64}$/u.test(hex)) {
     throw Object.assign(new Error('Invalid Antigravity MCP namespace key'), { code: 'invalid-mcp-namespace-key' });
   }

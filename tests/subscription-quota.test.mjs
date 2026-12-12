@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFile } from 'node:fs/promises';
 import test from 'node:test';
-import { createSubscriptionQuota, formatQuotaRow, normalizeGoogleQuota, peekGoogleQuota, summarizePoolQuota } from '../src/subscription-quota.js';
+import { createSubscriptionQuota, formatQuotaRow, normalizeGoogleQuota, peekGoogleQuota, shouldRefreshGoogleQuota, summarizePoolQuota } from '../src/subscription-quota.js';
 import { patchOutboundImages } from '../scripts/outbound-images-patch.mjs';
 
 const NOW = Date.parse('2026-01-01T00:00:00Z');
@@ -76,6 +76,19 @@ test('pool peek prefers fresh samples, uses the lowest remaining window, and dis
   assert.equal(summarizePoolQuota([sample(65)], Date.parse(resetAt)).status, 'stale');
   assert.deepEqual(summarizePoolQuota([{ at: NOW, snapshot: { windows: [] } }], NOW), { status: 'unavailable', windows: [] });
   assert.equal(peekGoogleQuota(undefined, NOW).status, 'unavailable');
+});
+
+test('Google background refresh needs a ready account and due quota, without duplicating a running refresh', () => {
+  const google = { health: () => ({ status: 'ready' }), remotePeek: () => ({ busy: false }), peek: () => ({ status: 'unavailable', windows: [] }) };
+  assert.equal(shouldRefreshGoogleQuota(google, NOW), true);
+  assert.equal(shouldRefreshGoogleQuota({ ...google, health: () => ({ status: 'signed-out' }) }, NOW), false);
+  assert.equal(shouldRefreshGoogleQuota({ ...google, remotePeek: () => ({ busy: true }) }, NOW), false);
+  const fresh = { ...google, peek: () => ({ status: 'ok', updatedAt: new Date(NOW).toISOString(), windows: [] }) };
+  assert.equal(shouldRefreshGoogleQuota(fresh, NOW), false);
+  const oldReset = { ...google, peek: () => ({ status: 'stale', updatedAt: new Date(NOW).toISOString(),
+    windows: [{ resetAt: new Date(NOW - 1).toISOString() }] }) };
+  assert.equal(shouldRefreshGoogleQuota(oldReset, NOW), false, 'an already passed reset in a newly fetched sample should not cause another request');
+  assert.equal(shouldRefreshGoogleQuota(oldReset, NOW + 300_000), true);
 });
 
 test('subscription_quota_status surfaces health, cooldowns, exhausted groups, and codex free no_routes without leaks', () => {
@@ -202,6 +215,41 @@ test('subscription_quota_status surfaces health, cooldowns, exhausted groups, an
   });
   allZero.setPublicRoutes('claude', ['claude-opus-5']);
   assert.equal(allZero.peek('claude', NOW).providers[0].health, 'exhausted');
+});
+
+test('built usage tracker shares a refresh flight, respects cooldown, and ignores an invalidated result', async () => {
+  const built = await readFile(new URL('../lib/index.js', import.meta.url), 'utf8');
+  const start = built.indexOf('var PoolUsageTracker = class {');
+  const end = built.indexOf('\n};', start);
+  assert.ok(start >= 0 && end > start);
+  const Tracker = new Function('summarizePoolQuota', 'isMissingOrInvalidCredential', 'cooldownFor',
+    `${built.slice(start, end + 3)}\nreturn PoolUsageTracker;`)(summarizePoolQuota, () => false, (_error, ttl) => ttl);
+  const ttl = 300_000;
+  const tracker = new Tracker(() => { throw new Error('unexpected fetcher resolution'); }, ttl);
+  const key = 'codex/local';
+  const row = (usedPercent, resetsAt) => ({ windows: [{ kind: 'weekly', usedPercent, resetsAt }] });
+  const first = Promise.withResolvers();
+  const flight = tracker.refreshIfDue('codex', 'local', () => first.promise, NOW);
+  const unexpected = () => { throw new Error('unexpected second usage request'); };
+  assert.equal(tracker.refreshIfDue('codex', 'local', unexpected, NOW), undefined);
+  assert.equal(tracker.refresh(key, unexpected), flight);
+  assert.equal(tracker.peek('codex', NOW).status, 'unavailable');
+  tracker.invalidate('codex', 'local');
+  const replacement = Promise.withResolvers();
+  const current = tracker.refreshIfDue('codex', 'local', () => replacement.promise, NOW);
+  first.resolve(row(99));
+  await flight;
+  assert.equal(tracker.peek('codex', NOW).status, 'unavailable');
+  assert.equal(tracker.refresh(key, unexpected), current);
+  const reset = Date.now() + 10_000;
+  replacement.resolve(row(20, reset));
+  await current;
+  assert.equal(tracker.peek('codex', reset - 1).status, 'ok');
+  assert.equal(tracker.refreshIfDue('codex', 'local', unexpected, reset - 1), undefined);
+  await assert.rejects(tracker.refreshIfDue('codex', 'local', () => Promise.reject(new Error('usage timeout')), reset));
+  assert.equal(tracker.peek('codex', reset).status, 'stale');
+  assert.equal(tracker.peek('codex', reset).windows[0].remainingPercent, 80);
+  assert.equal(tracker.refreshIfDue('codex', 'local', unexpected, reset), undefined);
 });
 
 test('outbound image patch adds image scaling/offload to codex, grok, copilot and safe recursive hasVision to copilot', async () => {

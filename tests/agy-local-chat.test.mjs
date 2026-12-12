@@ -712,6 +712,74 @@ for (const [name, finish, code, message] of [
   assert.equal(bindings.get(id).invalid, undefined);
 });
 
+test('the terminal ACP quota alert fails without replay while quoted text remains a reply', { timeout: 12_000 }, async t => {
+  const warning = '⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 106h57m14s.';
+  const turns = [];
+  const h = await fixture(t, { acpPrompt(turn) {
+    turns.push(turn);
+    if (turns.length === 1) {
+      turn.delta({ sessionUpdate: 'tool_call', toolCallId: 'write', kind: 'edit', title: 'Write output', status: 'completed' });
+      turn.update(warning.slice(0, 42)); turn.update(warning.slice(42));
+    } else turn.update(`Quoted warning: “${warning}”`);
+    turn.reply();
+  } });
+  const id = await h.create();
+  ok(await h.select(id, selection));
+  const requestId = 'same_quota_attempt';
+  ok(await h.prompt(id, 'Do the work', { requestId })); await h.idle(id);
+  const reason = end(h, id);
+  assert.equal(reason.kind, 'error');
+  assert.equal(reason.error.code, 'AGY_QUOTA_EXHAUSTED');
+  assert.match(reason.error.message, /106h57m14s.*工具报告：已完成 1 项.*核实.*没有重发/u);
+  const events = h.events(id);
+  assert.ok(events.some(event => event.type === 'assistant/attempt' && JSON.stringify(event.data).includes('Write output')));
+  assert.equal(events.some(event => event.type === 'assistant/message'), false);
+  ok(await h.prompt(id, 'Do the work', { requestId })); await h.idle(id);
+  assert.equal(calls(h).length, 1);
+  ok(await h.prompt(id, 'Quote the message')); await h.idle(id);
+  assert.equal(end(h, id).kind, 'completed');
+  assert.match(JSON.stringify(h.events(id).findLast(event => event.type === 'assistant/message').data), /Quoted warning/);
+  assert.deepEqual(turns.map(turn => turn.params.prompt[0].text), ['Do the work', 'Quote the message']);
+});
+
+test('native local-op steer respects the running ACP and retains attributed history and idempotency', { timeout: 12_000 }, async t => {
+  const first = Promise.withResolvers();
+  let cancelled = 0, workspaceVersion = 0;
+  const h = await fixture(t, { rawConfig: {}, workspaceFingerprint: () => workspaceVersion, apis: { noResume: true, onCancel() { cancelled++; } }, acpPrompt(turn) {
+    if (calls(h).length === 1) first.resolve(turn);
+    else { turn.update('Documented reply'); turn.reply(); }
+  } });
+  const id = await h.create();
+  ok(await h.select(id, selection));
+  const message = '【同机 AI 协作 · peer-session】\nThe files are ready for review';
+  ok(await h.prompt(id, message, { requestId: 'local-op:fixture_no_human', mode: 'steer' })); await h.idle(id);
+  assert.equal(end(h, id).error?.code, 'AGY_CHAT_ONLY');
+  assert.equal(calls(h).length, 0);
+  ok(await h.prompt(id, 'Start independent work'));
+  const active = await first.promise;
+  const priorTurns = h.events(id).filter(row => row.type === 'turn/start').length;
+  const requestId = 'local-op:fixture_operation';
+  ok(await h.prompt(id, message, { requestId, mode: 'steer' }));
+  ok(await h.prompt(id, message, { requestId, mode: 'steer' }));
+  assert.equal(cancelled, 0);
+  active.update('Independent work done'); active.reply();
+  await h.idle(id);
+  const [, second] = calls(h).map(row => row.params);
+  assert.equal(cancelled, 0);
+  assert.equal(h.events(id).filter(row => row.type === 'turn/start').length, priorTurns);
+  assert.equal(calls(h).length, 2);
+  assert.match(second.prompt[0].text, /Local AI collaboration.*not a human request/u);
+  assert.equal(second.prompt[1].text, message);
+  assert.deepEqual(h.events(id).findLast(event => event.type === 'user/message').data.source, { kind: 'user', rpcId: requestId });
+  workspaceVersion++;
+  ok(await h.prompt(id, 'Inspect provenance')); await h.idle(id);
+  assert.match(handoff(calls(h).at(-1).params.prompt), /"role":"local-collaboration","text":"【同机 AI 协作/u);
+  ok(await h.prompt(id, 'Idle peer handoff', { requestId: 'local-op:fixture_idle_peer', mode: 'steer' })); await h.idle(id);
+  assert.equal(end(h, id).kind, 'completed');
+  assert.equal(calls(h).at(-1).params.prompt[1].text, 'Idle peer handoff');
+  assert.equal(calls(h).length, 4);
+});
+
 for (const mode of ['queue', 'steer', 'steer-without-ack']) {
   test(`DSH ${mode} dispatches the second prompt exactly once`, { timeout: 10_000 }, async t => {
     const first = Promise.withResolvers();

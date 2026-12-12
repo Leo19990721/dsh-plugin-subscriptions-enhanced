@@ -110,6 +110,14 @@ async function fixture(t) {
     handles.push(handle);
     return handle.agent;
   };
+  const resume = async agent => {
+    const selection = agent.model.current();
+    const index = handles.findIndex(handle => handle.agent === agent);
+    await handles.splice(index, 1)[0].dispose();
+    const handle = await ctx.agents.resume({ resumeSessionId: agent.id, agentOptions: selection });
+    handles.push(handle);
+    return handle.agent;
+  };
   const assemble = agent => ctx.systemPrompt.assemble(assembleContextFor(agent));
   const checkPrompt = async (agent, expected) => {
     const assembly = await assemble(agent);
@@ -118,10 +126,11 @@ async function fixture(t) {
     assert.equal(sections[0].text, expected);
     assert.equal(renderPrompt(assembly), ['You are an AI agent powered by DeepSeek Harness.', 'Fixture host persona.', expected].filter(Boolean).join('\n\n'));
   };
-  const turn = async (agent, body, source = { kind: 'user' }) => {
+  const turn = async (agent, body, source = { kind: 'user' }, batch = []) => {
     const count = requests.length;
     const before = agent.session.seq;
     const original = createUserMessage({ source, content: [text(body)] });
+    for (const input of batch) agent.inject(input);
     agent.followup(original);
     await agent.whenIdle();
     assert.deepEqual(errors, []);
@@ -141,7 +150,7 @@ async function fixture(t) {
       return (await handle.read()).events;
     } finally { await handle.close(); }
   };
-  return { ctx, mountTaste, updateTaste, newAgent, checkPrompt, assemble, turn, persisted };
+  return { ctx, mountTaste, updateTaste, newAgent, resume, checkPrompt, assemble, turn, persisted };
 }
 
 function checkSteer({ events, request, original }, expected) {
@@ -171,24 +180,42 @@ test('installed Desktop: the real Host config defaults to enabled and accepts on
   assert.ok(validate({ codexTaste: { rootRole: 'sub' } }).issues?.length);
 });
 
-test('installed Desktop: root, native child and OpenAI GPT send V4-admitted steering; excluded routes add zero context', { timeout: 15_000 }, async t => {
+test('installed Desktop: the mixed batch keeps V4 attribution, child diagnostics and cached history after resume', { timeout: 15_000 }, async t => {
   const h = await fixture(t);
   await h.mountTaste();
   const root = await h.newAgent('codex-taste-root', sol);
   const child = await h.newAgent('codex-taste-child', astra, root);
   assert.equal(child.session.header.origin, 'subagent');
   assert.equal(child.session.header.parentSession, root.id);
-  for (const [agent, role, steer, source] of [[root, 'main', 'userSteer', { kind: 'user' }],
-    [child, 'sub', 'subSteer', { kind: 'coordinator', form: 'relay', senderSessionId: root.id }],
-    [await h.newAgent('codex-taste-openai', publicGpt), 'main', 'userSteer', { kind: 'user' }]]) {
-    await h.checkPrompt(agent, texts[role]);
-    const turn = await h.turn(agent, `${role} synthetic prompt`, source);
-    assert.ok(systemOf(turn.request).includes(texts[role].trim()));
-    const admitted = checkSteer(turn, texts[steer]);
-    assert.ok(tastings(await h.persisted(agent)).some(row => row.data.id === admitted.data.id), 'native V4 encoder and reader round-trip the injected row');
-  }
-  const relay = await h.turn(root, 'synthetic native child report', { kind: 'subagent-report', form: 'relay', senderSessionId: child.id });
-  checkSteer(relay, texts.agentSteer);
+  await h.checkPrompt(root, texts.main);
+  await h.checkPrompt(child, texts.sub);
+  checkSteer(await h.turn(child, 'Review the original', { kind: 'coordinator', form: 'relay', senderSessionId: root.id }), texts.collaborationSteer);
+  const openai = await h.newAgent('codex-taste-openai', publicGpt);
+  await h.checkPrompt(openai, texts.main);
+  assert.equal(tastings((await h.turn(openai, 'Ordinary GPT input')).events).length, 0);
+
+  const local = rpcId => createUserMessage({ source: { kind: 'user', rpcId }, content: [text('Keep examining the result.')] });
+  const localFirst = local('local-op:first');
+  const localSecond = local('local-op:second');
+  const report = createUserMessage({ source: { kind: 'subagent-report', form: 'relay', senderSessionId: child.id }, content: [text('Partial result.')] });
+  const settled = createUserMessage({
+    source: { kind: 'subagent-settled', form: 'notice', senderSessionId: child.id, summary: 'Child failed', stopReason: 'error' },
+    content: [text('Child failed'), text('Provider returned QUOTA; the result is partial.')],
+  });
+  const mixed = await h.turn(root, 'Keep examining the result.', { kind: 'user', rpcId: 'desktop-turn' }, [localFirst, report, localSecond, settled]);
+  const cues = tastings(mixed.events).map(row => row.data);
+  assert.deepEqual(cues.map(textOf), [texts.localCollaborationSteer, texts.resultSteer]);
+  const expected = [cues[0], localFirst, cues[1], report, localSecond, settled, mixed.original];
+  const ids = new Set(expected.map(message => message.id));
+  assert.deepEqual(mixed.request.messages.filter(message => ids.has(message.id)), expected);
+  const stored = await h.persisted(root);
+  assert.deepEqual(stored.filter(event => event.type === 'user/message' && ids.has(event.data.id)).map(event => event.data), expected);
+
+  const resumed = await h.resume(root);
+  const next = await h.turn(resumed, 'What changed?');
+  assert.equal(tastings(next.events).length, 0);
+  assert.deepEqual(next.request.messages.slice(0, mixed.request.messages.length), mixed.request.messages, 'the earlier request remains an intact prefix');
+
   for (const [i, selection] of skipped.entries()) {
     const agent = await h.newAgent(`codex-taste-excluded-${i}`, selection);
     await h.checkPrompt(agent, '');
@@ -204,36 +231,40 @@ test('installed Desktop: changing model or hot config enables the next step and 
   const bundle = await h.mountTaste();
   const activeConfig = bundle.effectiveConfig;
   const root = await h.newAgent('codex-taste-switch', sol);
-  checkSteer(await h.turn(root, 'before model switch'), texts.userSteer);
+  const source = { kind: 'user', rpcId: 'local-op:live-test' };
+  const active = await h.turn(root, 'before model switch', source);
+  const admitted = checkSteer(active, texts.localCollaborationSteer);
+  assert.ok(tastings(await h.persisted(root)).some(row => row.data.id === admitted.data.id));
   root.model.select(skipped[3]);
   await h.checkPrompt(root, '');
-  const skippedTurn = await h.turn(root, 'after switch to DeepSeek');
+  const skippedTurn = await h.turn(root, 'after switch to DeepSeek', source);
   assert.equal(tastings(skippedTurn.events).length, 0, 'no new steering enters while off-route');
   assert.equal(systemOf(skippedTurn.request).includes(texts.main.trim()), false);
+  assert.ok(skippedTurn.request.messages.some(message => message.id === admitted.data.id), 'historical cues stay in the request');
   root.model.select(astra);
   await h.checkPrompt(root, texts.main);
-  checkSteer(await h.turn(root, 'back on Codex'), texts.userSteer);
+  checkSteer(await h.turn(root, 'back on Codex', source), texts.localCollaborationSteer);
 
   await h.updateTaste({ enabled: false });
   assert.equal(h.ctx.loader.resolve(rowId).fiber.effectiveConfig, activeConfig, 'volatile update does not reload the owning bundle');
   await h.checkPrompt(root, '');
   const disabled = await h.newAgent('codex-taste-disabled', sol, root);
-  const disabledTurn = await h.turn(disabled, 'disabled child');
+  const disabledTurn = await h.turn(disabled, 'disabled child', source);
   assert.equal(tastings(disabledTurn.events).length, 0);
   assert.ok(!systemOf(disabledTurn.request).includes(texts.sub.trim()));
   await h.updateTaste({ enabled: true, rootRole: 'independent' });
   assert.equal(h.ctx.loader.resolve(rowId).fiber.effectiveConfig, activeConfig);
   await h.checkPrompt(root, texts.independent);
-  assert.equal(tastings((await h.turn(root, 'independent root')).events).length, 0);
+  assert.equal(tastings((await h.turn(root, 'independent root', source)).events).length, 0);
   await h.checkPrompt(disabled, texts.sub);
-  checkSteer(await h.turn(disabled, 'independent root child still steers'), texts.subSteer);
+  checkSteer(await h.turn(disabled, 'independent root child still steers', source), texts.localCollaborationSteer);
 
   h.ctx.loader.remove(rowId);
   await bundle.await();
   assert.equal((await h.assemble(root)).sections.some(section => section.name === sectionName), false);
-  assert.equal(tastings((await h.turn(root, 'unmounted')).events).length, 0);
+  assert.equal(tastings((await h.turn(root, 'unmounted', source)).events).length, 0);
   await h.mountTaste();
   await h.updateTaste({});
   await h.checkPrompt(root, texts.main);
-  checkSteer(await h.turn(root, 'remounted once'), texts.userSteer);
+  checkSteer(await h.turn(root, 'remounted once', source), texts.localCollaborationSteer);
 });

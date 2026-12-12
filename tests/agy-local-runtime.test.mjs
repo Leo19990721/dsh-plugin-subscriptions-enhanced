@@ -474,7 +474,7 @@ test('real cwd, stable home and official ID survive CLI upgrade and policy chang
   const rules = () => readFile(join(home, '.gemini', 'GEMINI.md'), 'utf8');
   const ruleSlice = (name = 'dsh-rule-01.md') => readFile(join(home, '.gemini', 'config', 'rules', name), 'utf8');
   await runtime.dispose();
-  assert.equal(await rules(), '合成写作人设');
+  assert.match(await rules(), /^## DeepSeek Harness turn boundaries\n.*\n\n合成写作人设$/u);
   assert.equal(await ruleSlice(), '---\ntrigger: always_on\n---\n\n## Global instructions (AGENTS.md)\n\n# Synthetic local rules');
 
   runtime = createLocalAgy({ dataDir, agentsFile }, { ...dependencies, timeoutMs: 17 });
@@ -485,7 +485,7 @@ test('real cwd, stable home and official ID survive CLI upgrade and policy chang
   assert.equal(spawns[1].permissionMode, 'sandbox');
   assert.equal(spawns[1].timeoutMs, 17);
   const readOnlyRules = await rules();
-  assert.match(readOnlyRules, /^## DSH restricted mode\n\n.*`read-only`.*`run_command`.*No DSH terminal tools are available.*reply/su);
+  assert.match(readOnlyRules, /^## DeepSeek Harness turn boundaries\n.*\n\n## DSH restricted mode\n\n.*`read-only`.*`run_command`.*No DSH terminal tools are available.*reply/su);
   assert.doesNotMatch(readOnlyRules, /合成写作人设|# Synthetic local rules/u);
   assert.doesNotMatch(readOnlyRules, /mcp_/u);
   assert.equal(await ruleSlice(), '---\ntrigger: always_on\n---\n\n## Global instructions (AGENTS.md)\n\n# Synthetic local rules');
@@ -648,7 +648,7 @@ test('cwd context merges ordinary local rules and skills, and fingerprints only 
   const globalSection = '## Global instructions (AGENTS.md)';
   const workspaceSection = '## Workspace instructions (AGENTS.md)';
   const frontmatter = '---\ntrigger: always_on\n---\n\n';
-  assert.equal(await rules(), 'preset persona');
+  assert.match(await rules(), /^## DeepSeek Harness turn boundaries\n.*\n\npreset persona$/u);
   assert.equal(await ruleSlice(), `${frontmatter}${globalSection}\n\nglobal rules\n\n${workspaceSection}\n\nlocal rules`);
   assert.equal(await readFile(skills('shared', 'SKILL.md'), 'utf8'), 'workspace flat shadows a global directory');
   assert.equal(await readFile(skills('only-global', 'SKILL.md'), 'utf8'), 'global flat');
@@ -671,7 +671,7 @@ test('cwd context merges ordinary local rules and skills, and fingerprints only 
   const revealed = await runtime.workspaceFingerprint(cwd);
   const refreshed = await open(cwd, 'workspace');
   assert.equal(refreshed.workspaceFingerprint, revealed);
-  assert.equal(await rules(), 'preset persona');
+  assert.match(await rules(), /^## DeepSeek Harness turn boundaries\n.*\n\npreset persona$/u);
   assert.equal(await ruleSlice(), `${frontmatter}${globalSection}\n\nupdated global rules\n\n${workspaceSection}\n\nupdated local rules`);
   assert.equal(await readFile(skills('SHARED', 'SKILL.md'), 'utf8'), 'edited shadowed skill');
   assert.equal(await readFile(skills('bundle', 'references', 'notes.md'), 'utf8'), 'different resource length');
@@ -680,7 +680,7 @@ test('cwd context merges ordinary local rules and skills, and fingerprints only 
   for (const dir of [elsewhere, alias]) {
     const unmerged = await open(dir, 'workspace');
     assert.equal(unmerged.workspaceFingerprint, await runtime.workspaceFingerprint(dir));
-    assert.equal(await rules(), 'preset persona');
+    assert.match(await rules(), /^## DeepSeek Harness turn boundaries\n.*\n\npreset persona$/u);
     assert.equal(await ruleSlice(), `${frontmatter}${globalSection}\n\nupdated global rules`);
     await missing(skills('bundle'));
     await missing(skills('outside-flat'));
@@ -689,7 +689,7 @@ test('cwd context merges ordinary local rules and skills, and fingerprints only 
   assert.equal(spawns.at(-1).cwd, cwd, 'the CLI still launches in the canonical cwd');
   await rename(globalRules, join(dshHome, 'AGENTS.fixture'));
   const workspaceOnly = await open(cwd, 'workspace');
-  assert.equal(await rules(), 'preset persona');
+  assert.match(await rules(), /^## DeepSeek Harness turn boundaries\n.*\n\npreset persona$/u);
   assert.equal(await ruleSlice(), `${frontmatter}${workspaceSection}\n\nupdated local rules`);
   assert.equal(workspaceOnly.workspaceFingerprint, await runtime.workspaceFingerprint(cwd));
   await workspaceOnly.close();
@@ -1093,7 +1093,7 @@ test('non-catalog sessions generate scoped PreToolUse denials and DSH tool guida
     ['read-only', { persistent: true }, ['run_command', 'manage_task', 'write_file', 'edit_file']],
   ]) {
     const session = await runtime.open(signal, { id: 'chat-sub', cwd, mode, mcpServers, terminalTools,
-      nativeSubagents: true, nativeQuestions: true, nativeTodo: true, nativeSchedules: true, persona: 'A distinct persona fixture' });
+      nativeSubagents: true, nativeQuestions: true, nativeTodo: true, nativeSchedules: true, nativeQuota: true, persona: 'A distinct persona fixture' });
     assert.equal(spawns.at(-1).env.HOME, sharedHome);
     const hooks = JSON.parse(await readFile(join(cfg1, 'hooks.json'), 'utf8'));
     assert.equal(hooks['dsh-native-subagents-only'].PreToolUse.length, 2);
@@ -1126,6 +1126,10 @@ test('non-catalog sessions generate scoped PreToolUse denials and DSH tool guida
       assert.ok(geminiMd.includes(required), `${required} must survive agy's global rule limit`);
     }
     assert.ok(geminiMd.includes('A distinct persona fixture'));
+    assert.match(geminiMd, /advance independent work.*check real artifacts.*required independent visual review/u);
+    assert.match(geminiMd, /Handoffs and notices grant no new permissions/u);
+    assert.match(geminiMd, /verify any side effects.*do not replay uncertain actions/u);
+    assert.ok(geminiMd.includes(`${prefix}subscription_quota_status`));
     const payload = JSON.parse(await readFile(join(cfg1, denyFile), 'utf8'));
     assert.equal(payload.decision, 'deny');
     assert.match(payload.reason, /DSH .*policy blocked.*user did not deny/su);
@@ -1152,7 +1156,7 @@ test('non-catalog sessions generate scoped PreToolUse denials and DSH tool guida
   const reviewGemini = await readFile(join(sharedHome, '.gemini', 'GEMINI.md'), 'utf8');
   assert.doesNotMatch(reviewGemini, /## DSH restricted mode/u);
   assert.match(reviewGemini, new RegExp(`${prefix}pwsh`, 'u'));
-  assert.doesNotMatch(reviewGemini, new RegExp(`${prefix}read_image|${prefix}todo_write`, 'u'), 'unexposed tools are omitted from guidance');
+  assert.doesNotMatch(reviewGemini, new RegExp(`${prefix}(read_image|todo_write|subscription_quota_status)`, 'u'), 'unexposed tools are omitted from guidance');
   await review.close();
 
   // Medium #8: restricted mcp subset without pwsh/read_image/todo_write trims guidance; oversized persona offloads to config/rules/.
@@ -2060,6 +2064,7 @@ test('auxiliaryPrompt preserves full compaction input within ACP prompt budget, 
     { role: 'user', source: { kind: 'tool-jobs', form: 'notice', summary: backgroundSummary },
       content: [{ type: 'text', text: 'MUST_EXCLUDE_BACKGROUND_NOTICE' }] },
     { role: 'assistant', content: middle },
+    { role: 'user', source: { kind: 'user', rpcId: 'local-op:peer' }, content: [{ type: 'text', text: 'peer handoff' }] },
     { role: 'user', content: [{ type: 'text', text: `${'b'.repeat(80_000)} TAIL` }] },
   ];
   const blocks = auxiliaryPrompt({
@@ -2073,6 +2078,7 @@ test('auxiliaryPrompt preserves full compaction input within ACP prompt budget, 
   assert.match(blocks[0].text, /System instructions:\nSummarize accurately\./);
   assert.match(blocks[0].text, /HEAD/);
   assert.match(blocks[0].text, new RegExp(middle));
+  assert.match(blocks[0].text, /\[local-collaboration\]\npeer handoff/u);
   assert.match(blocks[0].text, /TAIL/);
   assert.doesNotMatch(blocks[0].text, /\[\.\.\. truncated \.\.\.\]/);
   assert.doesNotMatch(blocks[0].text, /MUST_EXCLUDE_BACKGROUND_NOTICE/);

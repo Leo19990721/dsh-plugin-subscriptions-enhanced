@@ -1,7 +1,7 @@
 // Pool routing and the existing interactive usage RPC already share this cache.
 // Keep its lifetime independent of routing, and never call those fetch paths from peek.
 export function patchSubscriptionQuota(host, replace) {
-  host = 'import { createSubscriptionQuota, registerSubscriptionQuota, summarizePoolQuota } from "./subscription-quota.js";\n'
+  host = 'import { createSubscriptionQuota, registerSubscriptionQuota, shouldRefreshGoogleQuota, summarizePoolQuota } from "./subscription-quota.js";\n'
     + 'import { createRemoteQuotaState, REMOTE_QUOTA_DEFAULT_PORT, startRemoteQuotaServer } from "./remote-quota-host.js";\n' + host;
   host = replace(host, '\tlet poolUsage;', `\tlet poolUsage, remoteQuota;
 	const knownAccountCounts = /* @__PURE__ */ new Map();
@@ -25,10 +25,7 @@ export function patchSubscriptionQuota(host, replace) {
 		const coolingAccountIds = /* @__PURE__ */ new Set();
 		let coolingMembers = 0;
 		for (const [key, record] of this.records) {
-			if (record.unavailableUntil <= now) {
-				this.records.delete(key);
-				continue;
-			}
+			if (record.unavailableUntil <= now) continue;
 			if (!key.startsWith(prefix)) continue;
 			if (key.endsWith("/*")) {
 				coolingAccountIds.add(key.slice(prefix.length, -2));
@@ -63,6 +60,10 @@ export function patchSubscriptionQuota(host, replace) {
 	clear(provider, account) {`);
   host = replace(host, '\tif (poolConfig?.enabled !== false && adapters.size >= 1) {\n\t\tconst fetcherFor = (provider, account) => {', '\tconst fetcherFor = (provider, account) => {');
   host = replace(host, '\t\t};\n\t\tpoolHealth = new PoolHealthRegistry();\n\t\tpoolUsage = new PoolUsageTracker(fetcherFor);', '\t};\n\tpoolUsage = new PoolUsageTracker(fetcherFor);\n\tif (poolConfig?.enabled !== false && adapters.size >= 1) {\n\t\tpoolHealth = new PoolHealthRegistry();');
+  // Reuse the host's disposable, non-overlapping background scheduler.
+  host = replace(host, 'function startCatalogRefresh(refresh, onError = () => {}) {',
+    'function startCatalogRefresh(refresh, onError = () => {}, intervalMs = CATALOG_REFRESH_INTERVAL_MS) {');
+  host = replace(host, '\t\t\t\t}, CATALOG_REFRESH_INTERVAL_MS);', '\t\t\t\t}, intervalMs);');
   // Read snapshots and cooldown timestamps without touching routing or I/O.
   host = replace(host, '\t/** Recheck after an inference quota failure without erasing another model lane\'s exhaustion. */', `\tpeekAccount(provider, account, now) {
 		const entry = this.entries.get(provider + "/" + account);
@@ -92,7 +93,28 @@ export function patchSubscriptionQuota(host, replace) {
 		}
 		return summarizePoolQuota(samples, now);
 	}
+	refreshIfDue(provider, account, fetcher, now) {
+		const key = provider + "/" + account;
+		if (this.inflight.has(key)) return;
+		const entry = this.entries.get(key);
+		if (entry !== void 0 && now - entry.at < (entry.cooldownMs ?? this.ttlMs)) {
+			const sampledAt = entry.fetchedAt ?? entry.at;
+			if (!entry.snapshot?.windows?.some(window => window.resetsAt > sampledAt && window.resetsAt <= now)) return;
+		}
+		return this.refresh(key, fetcher);
+	}
 	/** Recheck after an inference quota failure without erasing another model lane's exhaustion. */`);
+  // An old account's in-flight read must not repopulate its cache after auth invalidation.
+  host = replace(host, '\t\t\tthis.entries.delete(`${provider}/${account}`);', `			const key = provider + "/" + account;
+			this.entries.delete(key);
+			this.inflight.delete(key);`);
+  host = replace(host, '\t\tfor (const key of [...this.entries.keys()]) if (key.startsWith(`${provider}/`)) this.entries.delete(key);', `		for (const cache of [this.entries, this.inflight]) {
+			for (const key of cache.keys()) if (key.startsWith(provider + "/")) cache.delete(key);
+		}`);
+  host = replace(host, '\t\t\t\tthis.entries.set(key, {\n\t\t\t\t\tsnapshot,', '\t\t\t\tif (this.inflight.get(key) === pending) this.entries.set(key, {\n\t\t\t\t\tsnapshot,');
+  host = replace(host, '\t\t\t\tif (!isMissingOrInvalidCredential(error)) this.entries.set(key, {',
+    '\t\t\t\tif (this.inflight.get(key) === pending && !isMissingOrInvalidCredential(error)) this.entries.set(key, {');
+  host = replace(host, '\t\t\t\tthis.inflight.delete(key);', '\t\t\t\tif (this.inflight.get(key) === pending) this.inflight.delete(key);');
   // Capture the already visible public catalog before custom tier IDs are
   // appended. A local override is not proof that a new ID is public.
   host = replace(host, '\t\tfor (const model of await this.options.pool()?.modelsForProvider(this.options.provider) ?? []) {', `\t\tthis.options.onPublicRoutes?.([...result.keys()].filter(id => !id.startsWith(ACCOUNT_MODEL_PREFIX)));
@@ -109,7 +131,42 @@ export function patchSubscriptionQuota(host, replace) {
   host = replace(host, '\t\t\t\tkey,\n\t\t\t\tlabel: accountOf(provider, session) ?? key\n\t\t\t}))', `\t\t\t\tkey,
 				label: accountOf(provider, session) ?? key
 			})); }`);
+  // Background reads may use an already valid saved session, without joining or
+  // initiating credential refresh. The normal routing and Settings callers are unchanged.
+  host = replace(host, '\t\t\tusageFetchers.codex = async (account, signal) => {\n\t\t\t\tconst session = await tokens.session(account);',
+    '\t\t\tusageFetchers.codex = async (account, signal, savedSession) => {\n\t\t\t\tconst session = savedSession ?? await tokens.session(account);');
+  host = replace(host, 'usageFetchers.claude = async (account, signal) => fetchClaudeUsage(await tokens.session(account),',
+    'usageFetchers.claude = async (account, signal, savedSession) => fetchClaudeUsage(savedSession ?? await tokens.session(account),');
+  host = replace(host, 'usageFetchers.grok = async (account, signal) => fetchGrokUsage(await tokens.session(account),',
+    'usageFetchers.grok = async (account, signal, savedSession) => fetchGrokUsage(savedSession ?? await tokens.session(account),');
   host = replace(host, '\tpoolUsage = new PoolUsageTracker(fetcherFor);', `\tpoolUsage = new PoolUsageTracker(fetcherFor);
+	const quotaPreemptMs = { codex: CODEX_PREEMPT_MS, claude: CLAUDE_PREEMPT_MS, grok: GROK_PREEMPT_MS };
+	let googleQuotaRetryAt = 0;
+	ctx.effect(() => startCatalogRefresh(async lifetime => {
+		const googleQuota = google.ctx.get("antigravityQuota");
+		const now = Date.now();
+		await Promise.allSettled([
+			(async () => {
+				if (now < googleQuotaRetryAt || !shouldRefreshGoogleQuota(googleQuota, now)) return;
+				const signal = AbortSignal.any([lifetime, AbortSignal.timeout(25_000)]);
+				try { await googleQuota.refresh(signal); }
+				catch { googleQuotaRetryAt = Date.now() + USAGE_TTL_MS; }
+			})(),
+			...(poolConfig?.enabled === false ? [] : Object.entries(usageFetchers).map(async ([provider, fetchUsage]) => {
+				const signal = AbortSignal.any([lifetime, AbortSignal.timeout(POOL_USAGE_TIMEOUT_MS)]);
+				const accounts = await withAbortSignal(() => accountTokens.get(provider).list(), signal);
+				knownAccountCounts.set(provider, accounts.length);
+				const selected = preferences.get(provider).accounts;
+				await Promise.allSettled(accounts.map(({ key, session }) => {
+					const policy = selected?.[key];
+					if (policy?.poolEnabled === false || policy?.poolModels?.length === 0) return;
+					const startedAt = Date.now();
+					if (session.expiresAt - startedAt <= quotaPreemptMs[provider]) return;
+					return poolUsage.refreshIfDue(provider, key, () => withAbortSignal(() => fetchUsage(key, signal, session), signal), startedAt);
+				}));
+			}))
+		]);
+	}, void 0, 60_000), "subscriptions-enhanced: background quota cache");
 	const remoteQuotaPort = config.remoteQuotaPort ?? REMOTE_QUOTA_DEFAULT_PORT;
 	if (remoteQuotaPort !== 0) {
 		ctx.effect(() => {

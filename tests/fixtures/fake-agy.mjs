@@ -133,9 +133,9 @@ for await (const data of stdin) {
     } else if (mode === 'permission-timeout') {
       permission('peer-permission', 'first-tool');
     } else if (drain) {
-      const text = params.prompt[0].text;
-      const hold = text.startsWith('<goal_round>') ? 'hold:goal' : text.includes('hold:schedule') ? 'hold:schedule'
-        : text.match(/(?:^|\n)(hold:[a-z-]+)$/u)?.[1];
+      const texts = params.prompt.filter(block => block.type === 'text').map(block => block.text);
+      const hold = texts.map(text => text.startsWith('<goal_round>') ? 'hold:goal' : text.includes('hold:schedule') ? 'hold:schedule'
+        : text.match(/(?:^|\n)(hold:[a-z-]+)$/u)?.[1]).find(Boolean);
       if (hold) {
         process.stdout.write(update(hold));
         send({ method: 'session/update', params: { sessionId, update: { sessionUpdate: 'test/drain-ready', text: hold } } });

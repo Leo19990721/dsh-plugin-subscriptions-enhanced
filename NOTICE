@@ -23,18 +23,17 @@ with the user-approved Chinese writing identity. The MIT license of DSH
 is retained in LICENSE-DSH. The Models extension uses provider-row styles
 adapted from the same DSH release. No account data is included.
 
-The Codex Taste Host and compiled recipe texts are adapted from
-NB-Corp/gpt-with-taste (MIT), recipe 2.1.0, revision
+Codex Taste is based on NB-Corp/gpt-with-taste (MIT), recipe 2.1.0, revision
 f4b569274a16cbf0268e802620dd863f44efcefd:
 https://github.com/NB-Corp/gpt-with-taste/tree/f4b569274a16cbf0268e802620dd863f44efcefd
 Upstream also credits SpadeLushen/pi-gpt-with-taste:
 https://github.com/SpadeLushen/pi-gpt-with-taste
 Copyright (c) 2026 GPT with Taste contributors. The complete upstream MIT
-license is retained in LICENSE-GPT-WITH-TASTE. Only the DSH Host adaptation
-and six compiled recipe texts are included; the TOML helper and fonts
-identified in the upstream NOTICE are not redistributed here. This adaptation
-restricts activation to Codex and OpenAI GPT/o-series and adds Chinese
-wording guidance to the three steering texts.
+license is retained in LICENSE-GPT-WITH-TASTE. The DSH adaptation rewrites
+its Main, Subagent and Independent recipes for general use, including Chinese
+wording guidance, and adds short, source-aware collaboration cues. Activation
+remains limited to Codex and OpenAI GPT/o-series. The TOML helper and fonts
+identified in the upstream NOTICE are not redistributed here.
 
 This project is not endorsed by the upstream authors or model service providers.
 Source license permissions do not replace the service providers' account terms.

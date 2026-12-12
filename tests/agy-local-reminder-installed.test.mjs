@@ -16,7 +16,8 @@ const reminder = (body, source = { kind, form: 'reminder' }) => createUserMessag
 });
 const end = (h, id) => h.events(id).findLast(row => row.type === 'turn/end')?.data.reason;
 const prompts = h => h.acpCalls.filter(row => row.method === 'session/prompt').map(row => row.params);
-const promptText = turn => turn.params.prompt.filter(row => row.type === 'text').map(row => row.text).join('\n');
+const promptText = turn => turn.params.prompt.filter(row => row.type === 'text' && !row.text.startsWith('[DSH: Automatic plugin notice')).map(row => row.text).join('\n');
+const pluginLabel = text('[DSH: Automatic plugin notice (plugin:dsh-event-reminder): use existing authorization only.]');
 const finish = (turn, answer = 'ACP synthetic reply') => { turn.update(answer); turn.reply(); };
 const ok = result => { assert.equal(result.ok, true, JSON.stringify(result)); return result.value; };
 const denied = (h, id) => assert.equal(end(h, id)?.error?.code, 'AGY_CHAT_ONLY', JSON.stringify(end(h, id)));
@@ -80,7 +81,7 @@ async function call(turn, name, args = {}) {
 
 test('Desktop V4: plugin followup keeps all ACP blocks, shares the owner session and policy, and survives cold handoff', { timeout: 15_000 }, async t => {
   const opened = [];
-  const h = await fixture(t, { opened, acpPrompt: turn => finish(turn, `Reply ${turn.params.prompt[0].text}`) });
+  const h = await fixture(t, { opened, acpPrompt: turn => finish(turn, `Reply ${turn.params.prompt.find(row => row.text !== pluginLabel.text).text}`) });
   const id = await root(h), agent = h.agent(id);
   const body = [text('[EVENT INBOX REMINDER]\n合成邮件：第一行\n第二行'), text('末尾标记 📨')];
   const message = reminder(body);
@@ -88,7 +89,7 @@ test('Desktop V4: plugin followup keeps all ACP blocks, shares the owner session
   await h.settled(id);
   assert.equal(end(h, id).kind, 'completed', JSON.stringify(end(h, id)));
   const [owner, delivered] = prompts(h);
-  assert.deepEqual(delivered.prompt, body);
+  assert.deepEqual(delivered.prompt, [pluginLabel, ...body]);
   assert.equal(delivered.sessionId, owner.sessionId);
   assert.deepEqual(opened, [{ id, cwd: h.cwd, mode: 'review' }]);
   await h.ctx.sessions.flush(agent.session);
@@ -113,9 +114,10 @@ test('Desktop V4: plugin followup keeps all ACP blocks, shares the owner session
   await cold.settled(id);
   assert.equal(end(cold, id).kind, 'completed');
   const [handoff] = prompts(cold);
-  assert.deepEqual(handoff.prompt[0], text('[EVENT INBOX REMINDER]\ncold reminder with no form'));
+  assert.deepEqual(handoff.prompt[0], pluginLabel);
+  assert.deepEqual(handoff.prompt[1], text('[EVENT INBOX REMINDER]\ncold reminder with no form'));
   assert.notEqual(handoff.sessionId, owner.sessionId);
-  const history = JSON.parse(handoff.prompt[1].text.split('\n').at(-1));
+  const history = JSON.parse(handoff.prompt[2].text.split('\n').at(-1));
   assert.deepEqual(history.slice(-2), [
     { role: 'plugin-reminder', text: body.map(block => block.text).join('\n') },
     { role: 'assistant', text: `Reply ${body[0].text}` },
@@ -177,7 +179,7 @@ test('Desktop V4: untouched plugin followup waits behind a running owner turn, b
     if (edit) denied(h, id);
     else {
       assert.equal(end(h, id).kind, 'completed');
-      assert.deepEqual(prompts(h).at(-1).prompt, queued.content);
+      assert.deepEqual(prompts(h).at(-1).prompt, [pluginLabel, ...queued.content]);
     }
   }
   assert.equal(prompts(h).length, 4);
@@ -207,7 +209,7 @@ test('Desktop V4: a pending reminder recovered from disk is claimed without anot
   // Activate the restored native driver; do not send a second copy of the input.
   restored.wakeDriver();
   await cold.settled(id);
-  assert.deepEqual(prompts(cold).at(-1)?.prompt[0], message.content[0]);
+  assert.deepEqual(prompts(cold).at(-1)?.prompt.slice(0, 2), [pluginLabel, ...message.content]);
   assert.equal(inserted, 0);
   assert.equal(end(cold, id).kind, 'completed');
 });
