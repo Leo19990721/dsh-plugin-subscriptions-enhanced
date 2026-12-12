@@ -1,5 +1,12 @@
 # Subscriptions Enhanced
 
+## 0.4.38
+
+- 修复非 Antigravity 根会话（如 Codex）在可信原生唤醒下跨模型派发或续派 Antigravity 子代理时误报 `AGY_CHAT_ONLY` 的问题：
+  - `agy-local-lineage` 在 `agent/pre-step` 中不再把 `plugin:<name>` 事件提醒、已校验的原生定时任务（`schedule`）及已预留的原生 `/goal` 轮次的可信来源认定局限于 Antigravity 根会话，使 Codex 等普通根会话在收到可信原生唤醒后，通过 `subagent`、`subagent_fork` 或 `send_message` 派发及续派 Antigravity（如 Gemini 4 Neon）子代理时能正确传递信任链。
+  - 将插件事件唤醒来源（`pluginReminder`）通过内存血缘传递给派生子代理、中继及结案回传，并补齐调度开关热关闭（`allowPluginReminders`、`allowScheduledTasks`、`allowGoalContinuation`）及代际失效校验；同时按当步实际选用模型把全局 `tools.guard` 限定到 Antigravity 会话，确保热关闭仅中止对应来源的 Antigravity 子代理与工具调用，不拦截 Codex 自身普通工具，也不误伤 Codex 自身回合或原生 `/goal` 推进。
+  - 保持所有安全边界不变：空白根会话、仅跑过定时任务的根会话、子代理直投插件事件、`webhook`、伪造 `schedule`/`goal`、非 owner 身份、队列编辑、`steer`/`inject`、混投及 `pre-step` 伪造消息继续一律拒绝并阻断在调用 ACP 之前。
+
 ## 0.4.37
 
 - 修复 Antigravity 源端预压交接在 Windows 上被 ACP 拒绝的问题：

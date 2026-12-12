@@ -25,8 +25,8 @@ const settlementDecision = run => run.scheduledIds.size ? 'scheduled' : run.goal
 const lineageState = () => ({
   ownerInput: new WeakMap(), pluginInbox: new WeakMap(), authorizedRoots: new WeakSet(),
   trees: new WeakMap(), admissions: new WeakMap(), claims: new WeakMap(), liveJobs: new WeakMap(),
-  ownerHistory: new WeakSet(), claimedJobs: new WeakMap(), scheduledRelays: new WeakSet(), callbacks: new WeakMap(),
-  rejectedRelays: new WeakSet(), runs: new WeakMap(), runIndex: new Map(), initialRuns: new WeakMap(),
+  ownerHistory: new WeakSet(), claimedJobs: new WeakMap(), scheduledRelays: new WeakSet(), pluginRelays: new WeakSet(),
+  callbacks: new WeakMap(), rejectedRelays: new WeakSet(), runs: new WeakMap(), runIndex: new Map(), initialRuns: new WeakMap(),
   delegation: new AsyncLocalStorage(), generations: new Set(),
 });
 const inboxOptions = { global: true, prepend: true };
@@ -36,16 +36,18 @@ function settlementRun(agent, source, run, sender) {
     && !run.ended && !sender && run.trustedDispatch ? run : undefined;
 }
 
-function recordCallback({ callbacks, runs }, markCallback, agent, message, decision, senderRun) {
+function recordCallback({ callbacks, runs, pluginRelays }, markCallback, agent, message, decision, senderRun, pluginReminder = false) {
   // Bind the exact message before a later activation can reuse the child ID.
   const saved = markCallback?.(agent, message, decision, senderRun?.id);
   const accepted = saved === false && decision === 'scheduled' ? 'denied' : decision;
   callbacks.set(message, accepted);
+  if (pluginReminder && accepted === 'trusted') pluginRelays.add(message);
   const run = runs.get(agent);
   if (run && accepted !== 'denied') {
     run.trustedDispatch = true;
     if (decision === 'scheduled') run.scheduledIds.add(message.id);
     if (decision === 'goal') run.goalDispatch = true;
+    if (pluginReminder && accepted === 'trusted') run.pluginReminderDispatch = true;
   }
   return accepted;
 }
@@ -114,8 +116,9 @@ export function installAgyLineage(ctx, matchesBackground = () => false, schedule
   const scopes = host[lineageScopes] ??= new Map();
   const scopeKey = registry?.[original] ?? registry;
   const state = scopes.get(scopeKey) ?? scopes.set(scopeKey, lineageState()).get(scopeKey);
+  state.pluginRelays ??= new WeakSet();
   const { ownerInput, pluginInbox, authorizedRoots, trees, admissions, claims, liveJobs, ownerHistory,
-    claimedJobs, scheduledRelays, callbacks, rejectedRelays, runs, runIndex, initialRuns, delegation, generations } = state;
+    claimedJobs, scheduledRelays, pluginRelays, callbacks, rejectedRelays, runs, runIndex, initialRuns, delegation, generations } = state;
   const observers = [];
   const generation = { draining: false };
   let transferred = false, releaseCallbacks;
@@ -133,8 +136,9 @@ export function installAgyLineage(ctx, matchesBackground = () => false, schedule
     if (!exec.agent || !['subagent', 'subagent_fork', 'send_message'].includes(exec.name)) return next();
     const admission = admissions.get(exec.agent);
     const witness = { sender: exec.agent, scheduled: authorize.isScheduled(exec.agent),
-      goal: authorize.isGoal(exec.agent), trusted: admission?.trusted && !admission.blockedAutomation && !admission.signal.aborted
-        && (!admission.scheduled || scheduleEnabled()) && (!admission.goal || goalEnabled())
+      goal: authorize.isGoal(exec.agent), pluginReminder: authorize.isPluginReminder(exec.agent),
+      trusted: admission?.trusted && !admission.blockedAutomation && !admission.signal.aborted
+        && (!admission.scheduled || scheduleEnabled() && !admission.generation?.aborted) && (!admission.goal || goalEnabled())
         && (!admission.pluginReminder || pluginRemindersEnabled()), live: true };
     return delegation.run(witness, async () => {
       try { return await next(); } finally { witness.live = false; }
@@ -196,6 +200,8 @@ export function installAgyLineage(ctx, matchesBackground = () => false, schedule
     if (!root) return;
     const admission = admissions.get(agent);
     const origin = admission?.trusted && !admission.blockedAutomation && !admission.signal.aborted
+      && (!admission.scheduled || scheduleEnabled() && !admission.generation?.aborted)
+      && (!admission.goal || goalEnabled())
       && (!admission.pluginReminder || pluginRemindersEnabled())
       ? admission.scheduled ? 'scheduled' : admission.goal ? 'goal' : 'trusted' : 'denied';
     const jobs = liveJobs.get(agent) ?? new Map();
@@ -267,9 +273,11 @@ export function installAgyLineage(ctx, matchesBackground = () => false, schedule
       if (run.origin === 'scheduled') {
         run.scheduledIds.add(message.id);
         markRelay(agent, message);
-      } else {
+      } else if (run.origin === 'goal') {
         schedule?.markCallback(agent, message, 'goal', run.id);
         callbacks.set(message, 'goal');
+      } else if (run.pluginReminderDispatch) {
+        pluginRelays.add(message);
       }
     }
     if (!isCallback(message) || callbackOf(agent, message)) return;
@@ -281,7 +289,8 @@ export function installAgyLineage(ctx, matchesBackground = () => false, schedule
     const decision = nativeRelay
       ? witness.scheduled ? 'scheduled' : witness.goal ? 'goal' : 'trusted'
       : settlement ? settlementDecision(settlement) : 'denied';
-    const accepted = recordCallback(state, schedule?.markCallback, agent, message, decision, senderRun);
+    const fromPlugin = decision === 'trusted' && Boolean(nativeRelay ? witness.pluginReminder : settlement?.pluginReminderDispatch);
+    const accepted = recordCallback(state, schedule?.markCallback, agent, message, decision, senderRun, fromPlugin);
     if (generation.draining && settlement?.local && accepted === 'scheduled') parkSettlement(agent, host.logger);
     // Replacement observers must attest the input before the old stream's scoped steer hook.
   }, inboxOptions);
@@ -306,14 +315,16 @@ export function installAgyLineage(ctx, matchesBackground = () => false, schedule
     }
     const job = claimedJobs.get(message);
     const goalRelay = callbackOf(agent, message) === 'goal' || schedule?.isGoalRelayId(agent, message);
+    const pluginRelay = pluginRelays.has(message);
     if (!plugin && !nonOwner(message) && !automation(message) && !isScheduleNotice(message) && !schedule?.isRelayId(agent, message)
-      && !scheduledRelays.has(message) && !scheduledBackground && !job && !goalRelay) return;
+      && !scheduledRelays.has(message) && !scheduledBackground && !job && !goalRelay && !pluginRelay) return;
     let claim = claims.get(agent);
     if (claim?.turn !== turn || claim.entered) {
       claims.set(agent, claim = { turn, blocked: true, generation: schedule?.signal });
     }
     claim.blocked = true;
     claim.scheduledBackground ||= scheduledBackground;
+    if (pluginRelay) claim.pluginReminder = true;
     if (originalPlugin) (claim.pluginInputs ??= new Set()).add(message);
     if (goalRoundSource(message)) (claim.goalRounds ??= new Set()).add(message);
   }, { global: true });
@@ -327,22 +338,23 @@ export function installAgyLineage(ctx, matchesBackground = () => false, schedule
     const scheduleIds = new Set(), goalIds = new Set();
     const knownRelay = messages.some(message => callbackOf(agent, message) === 'scheduled' || relayAuthority(agent, message));
     const knownGoal = messages.some(message => callbackOf(agent, message) === 'goal');
+    const knownPluginRelay = messages.some(message => pluginRelays.has(message));
     const jobSources = messages.map(message => claimedJobs.get(message));
     const proposed = messages.filter(automation);
     const proposedPlugins = messages.filter(isPluginReminder);
     const claimedPlugins = claim && claim.turn === turn && !claim.entered ? claim.pluginInputs : undefined;
-    const canAdmitPlugins = () => agy && eligiblePluginRoot(agent, root) && pluginRemindersEnabled() && !signal.aborted;
+    const canAdmitPlugins = () => eligiblePluginRoot(agent, root) && pluginRemindersEnabled() && !signal.aborted;
     // Instructions alone never wake ACP. Only mixed delivery is denied: a
     // pre-step instruction can still accompany normal owner chat as context.
     const badInbox = messages.some(nonOwner) || (proposedPlugins.length > 0 && messages.some(nonReminderPlugin));
-    if (agy && proposed.length && root === agent && scheduleEnabled() && proposed.every(row => row.source.kind === 'schedule')) {
+    if (proposed.length && root === agent && scheduleEnabled() && proposed.every(row => row.source.kind === 'schedule')) {
       for (const message of proposed) if (await schedule?.verify(agent, message, signal)) scheduleIds.add(message.id);
     }
     if (claim && claim.turn === turn) {
       claim.blocked = badInbox || (proposed.length > 0 && proposed.length !== scheduleIds.size) || messages.every(isScheduleNotice)
         || proposedPlugins.length > 0 && (!canAdmitPlugins() || proposedPlugins.some(message => !claimedPlugins?.has(message)))
         || jobSources.includes('denied') || messages.some(message => schedule?.isRelayId(agent, message) && (!scheduleEnabled() || !schedule.hasRelay(agent, message)));
-      claim.pluginReminder = proposedPlugins.length > 0;
+      claim.pluginReminder = proposedPlugins.length > 0 || knownPluginRelay;
       claim.scheduled = scheduleIds.size > 0 || knownRelay || scheduledBackground || jobSources.includes('scheduled');
       claim.goal = knownGoal || jobSources.includes('goal') || messages.some(message => schedule?.isGoalRelayId(agent, message));
     }
@@ -355,10 +367,10 @@ export function installAgyLineage(ctx, matchesBackground = () => false, schedule
     if (actualPlugins.length && canAdmitPlugins()) {
       for (const message of actualPlugins) if (claimedPlugins?.has(message) && proposedPlugins.includes(message)) pluginInputs.set(message.id, message);
     }
-    const deniedPlugin = agy && (actualPlugins.length !== pluginInputs.size || proposedPlugins.some(message => !pluginInputs.has(message.id))
-      || actualPlugins.length > 0 && actual.some(nonReminderPlugin));
+    const deniedPlugin = actualPlugins.length !== pluginInputs.size || proposedPlugins.some(message => !pluginInputs.has(message.id))
+      || actualPlugins.length > 0 && actual.some(message => nonReminderPlugin(message) && (agy || message.source?.form !== 'instructions'));
     const goalInputs = actual.filter(message => message.source?.kind === 'goal');
-    if (agy && goalInputs.length && ctx.get('goals')) {
+    if (goalInputs.length && ctx.get('goals')) {
       const [message] = goalInputs;
       const source = goalRoundSource(message);
       const goal = readCurrentGoal(ctx, agent);
@@ -369,15 +381,16 @@ export function installAgyLineage(ctx, matchesBackground = () => false, schedule
         && claim?.turn === turn && claim.goalRounds?.has(message) && proposed.length === 1 && proposed[0] === message
         && source && goal?.id === source.goalId && goal.revision === source.revision && goal.phase === 'active'
         && goal.activation === 'armed' && goal.roundsStarted + 1 === source.round && source.round <= goal.maxGoalRounds;
-      if (!native || signal.aborted) return { kind: 'reject' };
-      if (!goalEnabled()) {
+      if (native && !signal.aborted && goalEnabled()) {
+        goalIds.add(message.id);
+        claim.goal = true;
+        claim.blocked = false;
+      } else if (agy) {
+        if (!native || signal.aborted) return { kind: 'reject' };
         // Do not consume a round or let the driver requeue a denied round.
         ctx.get('goals').disarm(agent);
         return { kind: 'reject' };
       }
-      goalIds.add(message.id);
-      claim.goal = true;
-      claim.blocked = false;
     }
     // The current cwd already travels through the committed DSH directory
     // projection. Display notices never start another ACP prompt.
@@ -404,9 +417,10 @@ export function installAgyLineage(ctx, matchesBackground = () => false, schedule
       || [...callbackDecisions.values()].includes('scheduled') || inbound.some(message => relayAuthority(agent, message));
     const admittedIds = new Set(automated.filter(message => scheduleIds.has(message.id) && messages.includes(message)).map(message => message.id));
     const ownerIds = new Set(inbound.filter(message => carriesOwner(agent, message) && messages.includes(message)).map(message => message.id));
-    const pluginReminder = Boolean(pluginInputs.size || !ownerIds.size && previous?.turn === turn && previous?.signal === signal && previous?.pluginReminder);
+    const pluginReminder = Boolean(pluginInputs.size || inbound.some(message => pluginRelays.has(message))
+      || !ownerIds.size && previous?.turn === turn && previous?.signal === signal && previous?.pluginReminder);
     const missingAutomation = proposed.some(message => !admittedIds.has(message.id) && !goalIds.has(message.id));
-    const candidate = { signal, turn, scheduleIds: admittedIds, goalIds, jobIds, pluginInputs, pluginReminder,
+    const candidate = { agy, signal, turn, scheduleIds: admittedIds, goalIds, jobIds, pluginInputs, pluginReminder,
       blockedAutomation: Boolean(badInbox || actual.some(nonOwner) || deniedPlugin || tamperedRelay || deniedJob || missingAutomation
         || automated.length > admittedIds.size + goalIds.size || previous && previous.turn === turn && previous.signal === signal && previous.blockedAutomation),
       scheduled: Boolean(inherited || tamperedRelay || admittedIds.size),
@@ -424,6 +438,7 @@ export function installAgyLineage(ctx, matchesBackground = () => false, schedule
       run.trustedDispatch = true;
       if (candidate.scheduled) for (const message of inbound) run.scheduledIds.add(message.id);
       if (candidate.goal) run.goalDispatch = true;
+      if (candidate.pluginReminder) run.pluginReminderDispatch = true;
     }
     for (const message of inbound) ownerInput.get(agent)?.delete(message.id);
     // A native context refresh can accompany real work, but must not wake a
@@ -442,21 +457,28 @@ export function installAgyLineage(ctx, matchesBackground = () => false, schedule
     const witness = delegation.getStore();
     const parentAdmission = parent && admissions.get(parent);
     const initialAuthorized = Boolean(parentAdmission?.trusted && parent.status === 'running'
+      && (!parentAdmission.scheduled || scheduleEnabled() && !parentAdmission.generation?.aborted)
+      && (!parentAdmission.goal || goalEnabled())
       && (!parentAdmission.pluginReminder || pluginRemindersEnabled())
       && (!witness || witness.sender !== parent || !witness.live || witness.trusted));
     const scheduled = Boolean(initialAuthorized && (admissions.get(parent)?.scheduled
       || witness?.live && witness.sender === parent && witness.scheduled));
     const goal = Boolean(initialAuthorized && !scheduled && (admissions.get(parent)?.goal
       || witness?.live && witness.sender === parent && witness.goal));
+    const pluginReminder = Boolean(initialAuthorized && !scheduled && !goal && (parentAdmission?.pluginReminder
+      || witness?.live && witness.sender === parent && witness.pluginReminder));
     const run = { id: runId, parent: parentSessionId, local, trustedDispatch: initialAuthorized,
-      scheduledIds: new Set(), goalDispatch: goal, origin: scheduled ? 'scheduled' : goal ? 'goal' : undefined };
+      scheduledIds: new Set(), goalDispatch: goal, pluginReminderDispatch: pluginReminder,
+      origin: scheduled ? 'scheduled' : goal ? 'goal' : undefined };
     const initial = child?.inbox.nextTurn.find(row => row.source?.kind === 'user' && !row.source.rpcId && !row.source.principal);
-    if (child && run.origin) {
+    if (child && (run.origin || pluginReminder)) {
       if (!initial) initialRuns.set(child, run);
       else if (scheduled) { run.scheduledIds.add(initial.id); markRelay(child, initial); }
-      else {
+      else if (goal) {
         schedule?.markCallback(child, initial, 'goal', run.id);
         callbacks.set(initial, 'goal');
+      } else {
+        pluginRelays.add(initial);
       }
     }
     if (child) runs.set(child, run);
@@ -487,6 +509,7 @@ export function installAgyLineage(ctx, matchesBackground = () => false, schedule
     }
     return accepted;
   }
+  authorize.isAgy = agent => Boolean(admissions.get(agent)?.agy);
   authorize.isScheduled = agent => Boolean(admissions.get(agent)?.scheduled);
   authorize.isGoal = agent => Boolean(admissions.get(agent)?.goal);
   authorize.isPluginReminder = agent => Boolean(admissions.get(agent)?.pluginReminder);

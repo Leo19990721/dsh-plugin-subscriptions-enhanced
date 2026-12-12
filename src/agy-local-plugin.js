@@ -35,6 +35,7 @@ export function apply(ctx, config = {}, makeRuntime = createLocalAgy) {
       (agent, message) => google?.matchesScheduledBackground(agent, message), schedule, goalEnabled,
       (...args) => appendDisplayRecord?.(...args), pluginRemindersEnabled);
     ctx.tools?.guard?.(exec => {
+      if (!exec.agent || !authorize.isAgy(exec.agent)) return;
       if (authorize.isScheduled(exec.agent) && !scheduleEnabled()) return 'Antigravity 定时执行已关闭。';
       if (authorize.isGoal(exec.agent) && !goalEnabled()) return 'Antigravity 目标续跑已关闭。';
       if (authorize.isPluginReminder(exec.agent) && !pluginRemindersEnabled()) return 'Antigravity 本机插件事件唤醒已关闭。';
