@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { lstat, mkdir, readFile, symlink, writeFile } from 'node:fs/promises';
-import { AgyAcpClient } from '../src/agy-acp-client.js';
+import { AgyAcpClient, AgyAcpError, AgyAcpErrorCode } from '../src/agy-acp-client.js';
 import { agyStateKey } from '../src/agy-local-lifecycle.js';
 import { createLocalAgy } from '../src/agy-local-runtime.js';
-import { HANDOFF_TEXT_BYTES } from '../src/agy-local-context.js';
+import { backgroundSummary, HANDOFF_TEXT_BYTES, LOCAL_FRAME_BYTES } from '../src/agy-local-context.js';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import test from 'node:test';
@@ -39,10 +39,10 @@ async function fixture(t, options) {
       const runtime = {
         workspaceFingerprint, proxyFingerprint, recoveryFingerprint, mcpNamespace: namespaces.mcpNamespace,
         historyArchivePath: archive ? () => join(root, 'dsh-history-archive.md') : undefined,
-        async open(signal, { cwd, officialId, mode, persona, mcpServers, onPermission, checkFileAccess } = {}) {
-          opened.push({ officialId, mode, persona, checkFileAccess });
-          if (!mode) await catalogProbe?.();
-          else await beforeOpen?.(signal, { officialId, mode, persona, checkFileAccess });
+        async open(signal, { cwd, officialId, mode, persona, mcpServers, onPermission, checkFileAccess, ephemeral } = {}) {
+          opened.push({ officialId, mode, persona, checkFileAccess, ephemeral });
+          if (!mode && !ephemeral) await catalogProbe?.();
+          else await beforeOpen?.(signal, { officialId, mode, persona, checkFileAccess, ephemeral });
           if (mode && !settings.localPermissions) assert.equal(mode, 'read-only');
           const session = makeSession({ signal, cwd, mcpServers, onPermission, captureHistory: false });
           try { await session.open(officialId); }
@@ -1270,4 +1270,122 @@ test('review mode auto-permits verified loopback MCP bridge calls without double
   assert.deepEqual(foreignDecision, { outcome: { outcome: 'selected', optionId: 'deny' } });
   assert.equal(approvals.length, 1);
   assert.equal(approvals[0].reason, 'External tool');
+});
+
+test('auxiliary compaction keeps complete text beyond 120k chars, excludes background notices, and preserves session-title', async t => {
+  const opened = [];
+  const h = await fixture(t, { opened, acpPrompt(turn) {
+    turn.update('Compacted checkpoint summary');
+    turn.reply();
+  } });
+  const sessionId = await h.create();
+  const middleMarker = 'CRITICAL_MIDDLE_HISTORY_MARKER_NEVER_DROP';
+  const padding = 'A'.repeat(75_000);
+  const chunks = await Array.fromAsync(h.ctx.llm.stream({
+    ...selection,
+    sessionId,
+    purpose: 'compaction',
+    messages: [
+      { role: 'system', content: [{ type: 'text', text: 'Preserve every detail.' }] },
+      { role: 'user', content: [{ type: 'text', text: `START_MARKER ${padding}` }] },
+      { role: 'user', source: { kind: 'tool-jobs', form: 'notice', summary: backgroundSummary },
+        content: [{ type: 'text', text: 'BACKGROUND_NOTICE_MUST_BE_EXCLUDED' }] },
+      { role: 'user', content: [{ type: 'text', text: middleMarker }] },
+      { role: 'user', content: [{ type: 'text', text: `${padding} END_MARKER` }] },
+    ],
+  }));
+  assert.deepEqual(chunks.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  const [compactionTurn] = calls(h);
+  const sent = compactionTurn.params.prompt[0].text;
+  assert.ok(sent.length > 150_000);
+  assert.match(sent, /Preserve every detail\./);
+  assert.match(sent, /START_MARKER/);
+  assert.match(sent, new RegExp(middleMarker));
+  assert.match(sent, /END_MARKER/);
+  assert.doesNotMatch(sent, /\[\.\.\. truncated \.\.\.\]/);
+  assert.doesNotMatch(sent, /BACKGROUND_NOTICE_MUST_BE_EXCLUDED/);
+  assert.equal(opened.at(-1).ephemeral, true);
+
+  const titleMiddle = 'TITLE_MIDDLE_DROP_OVER_120K';
+  const titleChunks = await Array.fromAsync(h.ctx.llm.stream({
+    ...selection,
+    sessionId,
+    purpose: 'session-title',
+    messages: [
+      { role: 'system', content: [{ type: 'text', text: 'Return a short title.' }] },
+      { role: 'user', source: { kind: 'tool-jobs', form: 'notice', summary: backgroundSummary },
+        content: [{ type: 'text', text: 'SKIP_BG_TITLE' }] },
+      { role: 'user', content: [{ type: 'text', text: `TITLE_START ${padding}` }] },
+      { role: 'user', content: [{ type: 'text', text: titleMiddle }] },
+      { role: 'user', content: [{ type: 'text', text: `${padding} Fix compaction handoff` }] },
+    ],
+  }));
+  assert.deepEqual(titleChunks.at(-1), { type: 'finish', reason: { kind: 'stop' } });
+  const titleSent = calls(h).at(-1).params.prompt[0].text;
+  assert.ok(titleSent.length <= 120_000, 'session-title must retain the 120k-char bound');
+  assert.match(titleSent, /Return a short title\./);
+  assert.match(titleSent, /TITLE_START/);
+  assert.match(titleSent, /\[\.\.\. truncated \.\.\.\]/);
+  assert.match(titleSent, /Fix compaction handoff/);
+  assert.doesNotMatch(titleSent, new RegExp(titleMiddle));
+  assert.doesNotMatch(titleSent, /SKIP_BG_TITLE/);
+});
+
+test('auxiliary compaction explicitly rejects payloads exceeding ACP frame budget before opening ACP', async t => {
+  const opened = [];
+  const h = await fixture(t, { opened });
+  const sessionId = await h.create();
+  const opensBefore = opened.length;
+  const oversized = 'x'.repeat(LOCAL_FRAME_BYTES - 512 * 1024 + 1024);
+  const chunks = await Array.fromAsync(h.ctx.llm.stream({
+    ...selection,
+    sessionId,
+    purpose: 'compaction',
+    messages: [{ role: 'user', content: [{ type: 'text', text: oversized }] }],
+  }));
+  const terminal = chunks.at(-1);
+  assert.equal(terminal?.type, 'finish');
+  assert.equal(terminal?.reason?.kind, 'error');
+  assert.equal(terminal?.reason?.failure?.code, 'AGY_PROMPT_TOO_LARGE');
+  assert.equal(opened.filter(o => o.ephemeral).length, 0, 'must reject oversized compaction before spawning ephemeral ACP');
+  assert.equal(calls(h).length, 0);
+});
+
+test('auxiliary compaction maps ACP open rejections through asLocalError and preserves abort cancellation', async t => {
+  const opened = [];
+  let failOpen = true;
+  const h = await fixture(t, {
+    opened,
+    beforeOpen(_signal, opts) {
+      if (opts.ephemeral && failOpen) throw new AgyAcpError(AgyAcpErrorCode.RPC_ERROR);
+    },
+    acpPrompt() { /* hold open until cancelled */ },
+  });
+  const sessionId = await h.create();
+  const failedChunks = await Array.fromAsync(h.ctx.llm.stream({
+    ...selection,
+    sessionId,
+    purpose: 'compaction',
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'Compact this' }] }],
+  }));
+  const failedTerminal = failedChunks.at(-1);
+  assert.equal(failedTerminal?.type, 'finish');
+  assert.equal(failedTerminal?.reason?.kind, 'error');
+  assert.equal(failedTerminal?.reason?.failure?.code, 'AGY_CONNECTION_FAILED');
+
+  failOpen = false;
+  const ac = new AbortController();
+  const pending = Array.fromAsync(h.ctx.llm.stream({
+    ...selection,
+    sessionId,
+    purpose: 'compaction',
+    signal: ac.signal,
+    messages: [{ role: 'user', content: [{ type: 'text', text: 'Cancel in flight' }] }],
+  }));
+  await delay(80);
+  ac.abort(new Error('user-cancelled-compaction'));
+  const abortedChunks = await pending;
+  const abortedTerminal = abortedChunks.at(-1);
+  assert.equal(abortedTerminal?.type, 'finish');
+  assert.equal(abortedTerminal?.reason?.kind, 'aborted');
 });

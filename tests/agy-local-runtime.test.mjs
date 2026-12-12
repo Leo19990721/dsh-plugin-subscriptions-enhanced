@@ -7,7 +7,7 @@ import { lstat, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, symlink
 import os, { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { agyProxyEnv, windowsProxy } from '../src/agy-local-proxy.js';
-import { backgroundSummary, carriedLocalSubmissions, HANDOFF_TEXT_BYTES, localHistory, localPrompt, prepareLocalHistory } from '../src/agy-local-context.js';
+import { auxiliaryPrompt, backgroundSummary, carriedLocalSubmissions, HANDOFF_TEXT_BYTES, LOCAL_FRAME_BYTES, LOCAL_PROMPT_BYTES, localHistory, localPrompt, prepareLocalHistory } from '../src/agy-local-context.js';
 import { agentsSkillsPath, agyBrainMediaAccess, agySkillMirrorAccess, AGY_RULE_CHUNK_BYTES, inventoryAgyWorkspace, isAgyReadOnlyRefPath, matchesAgyReadOnlyRef,
   removeAgySessionCaches, splitAgyRules, syncAgyRules, syncAgySkills, withinAgyWritableRoots } from '../src/agy-local-storage.js';
 import { agyProgress } from '../src/agy-local-progress.js';
@@ -1010,13 +1010,22 @@ test('non-catalog sessions generate scoped PreToolUse denials and DSH tool guida
   assert.doesNotMatch(geminiMd2, /mcp_dsh0123456789abcdef01234567_subagent/);
   await s2.close();
 
-  // Ephemeral auxiliary session stays statically full-blocked and never injects DSH_AGY_SUBAGENT_* env
+  // Ephemeral auxiliary session stays statically full-blocked, avoids Windows reserved path names, and never injects DSH_AGY_SUBAGENT_* env
+  const windowsReserved = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/iu;
   const aux1 = await runtime.open(signal, { ephemeral: true });
   const aux2 = await runtime.open(signal, { ephemeral: true });
   const homeAux1 = spawns[3].env.HOME;
   const homeAux2 = spawns[4].env.HOME;
   assert.notEqual(homeAux1, homeAux2);
   assert.notEqual(homeAux1, spawns[0].env.HOME);
+  for (const launch of [spawns[3], spawns[4]]) {
+    for (const candidate of [launch.cwd, launch.env.HOME, launch.env.USERPROFILE, launch.env.LOCALAPPDATA, launch.env.APPDATA, launch.env.TEMP, launch.env.TMP]) {
+      assert.ok(candidate, 'ephemeral launch path must be defined');
+      for (const segment of candidate.split(/[\\/]/u).filter(Boolean)) {
+        assert.equal(windowsReserved.test(segment), false, `ephemeral path must not contain Windows reserved segment: ${candidate}`);
+      }
+    }
+  }
   const auxHooks = JSON.parse(await readFile(join(homeAux1, '.gemini', 'config', 'hooks.json'), 'utf8'));
   assert.equal(auxHooks['dsh-native-subagents-only'].PreToolUse.length, 1);
   const auxMatcher = new RegExp(auxHooks['dsh-native-subagents-only'].PreToolUse[0].matcher);
@@ -2041,4 +2050,56 @@ test('localPrompt appends standard Image reference JSON for attachments carrying
   assert.deepEqual(JSON.parse(blocks[1].text.slice('Image reference (for image_generate.referenceImages): '.length)), {
     attachmentId: 'att-img-1', mediaType: 'image/png', bytes: 3_000_000, width: 4000, height: 3000, name: 'diagram.png',
   });
+});
+
+test('auxiliaryPrompt preserves full compaction input within ACP prompt budget, bounds session-title at 120k chars, and rejects oversize or empty input', () => {
+  assert.equal(LOCAL_PROMPT_BYTES, LOCAL_FRAME_BYTES - 512 * 1024);
+  const middle = 'MIDDLE_UNSUMMARIZED_FACT_42';
+  const longMessages = [
+    { role: 'user', content: [{ type: 'text', text: `HEAD ${'a'.repeat(80_000)}` }] },
+    { role: 'user', source: { kind: 'tool-jobs', form: 'notice', summary: backgroundSummary },
+      content: [{ type: 'text', text: 'MUST_EXCLUDE_BACKGROUND_NOTICE' }] },
+    { role: 'assistant', content: middle },
+    { role: 'user', content: [{ type: 'text', text: `${'b'.repeat(80_000)} TAIL` }] },
+  ];
+  const blocks = auxiliaryPrompt({
+    purpose: 'compaction',
+    system: [{ text: 'Summarize accurately.' }],
+    messages: longMessages,
+  });
+  assert.equal(blocks.length, 1);
+  assert.equal(blocks[0].type, 'text');
+  assert.ok(blocks[0].text.length > 160_000);
+  assert.match(blocks[0].text, /System instructions:\nSummarize accurately\./);
+  assert.match(blocks[0].text, /HEAD/);
+  assert.match(blocks[0].text, new RegExp(middle));
+  assert.match(blocks[0].text, /TAIL/);
+  assert.doesNotMatch(blocks[0].text, /\[\.\.\. truncated \.\.\.\]/);
+  assert.doesNotMatch(blocks[0].text, /MUST_EXCLUDE_BACKGROUND_NOTICE/);
+
+  // session-title retains the 120,000-char bound while keeping head, tail, and background filtering
+  const titleBlocks = auxiliaryPrompt({
+    purpose: 'session-title',
+    system: [{ text: 'Return a short title.' }],
+    messages: longMessages,
+  });
+  assert.equal(titleBlocks.length, 1);
+  assert.ok(titleBlocks[0].text.length <= 120_000);
+  assert.match(titleBlocks[0].text, /System instructions:\nReturn a short title\./);
+  assert.match(titleBlocks[0].text, /HEAD/);
+  assert.match(titleBlocks[0].text, /\[\.\.\. truncated \.\.\.\]/);
+  assert.match(titleBlocks[0].text, /TAIL/);
+  assert.doesNotMatch(titleBlocks[0].text, new RegExp(middle));
+  assert.doesNotMatch(titleBlocks[0].text, /MUST_EXCLUDE_BACKGROUND_NOTICE/);
+
+  // Raw UTF-8 under LOCAL_PROMPT_BYTES but JSON escaping pushes wire payload over budget
+  const escapeHeavy = '"'.repeat(Math.floor(LOCAL_PROMPT_BYTES / 2) + 100);
+  assert.ok(Buffer.byteLength(escapeHeavy, 'utf8') < LOCAL_PROMPT_BYTES);
+  assert.throws(() => auxiliaryPrompt({ purpose: 'compaction', messages: [{ role: 'user', content: [{ type: 'text', text: escapeHeavy }] }] }),
+    { code: 'prompt-too-large' });
+
+  // Empty or background-only input rejects cleanly
+  assert.throws(() => auxiliaryPrompt({ purpose: 'compaction', messages: [
+    { role: 'user', source: { kind: 'tool-jobs', form: 'notice', summary: backgroundSummary }, content: [{ type: 'text', text: 'skip' }] },
+  ] }), { code: 'empty-prompt' });
 });

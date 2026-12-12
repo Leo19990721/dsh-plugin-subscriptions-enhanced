@@ -1,5 +1,12 @@
 # Subscriptions Enhanced
 
+## 0.4.37
+
+- 修复 Antigravity 源端预压交接在 Windows 上被 ACP 拒绝的问题：
+  - 将 `ephemeral` 辅助会话（用于 `/compact` 摘要压缩及 `session-title`）的隔离目录从命中 Windows 保留设备名的 `aux/<uuid>` 调整为 `ephemeral/<uuid>`，消除官方 `agy` 启动语言服务器时的 `-32603` 拒绝。
+  - 取消辅助压缩提示词在 120,000 字符处掐掉中间内容的静默截断逻辑，改为复用现有 ACP 单帧传输预算（`LOCAL_PROMPT_BYTES = 16 MiB - 512 KiB`）完整保留待压缩文本；超出预算时在打开 ACP 前显式返回 `AGY_PROMPT_TOO_LARGE`，由 DSH 转交目标端处理，避免将未总结的历史当作已压缩落盘。
+  - 统一辅助流在建连、选模和回合收尾阶段的 `asLocalError` 映射，并拒绝无正文或被对端中断的残缺结果，保留背景消息排除、只读沙箱隔离、权限控制和中止取消语义。
+
 ## 0.4.36
 
 - 缩短 CLI 版本号缓存周期并联动目录刷新：
