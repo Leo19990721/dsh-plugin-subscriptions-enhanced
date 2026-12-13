@@ -68,12 +68,15 @@ async function fixture(t, options) {
 }
 
 test('built Google schema preserves the non-MCP defaults', () => {
-  const { executable, proxy, dataDir, agentsFile, mcp } = Config({}).google;
-  assert.deepEqual({ executable, proxy, dataDir, agentsFile, mcp }, {
-    executable: undefined, proxy: 'auto', dataDir: undefined, agentsFile: undefined, mcp: ['*'],
+  const { executable, proxy, dataDir, agentsFile, defaultEfforts, mcp } = Config({}).google;
+  assert.deepEqual({ executable, proxy, dataDir, agentsFile, defaultEfforts, mcp }, {
+    executable: undefined, proxy: 'auto', dataDir: undefined, agentsFile: undefined,
+    defaultEfforts: { 'gemini-4-neon': 'xhigh' }, mcp: ['*'],
   });
   assert.equal(Config({ google: { agentsFile: '', proxy: '' } }).google.agentsFile, '');
   assert.equal(Config({ google: { agentsFile: '', proxy: '' } }).google.proxy, '');
+  assert.deepEqual(Config({ google: { defaultEfforts: {} } }).google.defaultEfforts, {});
+  assert.deepEqual(Config({ google: { defaultEfforts: { 'gemini-4-neon': 'medium' } } }).google.defaultEfforts, { 'gemini-4-neon': 'medium' });
 });
 
 for (const [label, rawConfig, expected] of [
@@ -1135,6 +1138,49 @@ test('native model catalog advertises exact ACP efforts; a stored xhigh downgrad
   const wire = h.acpCalls.filter(row => row.params?.sessionId === calls(h)[0].params.sessionId);
   assert.deepEqual(wire.filter(row => row.method === 'session/set_config_option').map(row => row.params.value), ['xhigh', flash.model, 'high']);
   assert.equal(calls(h).length, 2);
+});
+
+test('configured Google defaultEfforts makes gemini-4-neon default to xhigh without overriding explicit choices or unsupported levels', async t => {
+  const neon = { provider: 'antigravity', model: 'gemini-4-neon' };
+  const flash = { provider: 'antigravity', model: 'gemini-3.8-flash' };
+  const effortRows = (...values) => values.map(value => ({ value, name: value }));
+  const h = await fixture(t, {
+    rawConfig: { google: { mcp: [], defaultEfforts: { 'gemini-4-neon': 'xhigh', 'gemini-3.8-flash': 'xhigh' } } },
+    acpConfig: [
+      { type: 'select', id: 'model', category: 'model', name: 'Model', currentValue: neon.model,
+        options: [{ value: neon.model, name: 'Neon' }, { value: flash.model, name: 'Flash' }] },
+      { type: 'select', id: 'effort', category: 'thought_level', name: 'Thinking', currentValue: 'high',
+        options: effortRows('low', 'medium', 'high', 'xhigh') },
+    ],
+    apis: { onConfig(config, changed) {
+      if (changed.category !== 'model') return;
+      config[1].currentValue = 'medium';
+      config[1].options = changed.currentValue === flash.model ? effortRows('low', 'medium', 'high') : effortRows('low', 'medium', 'high', 'xhigh');
+    } },
+  });
+  const id = await h.create();
+  const catalog = ok(await h.modelCatalog()).groups.find(row => row.id === 'antigravity').models;
+  assert.equal(catalog.find(row => row.id === neon.model).reasoning.defaultEffort, 'xhigh');
+  assert.equal(catalog.find(row => row.id === flash.model).reasoning.defaultEffort, 'medium');
+  ok(await h.select(id, neon));
+  ok(await h.prompt(id, 'omitted reasoning effort uses configured default'));
+  await h.idle(id);
+  assert.deepEqual(end(h, id), { kind: 'completed' });
+  ok(await h.select(id, { ...neon, reasoningEffort: 'low' }));
+  ok(await h.prompt(id, 'explicit reasoning effort wins'));
+  await h.idle(id);
+  assert.deepEqual(end(h, id), { kind: 'completed' });
+  ok(await h.select(id, flash));
+  ok(await h.prompt(id, 'unsupported configured effort on flash is ignored'));
+  await h.idle(id);
+  assert.deepEqual(end(h, id), { kind: 'completed' });
+  ok(await h.select(id, neon));
+  ok(await h.prompt(id, 'switching back to neon restores xhigh default'));
+  await h.idle(id);
+  assert.deepEqual(end(h, id), { kind: 'completed' });
+  const wire = h.acpCalls.filter(row => row.params?.sessionId === calls(h)[0].params.sessionId);
+  assert.deepEqual(wire.filter(row => row.method === 'session/set_config_option').map(row => row.params.value), ['xhigh', 'low', flash.model, neon.model, 'xhigh']);
+  assert.equal(calls(h).length, 4);
 });
 
 const opus = { provider: 'antigravity', model: 'claude-opus-5-5' };
