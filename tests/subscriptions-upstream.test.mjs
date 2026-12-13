@@ -4,7 +4,7 @@ import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import { createServer } from 'node:http';
 import { listenLocalHttp } from '../lib/agy-local-http.js';
-import { zstdDecompressSync } from 'node:zlib';
+import { deflateSync, zstdDecompressSync } from 'node:zlib';
 import { fetch as fetchHttp } from 'undici';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -334,7 +334,7 @@ test('built codex adapter downscales oversized outbound images and triggers IMAG
     });
     while (plugin.inertia) await plugin.inertia;
 
-    // 1) Oversized edge triggers readImageRequest with maxEdge=2000, maxBytes=3750000
+    // 1) Oversized edge triggers readImageRequest with maxEdge=2000 and both legacy & DSH 0.3.0 byte limit fields
     const refLarge = { attachmentId: 'large-1', mediaType: 'image/png', width: 4000, height: 2000, bytes: 1_000_000 };
     for await (const _chunk of ctx.llm.stream({
       provider, model, system: 'sys',
@@ -343,8 +343,24 @@ test('built codex adapter downscales oversized outbound images and triggers IMAG
     assert.equal(resizeTargets.length, 1);
     assert.equal(resizeTargets[0].target.width, 2000);
     assert.equal(resizeTargets[0].target.height, 1000);
+    assert.equal(resizeTargets[0].target.maxPixels, 2_000_000);
     assert.equal(resizeTargets[0].target.maxBytes, 3_750_000);
+    assert.equal(resizeTargets[0].target.maxImageBytes, 3_750_000);
+    assert.equal(resizeTargets[0].target.imageTargetBytes, 3_750_000);
     assert.equal(fetchCalls, 1);
+
+    // 1b) Within-edge image exceeding byte limit also triggers readImageRequest without enlarging
+    const refHeavy = { attachmentId: 'heavy-1', mediaType: 'image/png', width: 1920, height: 1080, bytes: 4_500_000 };
+    for await (const _chunk of ctx.llm.stream({
+      provider, model, system: 'sys',
+      messages: [{ role: 'user', content: [{ type: 'image', attachment: refHeavy }] }],
+    })) {}
+    assert.equal(resizeTargets.length, 2);
+    assert.deepEqual(resizeTargets[1].target, {
+      width: 1920, height: 1080, maxPixels: 1920 * 1080,
+      maxBytes: 3_750_000, maxImageBytes: 3_750_000, imageTargetBytes: 3_750_000,
+    });
+    assert.equal(fetchCalls, 2);
 
     // 2) Inline base64 exceeding 20 MiB budget fails with IMAGE_OFFLOAD_REQUIRED before HTTP fetch
     const refHuge = { attachmentId: 'huge', mediaType: 'image/png', width: 4000, height: 2000, bytes: 16 * 1024 * 1024 };
@@ -358,7 +374,118 @@ test('built codex adapter downscales oversized outbound images and triggers IMAG
     assert.equal(finish?.reason?.kind, 'error');
     assert.equal(finish?.reason?.failure?.code, 'IMAGE_OFFLOAD_REQUIRED');
     assert.equal(finish?.reason?.failure?.offloadImages, 1);
-    assert.equal(fetchCalls, 1, 'must fail before network request');
+    assert.equal(fetchCalls, 2, 'must fail before network request');
+  } finally {
+    await plugin?.dispose();
+    await base?.dispose();
+    if (previousHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
+test('outbound image resolution downscales 2560x1600 PNG through the real installed DSH LocalAttachmentStore', async t => {
+  const { default: LocalAttachmentStore } = await import('@deepseek-ai/dsh-attachment-local');
+  const home = await mkdtemp(join(tmpdir(), 'dsh-subs-real-img-'));
+  const previousHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  const ctx = new Context();
+  let base, plugin;
+  try {
+    const provider = 'codex', model = 'gpt-6.2-sol', account = 'workspace-real-img';
+    const auth = join(home, 'plugins', 'subscriptions', 'auth.json');
+    await mkdir(dirname(auth), { recursive: true });
+    await writeFile(auth, JSON.stringify({ codex: { default: account, accounts: {
+      [account]: { accountId: account, accessToken: 'fixture-token', refreshToken: 'fixture-refresh', expiresAt: Date.now() + 3_600_000, planType: 'plus' },
+    } } }));
+
+    let sentImageUrl = '';
+    t.mock.method(globalThis, 'fetch', async (_input, init) => {
+      const raw = init.headers?.['content-encoding'] === 'zstd' ? zstdDecompressSync(Buffer.from(init.body)) : Buffer.from(init.body);
+      const body = JSON.parse(raw.toString('utf8'));
+      const content = body.input?.flatMap(item => Array.isArray(item.content) ? item.content : []) ?? [];
+      sentImageUrl = content.find(part => part.type === 'input_image')?.image_url ?? '';
+      const events = [
+        { type: 'response.output_text.delta', item_id: 'm1', delta: 'ok' },
+        { type: 'response.completed' },
+      ];
+      return new Response(events.map(event => `data: ${JSON.stringify(event)}\n\n`).join(''), {
+        headers: { 'content-type': 'text/event-stream' },
+      });
+    });
+
+    base = ctx.plugin({ apply(scope) {
+      new LlmRuntime(scope);
+      scope.plugin(LocalAttachmentStore, { dshHome: home });
+      scope.provide('tools', { register: () => () => {} });
+      Object.assign(new Service(scope, 'connection', true), { fetch: { register: () => () => {} } });
+    } });
+    while (base.inertia) await base.inertia;
+    const store = ctx.get('attachments');
+    assert.ok(store, 'LocalAttachmentStore must be mounted on ctx.attachments');
+    assert.ok(store.root.startsWith(home), `store.root must stay inside temp home, got ${store.root}`);
+    const subscriptions = await import('../lib/index.js');
+    plugin = ctx.plugin(subscriptions, {
+      providers: [provider], models: { codex: [{ id: model, inputModalities: ['text', 'image'] }] },
+      codexClientVersion: '0.153.4', pool: { enabled: false },
+    });
+    while (plugin.inertia) await plugin.inertia;
+
+    // Build a valid 2560x1600 RGB PNG without external deps
+    const crcTable = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+      crcTable[i] = c >>> 0;
+    }
+    const chunk = (type, data) => {
+      const typeBuf = Buffer.from(type, 'ascii');
+      const len = Buffer.alloc(4);
+      len.writeUInt32BE(data.length, 0);
+      let crc = 0xffffffff;
+      for (const buf of [typeBuf, data]) for (const byte of buf) crc = crcTable[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+      const crcBuf = Buffer.alloc(4);
+      crcBuf.writeUInt32BE((crc ^ 0xffffffff) >>> 0, 0);
+      return Buffer.concat([len, typeBuf, data, crcBuf]);
+    };
+    const ihdr = Buffer.alloc(13);
+    ihdr.writeUInt32BE(2560, 0); ihdr.writeUInt32BE(1600, 4); ihdr[8] = 8; ihdr[9] = 2;
+    const row = Buffer.alloc(1 + 2560 * 3);
+    const png = Buffer.concat([
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+      chunk('IHDR', ihdr),
+      chunk('IDAT', deflateSync(Buffer.concat(Array.from({ length: 1600 }, () => row)), { level: 1 })),
+      chunk('IEND', Buffer.alloc(0)),
+    ]);
+
+    const ref = await store.saveImage({ data: new Uint8Array(png), mediaType: 'image/png', name: 'screen.png' });
+    const chunks = [];
+    for await (const chunk of ctx.llm.stream({
+      provider, model, system: 'sys',
+      messages: [{ role: 'user', content: [{ type: 'image', attachment: ref }] }],
+    })) chunks.push(chunk);
+    const finish = chunks.at(-1);
+    assert.equal(finish?.reason?.kind, 'stop', `expected clean stream stop, got ${JSON.stringify(finish)}`);
+    assert.match(sentImageUrl, /^data:image\/(?:jpeg|webp);base64,/u, `expected downscaled JPEG/WebP from LocalAttachmentStore, got prefix: ${sentImageUrl.slice(0, 40)}`);
+    const decoded = Buffer.from(sentImageUrl.slice(sentImageUrl.indexOf(',') + 1), 'base64');
+    let outDims;
+    if (decoded[0] === 0xff && decoded[1] === 0xd8) {
+      for (let i = 2; i + 9 < decoded.length;) {
+        if (decoded[i] !== 0xff) { i++; continue; }
+        const m = decoded[i + 1];
+        if (m === 0xc0 || m === 0xc2) { outDims = { width: decoded.readUInt16BE(i + 7), height: decoded.readUInt16BE(i + 5) }; break; }
+        if (m === 0xd9 || m === 0xda) break;
+        const len = decoded.readUInt16BE(i + 2);
+        if (len < 2) break;
+        i += 2 + len;
+      }
+    } else if (decoded.subarray(8, 12).toString('ascii') === 'WEBP') {
+      const f = decoded.subarray(12, 16).toString('ascii');
+      if (f === 'VP8X') outDims = { width: 1 + (decoded[24] | (decoded[25] << 8) | (decoded[26] << 16)), height: 1 + (decoded[27] | (decoded[28] << 8) | (decoded[29] << 16)) };
+      else if (f === 'VP8 ') outDims = { width: decoded.readUInt16LE(26) & 0x3fff, height: decoded.readUInt16LE(28) & 0x3fff };
+      else if (f === 'VP8L') { const bits = decoded.readUInt32LE(21); outDims = { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 }; }
+    }
+    assert.deepEqual(outDims, { width: 2000, height: 1250 });
   } finally {
     await plugin?.dispose();
     await base?.dispose();

@@ -1,5 +1,11 @@
 # Subscriptions Enhanced
 
+## 0.4.42
+
+- 适配 DSH 0.3.0-rc.1 附件缩放目标字段（`maxImageBytes`、`imageTargetBytes`），同时保留旧版字段（`maxPixels`、`maxBytes`）兼容。修复 Google Antigravity 会话发送长边超过 2048px 的全屏截图时报错 `AGY_ATTACHMENT_UNAVAILABLE` 的问题。
+- 为 Antigravity 用户图片读取补齐 `readImageRequest` 能力探测、尺寸校验、诊断日志以及失败或空结果回退原图 `readImage`；单图或总图超出 ACP 帧字节预算时准确提示 `AGY_PROMPT_TOO_LARGE`，不再误报附件不可读。
+- 同步修复 Antigravity MCP 工具返回图片及 Codex、Claude、Grok、GitHub Copilot 出站图片在 DSH 0.3.0-rc.1 下因缺少新版字节上限字段而导致缩放失效的问题；未超边但超过字节上限的大图也会按预算压缩。
+
 ## 0.4.41
 
 - 自动显示新模型时，取消某一项只隐藏该项，不会悄悄改成固定名单。显式手选和空名单继续保留；切回自动时先保留当前选择。

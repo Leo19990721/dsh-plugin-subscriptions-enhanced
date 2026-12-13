@@ -101,22 +101,69 @@ const MCP_IMAGE_MAX_EDGE = 2048;
 const MCP_IMAGE_MAX_BYTES = 2_500_000;
 const MCP_TOTAL_IMAGE_BYTES = 8_000_000;
 const validImageDim = value => Number.isFinite(value) && value > 0;
+const KNOWN_MCP_IMAGE_ERROR_CODES = new Set([
+  'INVALID_ATTACHMENT_REF',
+  'ATTACHMENT_NOT_FOUND',
+  'ATTACHMENT_READ_FAILED',
+  'ATTACHMENT_WRITE_FAILED',
+  'ATTACHMENT_FILES_UNSUPPORTED',
+  'IMAGE_REQUEST_TOO_LARGE',
+  'IMAGE_TOO_LARGE',
+  'IMAGES_TOO_LARGE',
+  'TOO_MANY_IMAGES',
+  'UNSUPPORTED_IMAGE_TYPE',
+  'ENOENT',
+  'EACCES',
+  'EPERM',
+  'EISDIR',
+]);
+const safeMcpImageErrorCode = error => (
+  typeof error?.code === 'string' && KNOWN_MCP_IMAGE_ERROR_CODES.has(error.code) ? error.code : 'unknown'
+);
 
-async function readMcpImage(attachments, ref, signal, targetBytes, maxFallbackBytes) {
+async function readMcpImage(attachments, ref, signal, targetBytes, maxFallbackBytes, logger) {
   const hasDims = validImageDim(ref?.width) && validImageDim(ref?.height);
   const longEdge = hasDims ? Math.max(ref.width, ref.height) : 0;
-  const scale = longEdge > MCP_IMAGE_MAX_EDGE ? MCP_IMAGE_MAX_EDGE / longEdge : 1;
+  const needsResize = longEdge > MCP_IMAGE_MAX_EDGE;
   const knownBytes = Number.isFinite(ref?.bytes) && ref.bytes > 0 ? ref.bytes : 0;
-  if (typeof attachments.readImageRequest === 'function' && (scale < 1 || knownBytes > targetBytes)) {
-    const width = hasDims ? Math.max(1, Math.floor(ref.width * scale)) : MCP_IMAGE_MAX_EDGE;
-    const height = hasDims ? Math.max(1, Math.floor(ref.height * scale)) : MCP_IMAGE_MAX_EDGE;
+  const byteLimit = Math.max(1, Math.floor(targetBytes));
+  if (typeof attachments.readImageRequest === 'function' && (needsResize || knownBytes > byteLimit)) {
+    let width, height;
+    if (!hasDims) {
+      width = MCP_IMAGE_MAX_EDGE;
+      height = MCP_IMAGE_MAX_EDGE;
+    } else if (needsResize) {
+      const short = edge => Math.max(1, Math.round((edge / longEdge) * MCP_IMAGE_MAX_EDGE));
+      width = ref.width >= ref.height ? MCP_IMAGE_MAX_EDGE : short(ref.width);
+      height = ref.width >= ref.height ? short(ref.height) : MCP_IMAGE_MAX_EDGE;
+    } else {
+      width = Math.max(1, Math.floor(ref.width));
+      height = Math.max(1, Math.floor(ref.height));
+    }
     try {
-      const derived = await attachments.readImageRequest(ref, { width, height, maxPixels: width * height, maxBytes: targetBytes }, signal);
+      const derived = await attachments.readImageRequest(ref, {
+        width,
+        height,
+        maxPixels: width * height,
+        maxBytes: byteLimit,
+        maxImageBytes: byteLimit,
+        imageTargetBytes: byteLimit,
+      }, signal);
       if (derived?.data?.byteLength && derived.data.byteLength <= maxFallbackBytes) {
         return { data: derived.data, mimeType: derived.mediaType ?? derived.ref?.mediaType ?? derived.attachment?.mediaType ?? ref?.mediaType };
       }
+      logger?.warn?.('Antigravity MCP image projection returned empty or oversized data; falling back to stored image.', {
+        stage: 'mcp-image-projection',
+        reason: derived?.data?.byteLength ? 'oversized' : 'empty',
+        bytes: Number.isFinite(derived?.data?.byteLength) ? derived.data.byteLength : 0,
+        maxFallbackBytes,
+      });
     } catch (error) {
       if (signal?.aborted) throw error;
+      logger?.warn?.('Antigravity MCP image projection failed; falling back to stored image.', {
+        stage: 'mcp-image-projection',
+        code: safeMcpImageErrorCode(error),
+      });
     }
   }
   const image = await attachments.readImage(ref, signal);
@@ -141,7 +188,7 @@ export async function mcpToolResult(ctx, name, result, signal) {
       }
       try {
         const targetBytes = Math.min(perImageTarget, remainingImageBytes);
-        const image = await readMcpImage(ctx.get('attachments'), block.attachment, signal, targetBytes, remainingImageBytes);
+        const image = await readMcpImage(ctx.get('attachments'), block.attachment, signal, targetBytes, remainingImageBytes, ctx?.logger);
         remainingImageBytes -= image.data.byteLength;
         content.push({ type: 'image', mimeType: image.mimeType, data: Buffer.from(image.data).toString('base64') });
       } catch (error) {

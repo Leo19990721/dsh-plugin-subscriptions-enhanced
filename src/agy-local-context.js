@@ -503,12 +503,87 @@ export function localSubmissionContent({ source, content }) {
   return label && content.length ? [{ type: 'text', text: `[DSH: ${label}]` }, ...content] : content;
 }
 
+const LOCAL_IMAGE_MAX_EDGE = 2048;
+const LOCAL_IMAGE_MAX_BYTES = 2_500_000;
+const LOCAL_TOTAL_IMAGE_BYTES = 8_000_000;
+const validImageDim = value => Number.isFinite(value) && value > 0;
+const KNOWN_ATTACHMENT_ERROR_CODES = new Set([
+  'INVALID_ATTACHMENT_REF',
+  'ATTACHMENT_NOT_FOUND',
+  'ATTACHMENT_READ_FAILED',
+  'ATTACHMENT_WRITE_FAILED',
+  'ATTACHMENT_FILES_UNSUPPORTED',
+  'IMAGE_REQUEST_TOO_LARGE',
+  'IMAGE_TOO_LARGE',
+  'IMAGES_TOO_LARGE',
+  'TOO_MANY_IMAGES',
+  'UNSUPPORTED_IMAGE_TYPE',
+  'ENOENT',
+  'EACCES',
+  'EPERM',
+  'EISDIR',
+]);
+const safeAttachmentErrorCode = error => (
+  typeof error?.code === 'string' && KNOWN_ATTACHMENT_ERROR_CODES.has(error.code) ? error.code : 'unknown'
+);
+
+async function readLocalImage(attachments, ref, signal, targetBytes, maxFallbackBytes, logger) {
+  const hasDims = validImageDim(ref?.width) && validImageDim(ref?.height);
+  const longEdge = hasDims ? Math.max(ref.width, ref.height) : 0;
+  const needsResize = longEdge > LOCAL_IMAGE_MAX_EDGE;
+  const knownBytes = Number.isFinite(ref?.bytes) && ref.bytes > 0 ? ref.bytes : 0;
+  const byteLimit = Math.max(1, Math.floor(targetBytes));
+  if (typeof attachments.readImageRequest === 'function' && (needsResize || knownBytes > byteLimit)) {
+    let width, height;
+    if (!hasDims) {
+      width = LOCAL_IMAGE_MAX_EDGE;
+      height = LOCAL_IMAGE_MAX_EDGE;
+    } else if (needsResize) {
+      const short = edge => Math.max(1, Math.round((edge / longEdge) * LOCAL_IMAGE_MAX_EDGE));
+      width = ref.width >= ref.height ? LOCAL_IMAGE_MAX_EDGE : short(ref.width);
+      height = ref.width >= ref.height ? short(ref.height) : LOCAL_IMAGE_MAX_EDGE;
+    } else {
+      width = Math.max(1, Math.floor(ref.width));
+      height = Math.max(1, Math.floor(ref.height));
+    }
+    try {
+      const derived = await attachments.readImageRequest(ref, {
+        width,
+        height,
+        maxPixels: width * height,
+        maxBytes: byteLimit,
+        maxImageBytes: byteLimit,
+        imageTargetBytes: byteLimit,
+      }, signal);
+      if (derived?.data?.byteLength && derived.data.byteLength <= maxFallbackBytes) return derived;
+      logger?.warn?.('Antigravity image projection returned empty or oversized data; falling back to stored image.', {
+        stage: 'image-projection',
+        reason: derived?.data?.byteLength ? 'oversized' : 'empty',
+        bytes: Number.isFinite(derived?.data?.byteLength) ? derived.data.byteLength : 0,
+        maxFallbackBytes,
+      });
+    } catch (error) {
+      signal?.throwIfAborted();
+      logger?.warn?.('Antigravity image projection failed; falling back to stored image.', {
+        stage: 'image-projection',
+        code: safeAttachmentErrorCode(error),
+      });
+    }
+  }
+  if (typeof attachments.readImage !== 'function') throw failure('attachment-unavailable');
+  const stored = await attachments.readImage(ref, signal);
+  if (!stored?.data?.byteLength) throw failure('attachment-unavailable');
+  if (stored.data.byteLength > maxFallbackBytes) throw failure('prompt-too-large');
+  return stored;
+}
+
 /** Use the durable, verified DSH attachment references, not supplied paths or bytes from the browser. */
-export async function localPrompt(content, attachments, signal, { onReadOnlyRef } = {}) {
+export async function localPrompt(content, attachments, signal, { onReadOnlyRef, logger } = {}) {
   const blocks = [];
   const readOnlyRefs = [];
   const imageCount = content.filter(block => block.type === 'image').length;
-  const target = Math.min(2_500_000, Math.floor(8_000_000 / Math.max(1, imageCount)));
+  const perImageTarget = Math.max(1, Math.min(LOCAL_IMAGE_MAX_BYTES, Math.floor(LOCAL_TOTAL_IMAGE_BYTES / Math.max(1, imageCount))));
+  let remainingImageBytes = LOCAL_TOTAL_IMAGE_BYTES;
   for (const block of content) {
     signal.throwIfAborted();
     if (block.type === 'text') {
@@ -519,12 +594,10 @@ export async function localPrompt(content, attachments, signal, { onReadOnlyRef 
     if (!ref || !attachments) throw failure('attachment-unavailable');
     try {
       if (block.type === 'image') {
-        const scale = Math.min(1, 2048 / Math.max(ref.width, ref.height));
-        const stored = ref.bytes > target || scale < 1
-          ? await attachments.readImageRequest(ref, { width: Math.max(1, Math.floor(ref.width * scale)),
-            height: Math.max(1, Math.floor(ref.height * scale)), maxBytes: target }, signal)
-          : await attachments.readImage(ref, signal);
-        if (!stored.data?.byteLength) throw failure('attachment-unavailable');
+        if (remainingImageBytes <= 0) throw failure('prompt-too-large');
+        const target = Math.max(1, Math.min(perImageTarget, remainingImageBytes));
+        const stored = await readLocalImage(attachments, ref, signal, target, remainingImageBytes, logger);
+        remainingImageBytes -= stored.data.byteLength;
         const meta = stored.attachment ?? stored.ref ?? ref;
         const mimeType = stored.mediaType ?? meta.mediaType ?? ref.mediaType;
         blocks.push({ type: 'image', data: Buffer.from(stored.data).toString('base64'), mimeType });
@@ -548,8 +621,16 @@ export async function localPrompt(content, attachments, signal, { onReadOnlyRef 
         blocks.push({ type: 'resource_link', name: ref.name, uri: pathToFileURL(file.path).href });
         blocks.push({ type: 'text', text: `User attachment ${JSON.stringify(ref.name)} is stored at ${JSON.stringify(file.path)}. Read that exact file when its contents are needed; it is read-only.` });
       } else throw failure('attachment-unavailable');
-    } catch {
+    } catch (error) {
       signal.throwIfAborted();
+      if (error?.code === 'prompt-too-large') throw error;
+      if (error?.code !== 'attachment-unavailable') {
+        logger?.warn?.('Antigravity could not read attachment.', {
+          stage: 'attachment-read',
+          kind: block.type === 'image' || block.type === 'file' ? block.type : 'unknown',
+          code: safeAttachmentErrorCode(error),
+        });
+      }
       throw failure('attachment-unavailable');
     }
   }

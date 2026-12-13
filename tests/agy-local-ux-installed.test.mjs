@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { readFile, lstat, stat, writeFile } from 'node:fs/promises';
+import { readFile, lstat, mkdtemp, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { deflateSync } from 'node:zlib';
 import { createRequire, registerHooks } from 'node:module';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -14,6 +16,7 @@ import { setSandboxMode } from '@deepseek-ai/dsh-sandbox-policy';
 import { setApprovalPolicy } from '@deepseek-ai/dsh-user-approval';
 import { apply as applyGoogle } from '../lib/agy-local-plugin.js';
 import { agyMcpDeclarations, agyMcpTerminalTools, agyMcpTools, captureAgyToolSet, mcpToolResult } from '../lib/agy-local-mcp.js';
+import { localPrompt } from '../lib/agy-local-context.js';
 import { mountLocalGoogle } from '../lib/agy-local-host.js';
 import { AGY_TOOL_CARD, AGY_TOOL_RECORD } from '../lib/agy-local-tool-data.js';
 import { agyToolDefinition } from '../src/agy-tool-cards-client.js';
@@ -372,6 +375,8 @@ test('MCP conversion preserves ordered text, raster bytes, and reviewed structur
   assert.equal(scaledCalls[0].target.width, 2048);
   assert.equal(scaledCalls[0].target.height, 1024);
   assert.equal(scaledCalls[0].target.maxBytes, 2_500_000);
+  assert.equal(scaledCalls[0].target.maxImageBytes, 2_500_000);
+  assert.equal(scaledCalls[0].target.imageTargetBytes, 2_500_000);
   assert.deepEqual(scaled.content, [{ type: 'image', mimeType: 'image/webp', data: 'BAUG' }]);
   assert.deepEqual(scaled.structuredContent, { image: hugeRef });
 
@@ -413,6 +418,8 @@ test('MCP conversion preserves ordered text, raster bytes, and reviewed structur
     assert.equal(target.width, 2048);
     assert.equal(target.height, 2048);
     assert.equal(target.maxBytes, 1_600_000);
+    assert.equal(target.maxImageBytes, 1_600_000);
+    assert.equal(target.imageTargetBytes, 1_600_000);
   }
 
   const giantFallback = await mcpToolResult({
@@ -491,4 +498,124 @@ test('installed DSH ToolExecutionPipeline publishes todo and file events and kee
   assert.equal(h.acpCalls.filter(row => row.method === 'session/cancel').length, 0);
   assert.ok(events.every(e => !['tool/call', 'tool/result'].includes(e.type)));
   assert.ok(h.agent(id).session.deriveMessages().every(message => message.role !== 'tool'));
+});
+
+function makeSolidPng(width, height) {
+  const crcTable = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    crcTable[i] = c >>> 0;
+  }
+  const chunk = (type, data) => {
+    const typeBuf = Buffer.from(type, 'ascii');
+    const len = Buffer.alloc(4);
+    len.writeUInt32BE(data.length, 0);
+    let crc = 0xffffffff;
+    for (const buf of [typeBuf, data]) {
+      for (const byte of buf) crc = crcTable[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+    }
+    const crcBuf = Buffer.alloc(4);
+    crcBuf.writeUInt32BE((crc ^ 0xffffffff) >>> 0, 0);
+    return Buffer.concat([len, typeBuf, data, crcBuf]);
+  };
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; ihdr[9] = 2; // 8-bit RGB
+  const row = Buffer.alloc(1 + width * 3);
+  for (let x = 0; x < width; x++) { row[1 + x * 3] = 24; row[2 + x * 3] = 48; row[3 + x * 3] = 96; }
+  const raw = Buffer.concat(Array.from({ length: height }, () => row));
+  return Buffer.concat([
+    Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    chunk('IHDR', ihdr),
+    chunk('IDAT', deflateSync(raw, { level: 1 })),
+    chunk('IEND', Buffer.alloc(0)),
+  ]);
+}
+
+function parseRasterDims(buf) {
+  // JPEG SOF0/SOF2
+  if (buf.length > 4 && buf[0] === 0xff && buf[1] === 0xd8) {
+    let i = 2;
+    while (i + 9 < buf.length) {
+      if (buf[i] !== 0xff) { i++; continue; }
+      const marker = buf[i + 1];
+      if (marker === 0xc0 || marker === 0xc2) {
+        return { height: buf.readUInt16BE(i + 5), width: buf.readUInt16BE(i + 7) };
+      }
+      if (marker === 0xd9 || marker === 0xda) break;
+      const segLen = buf.readUInt16BE(i + 2);
+      if (segLen < 2) break;
+      i += 2 + segLen;
+    }
+  }
+  // WebP VP8 / VP8L / VP8X
+  if (buf.length > 30 && buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    const fourcc = buf.subarray(12, 16).toString('ascii');
+    if (fourcc === 'VP8X') return { width: 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16)), height: 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16)) };
+    if (fourcc === 'VP8 ') return { width: buf.readUInt16LE(26) & 0x3fff, height: buf.readUInt16LE(28) & 0x3fff };
+    if (fourcc === 'VP8L') { const bits = buf.readUInt32LE(21); return { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 }; }
+  }
+  // PNG IHDR
+  if (buf.length > 24 && buf[0] === 0x89 && buf.subarray(1, 4).toString('ascii') === 'PNG') {
+    return { width: buf.readUInt32BE(16), height: buf.readUInt32BE(20) };
+  }
+  throw new Error('Unsupported raster header');
+}
+
+test('installed DSH LocalAttachmentStore downscales 2560px and extreme aspect screenshots accurately in isolated dshHome without fallback', async () => {
+  const { default: LocalAttachmentStore } = await import('@deepseek-ai/dsh-attachment-local');
+  const root = await mkdtemp(join(tmpdir(), 'dsh-agy-img-store-'));
+  const ctx = new Context();
+  try {
+    const store = new LocalAttachmentStore(ctx, { dshHome: root });
+    assert.ok(store.root.startsWith(root), `store.root must stay inside temp dshHome, got ${store.root}`);
+    const warnings = [];
+    const logger = { warn(msg, meta) { warnings.push({ msg, meta }); } };
+    const signal = new AbortController().signal;
+
+    for (const [srcW, srcH, expW, expH] of [[2560, 1600, 2048, 1280], [2560, 1527, 2048, 1222], [8192, 7, 2048, 2]]) {
+      const ref = await store.saveImage({ data: new Uint8Array(makeSolidPng(srcW, srcH)), mediaType: 'image/png', name: `s-${srcW}x${srcH}.png` });
+      assert.equal(ref.width, srcW);
+      assert.equal(ref.height, srcH);
+
+      const promptBlocks = await localPrompt([{ type: 'image', attachment: ref }], store, signal, { logger });
+      assert.equal(warnings.length, 0, `unexpected localPrompt fallback: ${JSON.stringify(warnings)}`);
+      assert.equal(promptBlocks.length, 2);
+      assert.equal(promptBlocks[0].type, 'image');
+      assert.notEqual(promptBlocks[0].mimeType, 'image/png');
+      assert.deepEqual(parseRasterDims(Buffer.from(promptBlocks[0].data, 'base64')), { width: expW, height: expH });
+      const metaJson = JSON.parse(promptBlocks[1].text.slice('Image reference (for image_generate.referenceImages): '.length));
+      assert.equal(metaJson.attachmentId, ref.attachmentId);
+      assert.equal(metaJson.width, srcW);
+      assert.equal(metaJson.height, srcH);
+
+      const mcp = await mcpToolResult({ get: () => store, logger }, 'read_image', {
+        isError: false, content: [{ type: 'image', attachment: ref }],
+      }, signal);
+      assert.equal(warnings.length, 0, `unexpected mcpToolResult fallback: ${JSON.stringify(warnings)}`);
+      assert.equal(mcp.content.length, 1);
+      assert.equal(mcp.content[0].type, 'image');
+      assert.notEqual(mcp.content[0].mimeType, 'image/png');
+      assert.deepEqual(parseRasterDims(Buffer.from(mcp.content[0].data, 'base64')), { width: expW, height: expH });
+    }
+
+    // Verify MCP fallback logger never leaks error messages or arbitrary error codes.
+    const mcpWarnings = [];
+    await mcpToolResult({
+      get: () => ({
+        async readImageRequest() { throw Object.assign(new Error('C:/private/mcp.png?token=SENTINEL_MCP'), { code: 'CUSTOM_MCP_LEAK' }); },
+        async readImage(r) { return { ref: r, data: Buffer.from([1, 2, 3]) }; },
+      }),
+      logger: { warn(msg, meta) { mcpWarnings.push({ msg, meta }); } },
+    }, 'read_image', {
+      isError: false, content: [{ type: 'image', attachment: { attachmentId: 'att-mcp', mediaType: 'image/png', width: 2560, height: 1600, bytes: 1000 } }],
+    }, signal);
+    assert.deepEqual(mcpWarnings[0]?.meta, { stage: 'mcp-image-projection', code: 'unknown' });
+    assert.doesNotMatch(JSON.stringify(mcpWarnings), /SENTINEL_MCP|CUSTOM_MCP_LEAK/u);
+  } finally {
+    await ctx.dispose?.();
+    await rm(root, { recursive: true, force: true });
+  }
 });

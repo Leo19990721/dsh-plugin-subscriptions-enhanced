@@ -1117,7 +1117,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
           });
           const pendingRefs = [];
           const promptBlocks = await localPrompt([...carried.inputs, ...inputs].flatMap(localSubmissionContent),
-            attachments, turnSignal, { onReadOnlyRef: ref => pendingRefs.push(ref) });
+            attachments, turnSignal, { onReadOnlyRef: ref => pendingRefs.push(ref), logger });
           readOnlyRefs.clear();
           for (const ref of pendingRefs) addReadOnlyRef(ref);
           return { carried, blocks: promptBlocks };

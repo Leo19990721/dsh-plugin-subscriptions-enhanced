@@ -2076,6 +2076,10 @@ test('localPrompt appends standard Image reference JSON for attachments carrying
       assert.equal(r, ref);
       assert.equal(target.width, 2048);
       assert.equal(target.height, 1536);
+      assert.equal(target.maxPixels, 2048 * 1536);
+      assert.equal(target.maxBytes, 2_500_000);
+      assert.equal(target.maxImageBytes, 2_500_000);
+      assert.equal(target.imageTargetBytes, 2_500_000);
       return { data: Buffer.from('scaled'), mediaType: 'image/webp', attachment: ref };
     },
   };
@@ -2087,6 +2091,180 @@ test('localPrompt appends standard Image reference JSON for attachments carrying
   assert.deepEqual(JSON.parse(blocks[1].text.slice('Image reference (for image_generate.referenceImages): '.length)), {
     attachmentId: 'att-img-1', mediaType: 'image/png', bytes: 3_000_000, width: 4000, height: 3000, name: 'diagram.png',
   });
+});
+
+test('localPrompt sends DSH 0.3.0 image request fields, falls back safely on projection failures, sanitizes logs, enforces ACP byte budget, and propagates aborts', async () => {
+  // 1) 2560x1600, 2560x1527, extreme wide/tall, and 1e308 overflow-safe dims match DSH longEdgeDimensions rounding.
+  const targets = [];
+  const screen1 = { attachmentId: 'att-2560a', mediaType: 'image/png', width: 2560, height: 1600, bytes: 685_908, name: 'screen1.png' };
+  const screen2 = { attachmentId: 'att-2560b', mediaType: 'image/png', width: 2560, height: 1527, bytes: 548_125, name: 'screen2.png' };
+  const wide = { attachmentId: 'att-wide', mediaType: 'image/png', width: 8192, height: 7, bytes: 50_000 };
+  const tall = { attachmentId: 'att-tall', mediaType: 'image/png', width: 7, height: 8192, bytes: 50_000 };
+  const hugeFloat = { attachmentId: 'att-huge-float', mediaType: 'image/png', width: 1e308, height: 5e307, bytes: 50_000 };
+  const blocks = await localPrompt(
+    [screen1, screen2, wide, tall, hugeFloat].map(attachment => ({ type: 'image', attachment })),
+    {
+      async readImageRequest(_ref, target) {
+        targets.push(target);
+        return { data: Buffer.from('resized'), mediaType: 'image/webp', attachment: _ref };
+      },
+      async readImage() { assert.fail('should not fall back when readImageRequest succeeds'); },
+    },
+    signal,
+  );
+  assert.equal(targets.length, 5);
+  assert.deepEqual(targets[0], {
+    width: 2048, height: 1280, maxPixels: 2048 * 1280,
+    maxBytes: 1_600_000, maxImageBytes: 1_600_000, imageTargetBytes: 1_600_000,
+  });
+  assert.deepEqual(targets[1], {
+    width: 2048, height: 1222, maxPixels: 2048 * 1222,
+    maxBytes: 1_600_000, maxImageBytes: 1_600_000, imageTargetBytes: 1_600_000,
+  });
+  assert.deepEqual(targets[2], {
+    width: 2048, height: 2, maxPixels: 2048 * 2,
+    maxBytes: 1_600_000, maxImageBytes: 1_600_000, imageTargetBytes: 1_600_000,
+  });
+  assert.deepEqual(targets[3], {
+    width: 2, height: 2048, maxPixels: 2 * 2048,
+    maxBytes: 1_600_000, maxImageBytes: 1_600_000, imageTargetBytes: 1_600_000,
+  });
+  assert.deepEqual(targets[4], {
+    width: 2048, height: 1024, maxPixels: 2048 * 1024,
+    maxBytes: 1_600_000, maxImageBytes: 1_600_000, imageTargetBytes: 1_600_000,
+  });
+  assert.equal(blocks.filter(b => b.type === 'image').length, 5);
+
+  // 2) Projection error falls back to readImage and logs allowlisted code only, never leaking paths/secrets/arbitrary codes.
+  const warnings = [];
+  const logger = { warn(msg, meta) { warnings.push({ msg, meta }); } };
+  const fallbackBlocks = await localPrompt(
+    [{ type: 'image', attachment: screen1 }],
+    {
+      async readImageRequest() {
+        throw Object.assign(new Error('ENOENT: open C:/private/screen.png?token=SENTINEL_SECRET'), { code: 'INVALID_ATTACHMENT_REF' });
+      },
+      async readImage(r) { return { data: Buffer.from('raw-png'), ref: r }; },
+    },
+    signal,
+    { logger },
+  );
+  assert.equal(fallbackBlocks[0].mimeType, 'image/png');
+  assert.equal(fallbackBlocks[0].data, Buffer.from('raw-png').toString('base64'));
+  assert.equal(warnings.length, 1);
+  assert.deepEqual(warnings[0].meta, { stage: 'image-projection', code: 'INVALID_ATTACHMENT_REF' });
+  assert.doesNotMatch(JSON.stringify(warnings), /SENTINEL_SECRET|private\/screen\.png/u);
+
+  // Arbitrary unknown error code is collapsed to 'unknown' and message is never logged.
+  warnings.length = 0;
+  await localPrompt(
+    [{ type: 'image', attachment: screen1 }],
+    {
+      async readImageRequest() {
+        throw Object.assign(new Error('secret=SENTINEL_LEAK_2'), { code: 'CUSTOM_PATH_LEAK' });
+      },
+      async readImage(r) { return { data: Buffer.from('raw-png'), ref: r }; },
+    },
+    signal,
+    { logger },
+  );
+  assert.deepEqual(warnings[0].meta, { stage: 'image-projection', code: 'unknown' });
+  assert.doesNotMatch(JSON.stringify(warnings), /SENTINEL_LEAK_2|CUSTOM_PATH_LEAK/u);
+
+  // 3) Empty or oversized projection result falls back to readImage; missing readImageRequest goes straight to readImage.
+  const emptyFallback = await localPrompt(
+    [{ type: 'image', attachment: screen1 }],
+    {
+      async readImageRequest() { return { data: Buffer.alloc(0), mediaType: 'image/webp', attachment: screen1 }; },
+      async readImage(r) { return { data: Buffer.from('raw-empty-fallback'), ref: r }; },
+    },
+    signal,
+  );
+  assert.equal(emptyFallback[0].data, Buffer.from('raw-empty-fallback').toString('base64'));
+
+  const noScalerBlocks = await localPrompt(
+    [{ type: 'image', attachment: screen1 }],
+    { async readImage(r) { return { data: Buffer.from('raw-no-scaler'), ref: r }; } },
+    signal,
+  );
+  assert.equal(noScalerBlocks[0].data, Buffer.from('raw-no-scaler').toString('base64'));
+
+  // 4) Non-finite dimensions clamp safely when bytes exceed target.
+  const badDimTargets = [];
+  const badDimRef = { attachmentId: 'att-bad-dim', mediaType: 'image/png', width: Number.NaN, height: -5, bytes: 3_000_000 };
+  await localPrompt(
+    [{ type: 'image', attachment: badDimRef }],
+    {
+      async readImageRequest(_r, target) {
+        badDimTargets.push(target);
+        return { data: Buffer.from('clamped'), mediaType: 'image/webp', attachment: badDimRef };
+      },
+      async readImage() { assert.fail('unexpected fallback'); },
+    },
+    signal,
+  );
+  assert.deepEqual(badDimTargets[0], {
+    width: 2048, height: 2048, maxPixels: 2048 * 2048,
+    maxBytes: 2_500_000, maxImageBytes: 2_500_000, imageTargetBytes: 2_500_000,
+  });
+
+  // 5) Oversized single or cumulative fallback image throws prompt-too-large rather than attachment-unavailable.
+  await assert.rejects(
+    localPrompt(
+      [{ type: 'image', attachment: screen1 }],
+      {
+        async readImageRequest() { throw new Error('resize failed'); },
+        async readImage(r) { return { data: Buffer.alloc(9_000_000, 1), ref: r }; },
+      },
+      signal,
+    ),
+    { code: 'prompt-too-large' },
+  );
+  await assert.rejects(
+    localPrompt(
+      [{ type: 'image', attachment: screen1 }, { type: 'image', attachment: screen2 }],
+      {
+        async readImageRequest() { throw new Error('resize failed'); },
+        async readImage(r) { return { data: Buffer.alloc(r === screen1 ? 7_000_000 : 1_500_000, 1), ref: r }; },
+      },
+      signal,
+    ),
+    { code: 'prompt-too-large' },
+  );
+
+  // 6) Abort triggered inside readImageRequest propagates without falling back to readImage.
+  const ac = new AbortController();
+  await assert.rejects(
+    localPrompt(
+      [{ type: 'image', attachment: screen1 }],
+      {
+        async readImageRequest() {
+          ac.abort(new Error('turn-cancelled-in-flight'));
+          throw ac.signal.reason;
+        },
+        async readImage() { assert.fail('must not fall back when aborted in flight'); },
+      },
+      ac.signal,
+    ),
+    /turn-cancelled-in-flight/u,
+  );
+
+  // 7) Genuine readImage failure logs sanitized metadata only and maps to attachment-unavailable.
+  warnings.length = 0;
+  await assert.rejects(
+    localPrompt(
+      [{ type: 'image', attachment: screen1 }],
+      {
+        async readImageRequest() { throw new Error('projection failed'); },
+        async readImage() { throw Object.assign(new Error('ENOENT: C:/secret/file.png?token=SENTINEL_READ'), { code: 'ENOENT' }); },
+      },
+      signal,
+      { logger },
+    ),
+    { code: 'attachment-unavailable' },
+  );
+  assert.ok(warnings.some(w => w.meta?.stage === 'attachment-read' && w.meta?.kind === 'image' && w.meta?.code === 'ENOENT'));
+  assert.doesNotMatch(JSON.stringify(warnings), /SENTINEL_READ|secret\/file\.png/u);
 });
 
 test('auxiliaryPrompt preserves full compaction input within ACP prompt budget, bounds session-title at 120k chars, and rejects oversize or empty input', () => {
