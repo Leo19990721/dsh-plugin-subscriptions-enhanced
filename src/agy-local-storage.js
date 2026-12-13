@@ -527,7 +527,185 @@ export async function syncAgySkills(inventory, settingsDir, signal) {
   }
 }
 
-export async function removeAgySessionCaches(root) {
+const MCP_DSH_SERVER_DIR = /^dsh[0-9a-f]{24}$/u;
+const AGY_UUID_DIR = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/iu;
+const AGY_UUID_PB = /^([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.pb$/iu;
+const AGY_LOG_KEEP = 10;
+const AGY_LOG_MAX_AGE_MS = 7 * 24 * 3600_000;
+const AGY_STALE_DEFAULT_MS = 24 * 3600_000;
+const mtimeMsOf = stat => Number(stat.mtimeNs / 1_000_000n);
+const birthOrMtimeMsOf = (stat, now) => {
+  const mtime = mtimeMsOf(stat);
+  if (typeof stat.birthtimeNs === 'bigint' && stat.birthtimeNs > 0n) {
+    const birth = Number(stat.birthtimeNs / 1_000_000n);
+    if (birth > 0 && birth <= now + 60_000) return Math.min(birth, mtime);
+  }
+  return mtime;
+};
+
+async function removeLocalCacheDir(local, name, removeDir) {
+  const cache = join(local, name);
+  const entry = await entryAt(cache);
+  if (entry?.isSymbolicLink()) await unlink(cache).catch(error => { if (!absent(error)) throw error; });
+  else if (entry?.isDirectory() && await ordinaryAgyDirectory(cache)) await removeDir(cache);
+}
+
+async function pruneScratchDir(scratch, removeDir) {
+  if (!await ordinaryAgyDirectory(scratch)) return;
+  for (const entry of await entriesOf(scratch)) {
+    const target = join(scratch, entry.name);
+    if (entry.isSymbolicLink()) await unlink(target).catch(error => { if (!absent(error)) throw error; });
+    else if (entry.isDirectory() && await ordinaryAgyDirectory(target)) await removeDir(target);
+    else if (entry.isFile() && await ordinaryAgyFile(target)) await unlink(target).catch(error => { if (!absent(error)) throw error; });
+  }
+}
+
+async function pruneStaleMcpDirs(settings, cutoffMs, removeDir) {
+  const mcpDir = join(settings, 'mcp');
+  if (!await ordinaryAgyDirectory(mcpDir)) return;
+  const dirs = [];
+  for (const entry of await entriesOf(mcpDir)) {
+    if (!entry.isDirectory() || !MCP_DSH_SERVER_DIR.test(entry.name)) continue;
+    const target = join(mcpDir, entry.name);
+    const st = await ordinaryEntry(target, 'dir');
+    if (st) dirs.push({ target, mtimeNs: st.mtimeNs, mtimeMs: mtimeMsOf(st) });
+  }
+  dirs.sort((a, b) => (b.mtimeNs > a.mtimeNs ? 1 : b.mtimeNs < a.mtimeNs ? -1 : 0));
+  for (let i = 1; i < dirs.length; i++) {
+    if (dirs[i].mtimeMs < cutoffMs) await removeDir(dirs[i].target);
+  }
+}
+
+async function pruneOldCliLogs(settings, now) {
+  const logDir = join(settings, 'log');
+  if (!await ordinaryAgyDirectory(logDir)) return;
+  const files = [];
+  for (const entry of await entriesOf(logDir)) {
+    if (!entry.isFile()) continue;
+    const target = join(logDir, entry.name);
+    const st = await ordinaryEntry(target, 'file');
+    if (st) files.push({ target, mtimeNs: st.mtimeNs, mtimeMs: mtimeMsOf(st) });
+  }
+  files.sort((a, b) => (b.mtimeNs > a.mtimeNs ? 1 : b.mtimeNs < a.mtimeNs ? -1 : 0));
+  const cutoff = now - AGY_LOG_MAX_AGE_MS;
+  for (let i = AGY_LOG_KEEP; i < files.length; i++) {
+    if (files[i].mtimeMs < cutoff) {
+      await unlink(files[i].target).catch(error => { if (!absent(error)) throw error; });
+    }
+  }
+}
+
+async function latestTreeMtimeMs(dir, cutoffMs) {
+  const rootStat = await ordinaryEntry(dir, 'dir');
+  if (!rootStat) return undefined;
+  let latest = mtimeMsOf(rootStat);
+  if (latest >= cutoffMs) return latest;
+  const stack = [dir];
+  while (stack.length) {
+    const current = stack.pop();
+    let entries;
+    try { entries = await readdir(current, { withFileTypes: true }); }
+    catch (error) { if (skippableFsError(error)) return undefined; throw error; }
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      const target = join(current, entry.name);
+      let st;
+      try { st = await lstat(target, { bigint: true }); }
+      catch (error) { if (skippableFsError(error)) return undefined; throw error; }
+      if (st.isSymbolicLink()) continue;
+      const ms = mtimeMsOf(st);
+      if (ms > latest) latest = ms;
+      if (latest >= cutoffMs) return latest;
+      if (st.isDirectory()) stack.push(target);
+    }
+  }
+  return latest;
+}
+
+async function pruneObsoleteConversations(root, settings, now, cutoffMs, bindingIsValid, removeDir) {
+  if (typeof bindingIsValid !== 'function') return;
+  const bindingPath = join(root, 'binding.json');
+  if (!await ordinaryAgyFile(bindingPath)) return;
+  let binding;
+  try { binding = JSON.parse(await readFile(bindingPath, 'utf8')); }
+  catch { return; }
+  if (!bindingIsValid(binding)) return;
+  const keepId = binding.officialId.toLowerCase();
+
+  const conversationsDir = join(settings, 'conversations');
+  const brainDir = join(settings, 'brain');
+  const readDirStrict = async dir => {
+    const st = await entryAt(dir);
+    if (!st) return { exists: false, entries: [] };
+    if (!st.isDirectory() || !await ordinaryAgyDirectory(dir)) return { exists: true, unreadable: true, entries: [] };
+    try { return { exists: true, entries: (await readdir(dir, { withFileTypes: true })).sort(compareNames) }; }
+    catch (error) { if (absent(error)) return { exists: false, entries: [] }; return { exists: true, unreadable: true, entries: [] }; }
+  };
+  const conv = await readDirStrict(conversationsDir);
+  const brain = await readDirStrict(brainDir);
+  if (conv.unreadable || brain.unreadable || (!conv.exists && !brain.exists)) return;
+
+  // Fail closed until the active officialId itself has existed past the grace window
+  // so a fresh reset cannot delete the prior conversation's history or media early.
+  const keepTimes = [];
+  for (const entry of conv.entries) {
+    if (!entry.isFile()) continue;
+    const match = AGY_UUID_PB.exec(entry.name);
+    if (!match || match[1].toLowerCase() !== keepId) continue;
+    const st = await ordinaryEntry(join(conversationsDir, entry.name), 'file');
+    if (st) keepTimes.push(birthOrMtimeMsOf(st, now));
+  }
+  for (const entry of brain.entries) {
+    if (!entry.isDirectory()) continue;
+    const match = AGY_UUID_DIR.exec(entry.name);
+    if (!match || match[1].toLowerCase() !== keepId) continue;
+    const st = await ordinaryEntry(join(brainDir, entry.name), 'dir');
+    if (st) keepTimes.push(birthOrMtimeMsOf(st, now));
+  }
+  if (!keepTimes.length || Math.max(...keepTimes) >= cutoffMs) return;
+
+  // Group candidates by UUID so pb and brain share one freshness decision (best-effort removal of both).
+  const candidates = new Map();
+  const slot = uuid => {
+    let row = candidates.get(uuid);
+    if (!row) { row = {}; candidates.set(uuid, row); }
+    return row;
+  };
+  for (const entry of conv.entries) {
+    if (!entry.isFile()) continue;
+    const match = AGY_UUID_PB.exec(entry.name);
+    if (!match) continue;
+    const uuid = match[1].toLowerCase();
+    if (uuid !== keepId) slot(uuid).pb = join(conversationsDir, entry.name);
+  }
+  for (const entry of brain.entries) {
+    if (!entry.isDirectory()) continue;
+    const match = AGY_UUID_DIR.exec(entry.name);
+    if (!match) continue;
+    const uuid = match[1].toLowerCase();
+    if (uuid !== keepId) slot(uuid).brain = join(brainDir, entry.name);
+  }
+
+  for (const { pb, brain } of candidates.values()) {
+    let latestMs = -Infinity;
+    if (pb) {
+      const st = await ordinaryEntry(pb, 'file');
+      if (!st) continue;
+      latestMs = Math.max(latestMs, mtimeMsOf(st));
+    }
+    if (latestMs >= cutoffMs) continue;
+    if (brain) {
+      const brainLatest = await latestTreeMtimeMs(brain, cutoffMs);
+      if (brainLatest === undefined) continue;
+      latestMs = Math.max(latestMs, brainLatest);
+    }
+    if (latestMs >= cutoffMs || latestMs === -Infinity) continue;
+    if (pb) await unlink(pb).catch(error => { if (!absent(error)) throw error; });
+    if (brain) await removeDir(brain);
+  }
+}
+
+export async function removeAgySessionCaches(root, { cold = false, now = Date.now(), staleAgeMs = AGY_STALE_DEFAULT_MS, bindingIsValid } = {}) {
   if (!await ordinaryAgyDirectory(root)) return;
   const gemini = join(root, 'home', '.gemini');
   const settings = join(gemini, 'antigravity-cli'), config = join(gemini, 'config');
@@ -535,10 +713,7 @@ export async function removeAgySessionCaches(root) {
   const local = join(root, 'local');
   const removeDir = path => rm(path, { recursive: true, force: true, maxRetries: 2 });
   if (await ordinaryAgyDirectory(local)) {
-    const cache = join(local, 'npm-cache');
-    const entry = await entryAt(cache);
-    if (entry?.isSymbolicLink()) await unlink(cache).catch(error => { if (!absent(error)) throw error; });
-    else if (entry?.isDirectory() && await ordinaryAgyDirectory(cache)) await removeDir(cache);
+    await removeLocalCacheDir(local, 'npm-cache', removeDir);
   }
   for (const parent of [settings, config]) {
     if (!await ordinaryAgyDirectory(parent)) continue;
@@ -551,6 +726,16 @@ export async function removeAgySessionCaches(root) {
       if (!entry.isDirectory() || !/^\.dsh-skills-(?:[A-Za-z0-9]{6}|previous-[0-9a-f-]{36})$/u.test(entry.name)) continue;
       const staged = join(parent, entry.name);
       if (await ordinaryAgyDirectory(staged) && await mirrorOwned(staged)) await removeDir(staged);
+    }
+  }
+  if (cold) {
+    const cutoffMs = now - staleAgeMs;
+    if (await ordinaryAgyDirectory(local)) await removeLocalCacheDir(local, 'pnpm-cache', removeDir);
+    await pruneScratchDir(join(root, 'scratch'), removeDir);
+    if (await ordinaryAgyDirectory(settings)) {
+      await pruneStaleMcpDirs(settings, cutoffMs, removeDir);
+      await pruneOldCliLogs(settings, now);
+      await pruneObsoleteConversations(root, settings, now, cutoffMs, bindingIsValid, removeDir);
     }
   }
 }

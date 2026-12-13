@@ -246,13 +246,20 @@ function terminateTransport(transport, logger) {
   });
 }
 
-function releaseProcessStorage(lease, releaseCatalog, auxiliaryRoot) {
+function releaseProcessStorage(lease, releaseCatalog, auxiliaryRoot, auxLease) {
   return async () => {
-    if (lease) {
-      try { await lease.release(); }
-      catch (cause) { throw fault('lease-cleanup-failed', cause); }
-    } else if (auxiliaryRoot) await rm(auxiliaryRoot, { recursive: true, force: true, maxRetries: 2 });
-    releaseCatalog?.();
+    try {
+      if (lease) {
+        try { await lease.release(); }
+        catch (cause) { throw fault('lease-cleanup-failed', cause); }
+      } else if (auxiliaryRoot) await rm(auxiliaryRoot, { recursive: true, force: true, maxRetries: 2 });
+    } finally {
+      if (auxLease) {
+        try { await auxLease.release(); }
+        catch { /* auxiliary cache lease release is best-effort */ }
+      }
+      releaseCatalog?.();
+    }
   };
 }
 
@@ -269,7 +276,7 @@ async function actualDirectory(cwd) {
 /** Each DSH conversation owns a stable CLI home, separate from the standalone agy settings. */
 export function createLocalAgy({ executable, proxy, dataDir, agentsFile } = {}, {
   verify = verifiedAgyExecutable, makeTransport = options => new AgyAcpClient(options), resolveProxy = agyProxyEnv,
-  printQuota = runPrint, parentEnv = process.env, logger, timeoutMs = 60_000, timeLimits,
+  printQuota = runPrint, parentEnv = process.env, logger, timeoutMs = 60_000, timeLimits, gc,
 } = {}) {
   const inherited = key => {
     const name = Object.keys(parentEnv).find(name => name.toUpperCase() === key);
@@ -282,7 +289,7 @@ export function createLocalAgy({ executable, proxy, dataDir, agentsFile } = {}, 
   const agentsHomeSource = agentsHomePath(parentEnv);
   const agentsSkillsSource = agentsSkillsPath(parentEnv);
   const sessions = new Map(), retirements = new Map(), opening = new Set();
-  const storage = createAgyStorageLifecycle(stateDir, { bindingIsValid, logger });
+  const storage = createAgyStorageLifecycle(stateDir, { bindingIsValid, logger, ...gc });
   let disposed = false, namespaceKey;
   function trackProcess(close, reaper, id) {
     sessions.set(close, reaper);
@@ -450,7 +457,10 @@ export function createLocalAgy({ executable, proxy, dataDir, agentsFile } = {}, 
     signal.throwIfAborted();
     if (disposed) throw fault('closed');
     const lease = useIsolatedWork ? undefined : await storage.acquire(id, signal);
-    const releaseCatalog = catalog ? await checkoutCatalog(root, signal) : undefined;
+    const auxLease = useIsolatedWork ? await storage.acquireAuxiliary(signal) : undefined;
+    let releaseCatalog;
+    try { releaseCatalog = catalog ? await checkoutCatalog(root, signal) : undefined; }
+    catch (error) { await auxLease?.release(); throw error; }
     let close, transport, fileHook, reaper, awaitingExit, ownsAuxiliaryRoot = false, closing;
     let bindingWrite = Promise.resolve();
     function withBinding(work) {
@@ -459,7 +469,8 @@ export function createLocalAgy({ executable, proxy, dataDir, agentsFile } = {}, 
       bindingWrite = pending.catch(() => {});
       return pending;
     }
-    const releaseStorage = () => releaseProcessStorage(lease, releaseCatalog, ownsAuxiliaryRoot ? root : undefined)();
+    const activeLease = lease ?? auxLease;
+    const releaseStorage = () => releaseProcessStorage(lease, releaseCatalog, ownsAuxiliaryRoot ? root : undefined, auxLease)();
     async function closeHook() {
       if (fileHook) { const hook = fileHook; fileHook = undefined; await hook.close(); }
     }
@@ -530,17 +541,17 @@ export function createLocalAgy({ executable, proxy, dataDir, agentsFile } = {}, 
       const env = { ...await childEnv(areas, proxySnapshot.env), ...subagentHook?.env, ...fileHook?.env };
       signal.throwIfAborted();
       if (disposed) throw fault('closed');
-      reaper = processReaper(releaseProcessStorage(lease, releaseCatalog, ownsAuxiliaryRoot ? root : undefined), logger);
+      reaper = processReaper(releaseProcessStorage(lease, releaseCatalog, ownsAuxiliaryRoot ? root : undefined, auxLease), logger);
       const session = createAgyTurnSession({ cwd, mcpServers, onPermission, onBackgroundUpdate, onBackgroundPermission, onDisconnect, captureHistory: false,
         timeLimits, ignoreUnchangedConfigNotices: true, ...(catalog ? { configTimeoutMs: 2_000 } : {}), makeClient(hooks) {
         transport = makeTransport({ ...hooks, executable: binary, cwd, env, timeoutMs,
-          onSpawn: pid => { if (pid) lease?.child(pid); }, onExit: reaper.onExit,
+          onSpawn: pid => { if (pid) activeLease?.child(pid); }, onExit: reaper.onExit,
           permissionMode: !ephemeral && (mode === 'full' || mode === 'review') ? mode : 'sandbox', allowMcpServers: mcpServers.length > 0,
           maxFrameBytes: LOCAL_FRAME_BYTES,
         });
         return {
           async start() {
-            lease?.child(0);
+            activeLease?.child(0);
             const result = await transport.start();
             signal.throwIfAborted();
             return result;
@@ -596,7 +607,14 @@ export function createLocalAgy({ executable, proxy, dataDir, agentsFile } = {}, 
   }
 
   async function runAuthAction(signal, action) {
-    const release = await checkoutCatalog(directory(undefined), signal);
+    const releaseCatalog = await checkoutCatalog(directory(undefined), signal);
+    let auxLease;
+    try { auxLease = await storage.acquireAuxiliary(signal); }
+    catch (error) { releaseCatalog(); throw error; }
+    const release = async () => {
+      try { await auxLease.release(); }
+      finally { releaseCatalog(); }
+    };
     let transport, close;
     try {
       if (disposed) throw fault('closed');
@@ -619,6 +637,7 @@ export function createLocalAgy({ executable, proxy, dataDir, agentsFile } = {}, 
       const reaper = processReaper(release, logger);
       transport = makeTransport({
         executable: binary, cwd, env, timeoutMs,
+        onSpawn: pid => { if (pid) auxLease.child(pid); },
         permissionMode: 'sandbox', allowAuthentication: true, allowMcpServers: false,
         maxFrameBytes: LOCAL_FRAME_BYTES, onExit: reaper.onExit,
       });
@@ -634,6 +653,7 @@ export function createLocalAgy({ executable, proxy, dataDir, agentsFile } = {}, 
       signal.addEventListener('abort', onAbort, { once: true });
       let reaped = false;
       try {
+        auxLease.child(0);
         await transport.start();
         signal.throwIfAborted();
         if (action === 'login') await transport.authenticate('oauth-personal');
@@ -645,7 +665,7 @@ export function createLocalAgy({ executable, proxy, dataDir, agentsFile } = {}, 
         catch (error) { if (error?.code === ACP.CLOSE_TIMEOUT) throw error; }
       }
       if (action === 'login' && reaped && !signal.aborted && !disposed) await retireAgyLegacyBrowserCaches(parentEnv, localAppData, stateDir);
-    } finally { if (!close) release(); }
+    } finally { if (!close) await release(); }
   }
 
   async function fetchQuota(signal) {

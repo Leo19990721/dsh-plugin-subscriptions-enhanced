@@ -1585,6 +1585,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
     const collect = () => runtime.collectGarbage?.(() => ({
       sessionQuery: ctx.get('sessionQuery'), sessionPersistence: ctx.get('sessionPersistence'),
       sessions: ctx.get('sessions'), schedule: ctx.get('schedule'), storageDomain: ctx.get('storageDomain'),
+      workspaceRegistry: ctx.get('workspaceRegistry'),
     }));
     const startup = setTimeout(collect, GC_START_DELAY_MS).unref();
     const recurring = setInterval(collect, GC_INTERVAL_MS).unref();
