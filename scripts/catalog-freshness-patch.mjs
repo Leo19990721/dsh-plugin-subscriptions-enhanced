@@ -403,5 +403,30 @@ function fetchAccountCatalog(adapter, catalog, signal) {`);
     '\tvisible(provider, model) {\n\t\tconst selected = this.current.providers[provider]?.visibleModels;\n\t\treturn selected === void 0 || selected.includes(model);\n\t}',
     '\tvisible(provider, model) {\n\t\tconst hidden = this.current.providers[provider]?.hiddenModels;\n\t\tif (hidden !== void 0 && hidden.includes(model)) return false;\n\t\tconst selected = this.current.providers[provider]?.visibleModels;\n\t\treturn selected === void 0 || selected.includes(model);\n\t}');
 
+  host = replace(host,
+    '\t\tconst efforts = (entry.supported_reasoning_levels ?? []).filter((level) => typeof level.effort === "string" && level.effort.length > 0 && level.effort !== "ultra").map((level) => ({',
+    '\t\tconst efforts = (entry.supported_reasoning_levels ?? []).filter((level) => typeof level.effort === "string" && level.effort.length > 0 && !CODEX_CLIENT_ONLY_EFFORTS.has(level.effort)).map((level) => ({');
+
+  host = replace(host,
+    'function codexWireEffort(effort) {\n\treturn effort === "ultra" ? "max" : effort;\n}',
+    `const CODEX_CLIENT_ONLY_EFFORTS = new Set(["ultra", "persistent"]);
+function sanitizeCodexReasoning(reasoning) {
+\tif (reasoning === void 0) return void 0;
+\tconst efforts = reasoning.efforts.filter((effort) => !CODEX_CLIENT_ONLY_EFFORTS.has(String(effort.id)));
+\tif (efforts.length === 0) return void 0;
+\tconst defaultEffort = reasoning.defaultEffort !== void 0 && efforts.some((effort) => effort.id === reasoning.defaultEffort) ? reasoning.defaultEffort : void 0;
+\treturn {
+\t\tefforts,
+\t\t...defaultEffort === void 0 ? {} : { defaultEffort }
+\t};
+}
+function codexWireEffort(effort) {
+\treturn CODEX_CLIENT_ONLY_EFFORTS.has(effort) ? "max" : effort;
+}`);
+
+  host = replace(host,
+    '\t\tconst reasoning = mergeReasoning(this.options.defaultEffortOf?.(model), discovered?.reasoning ?? {\n\t\t\tefforts: CODEX_EFFORTS,\n\t\t\tdefaultEffort: CODEX_DEFAULT_EFFORT\n\t\t}, { extendable: discovered?.reasoning === void 0 });',
+    '\t\tconst discoveredReasoning = sanitizeCodexReasoning(discovered?.reasoning);\n\t\tconst reasoning = mergeReasoning(this.options.defaultEffortOf?.(model), discoveredReasoning ?? {\n\t\t\tefforts: CODEX_EFFORTS,\n\t\t\tdefaultEffort: CODEX_DEFAULT_EFFORT\n\t\t}, { extendable: discoveredReasoning === void 0 });');
+
   return host;
 }

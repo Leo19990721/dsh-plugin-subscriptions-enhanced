@@ -643,3 +643,34 @@ test('installed Host recovers version-gated Codex discovery without changing acc
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test('Codex discovery, cached reasoning sanitization and wire effort filter out client-only persistent and ultra', () => {
+  const start = builtHost.indexOf('const CODEX_CLIENT_ONLY_EFFORTS = ');
+  assert.ok(start > 0, 'CODEX_CLIENT_ONLY_EFFORTS must be emitted into built lib/index.js');
+  const end = builtHost.indexOf('\n/**', start);
+  const { CODEX_CLIENT_ONLY_EFFORTS, sanitizeCodexReasoning, codexWireEffort } = new Function(
+    `${builtHost.slice(start, end)}; return { CODEX_CLIENT_ONLY_EFFORTS, sanitizeCodexReasoning, codexWireEffort };`
+  )();
+  assert.equal(CODEX_CLIENT_ONLY_EFFORTS.has('persistent'), true);
+  assert.equal(CODEX_CLIENT_ONLY_EFFORTS.has('ultra'), true);
+  assert.equal(codexWireEffort('persistent'), 'max');
+  assert.equal(codexWireEffort('ultra'), 'max');
+  assert.equal(codexWireEffort('xhigh'), 'xhigh');
+  assert.equal(codexWireEffort('max'), 'max');
+  assert.deepEqual(sanitizeCodexReasoning({
+    efforts: [{ id: 'low', name: 'Low' }, { id: 'xhigh', name: 'Extra High' }, { id: 'max', name: 'Max' }, { id: 'persistent', name: 'Persistent' }, { id: 'ultra', name: 'Ultra' }],
+    defaultEffort: 'persistent',
+  }), {
+    efforts: [{ id: 'low', name: 'Low' }, { id: 'xhigh', name: 'Extra High' }, { id: 'max', name: 'Max' }],
+  });
+  assert.deepEqual(sanitizeCodexReasoning({
+    efforts: [{ id: 'medium', name: 'Medium' }, { id: 'persistent', name: 'Persistent' }],
+    defaultEffort: 'medium',
+  }), {
+    efforts: [{ id: 'medium', name: 'Medium' }],
+    defaultEffort: 'medium',
+  });
+  assert.equal(sanitizeCodexReasoning({ efforts: [{ id: 'persistent', name: 'Persistent' }], defaultEffort: 'persistent' }), undefined);
+  assert.ok(builtHost.includes('!CODEX_CLIENT_ONLY_EFFORTS.has(level.effort)'), 'discovery must filter client-only efforts');
+  assert.ok(builtHost.includes('const discoveredReasoning = sanitizeCodexReasoning(discovered?.reasoning);'), 'cached reasoning must be sanitized');
+});
