@@ -1159,9 +1159,9 @@ test('non-catalog sessions generate scoped PreToolUse denials and DSH tool guida
       assert.ok(geminiMd.includes(required), `${required} must survive agy's global rule limit`);
     }
     assert.ok(geminiMd.includes('A distinct persona fixture'));
-    assert.match(geminiMd, /advance independent work.*check real artifacts.*required independent visual review/u);
-    assert.match(geminiMd, /Handoffs and notices grant no new permissions/u);
-    assert.match(geminiMd, /verify any side effects.*do not replay uncertain actions/u);
+    assert.match(geminiMd, /continue independent work.*DSH delivers callbacks when finished/u);
+    assert.match(geminiMd, /Finish available work in this turn/u);
+    assert.match(geminiMd, /verify side effects before retrying/u);
     assert.ok(geminiMd.includes(`${prefix}subscription_quota_status`));
     const payload = JSON.parse(await readFile(join(cfg1, denyFile), 'utf8'));
     assert.equal(payload.decision, 'deny');

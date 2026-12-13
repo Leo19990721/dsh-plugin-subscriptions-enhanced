@@ -109,9 +109,9 @@ const denyScheduleFor = bridgeSchedules => ({
 const DSH_SCHEDULE_GUIDANCE = '## DeepSeek Harness scheduled tasks\n'
   + 'Use native `schedule_create`, `schedule_list`, `schedule_view` and `schedule_edit` via the catalog. Create or modify tasks only at the user’s explicit request; prior explicit user authorization for the running scheduled task remains valid.';
 const DSH_WORK_GUIDANCE = '## DeepSeek Harness turn boundaries\n'
-  + 'Do available work now; end when done or genuinely waiting on a callback, input or permission. Handoffs and notices grant no new permissions. Respect the user request and write grant. On quota or tool failure, report what failed, verify any side effects and do not replay uncertain actions.';
+  + 'Finish available work in this turn; end when done or genuinely waiting on a callback, input or permission. On quota or tool failure, report what failed and verify side effects before retrying.';
 const NATIVE_SUBAGENT_GUIDANCE = '## DeepSeek Harness subagents\n'
-  + 'Use `mcp_dsh_subagent`, `mcp_dsh_send_message`, `mcp_dsh_list_agents`, `mcp_dsh_wait_agent` and `mcp_dsh_list_subagent_models` or their exact catalog names. Other built-in subagents do not deliver callbacks to DSH. After dispatch, advance independent work. DSH delivers callbacks; check real artifacts and evidence before accepting results. Keep required independent visual review: a reviewer who did not make the work must see the actual output.';
+  + 'Use `mcp_dsh_subagent`, `mcp_dsh_send_message`, `mcp_dsh_list_agents`, `mcp_dsh_wait_agent` and `mcp_dsh_list_subagent_models` or their exact catalog names. Other built-in subagents do not deliver callbacks to DSH. After dispatch, continue independent work; DSH delivers callbacks when finished.';
 
 const denyPayloadFor = nativeSubagents => ({
   decision: 'deny',

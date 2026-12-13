@@ -96,7 +96,8 @@ async function fixture(t) {
   } });
 
   let config = { providers: [], remoteQuotaPort: 0 };
-  const mountTaste = async () => {
+  const mountTaste = async (codexTaste = { enabled: true }) => {
+    config = { providers: [], remoteQuotaPort: 0, ...(codexTaste ? { codexTaste } : {}) };
     await ctx.loader.create({ id: rowId, name, config });
     await ctx.loader.await();
     const bundle = ctx.loader.resolve(rowId).fiber;
@@ -174,11 +175,12 @@ function checkSteer({ events, request, original }, expected) {
   return row;
 }
 
-test('installed Desktop: the real Host config defaults to enabled and accepts only supported root roles', () => {
+test('installed Desktop: the real Host config defaults to disabled and accepts only supported root roles', () => {
   const validate = config => Config['~standard'].validate(config);
   assert.equal(name, producerName);
-  assert.equal(validate({}).value.codexTaste.enabled.get(), true);
+  assert.equal(validate({}).value.codexTaste.enabled.get(), false);
   assert.equal(validate({}).value.codexTaste.rootRole.get(), 'main');
+  assert.equal(validate({ codexTaste: { enabled: true } }).value.codexTaste.enabled.get(), true);
   assert.equal(validate({ codexTaste: { enabled: false } }).value.codexTaste.enabled.get(), false);
   assert.equal(validate({ codexTaste: { rootRole: 'independent' } }).value.codexTaste.rootRole.get(), 'independent');
   assert.ok(validate({ codexTaste: { enabled: 'true' } }).issues?.length);
@@ -286,6 +288,8 @@ test('installed Desktop: changing model or hot config enables the next step and 
   }
   await h.mountTaste();
   await h.updateTaste({});
+  await h.checkPrompt(root, '');
+  await h.updateTaste({ enabled: true });
   await h.checkPrompt(root, texts.main);
   checkSteer(await h.turn(root, 'remounted once', source), texts.localCollaborationSteer);
 });

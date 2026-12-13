@@ -16,8 +16,8 @@ const reminder = (body, source = { kind, form: 'reminder' }) => createUserMessag
 });
 const end = (h, id) => h.events(id).findLast(row => row.type === 'turn/end')?.data.reason;
 const prompts = h => h.acpCalls.filter(row => row.method === 'session/prompt').map(row => row.params);
-const promptText = turn => turn.params.prompt.filter(row => row.type === 'text' && !row.text.startsWith('[DSH: Automatic plugin notice')).map(row => row.text).join('\n');
-const pluginLabel = text('[DSH: Automatic plugin notice (plugin:dsh-event-reminder): use existing authorization only.]');
+const promptText = turn => turn.params.prompt.filter(row => row.type === 'text' && !row.text.startsWith('[DSH: Plugin notice')).map(row => row.text).join('\n');
+const pluginLabel = text('[DSH: Plugin notice (plugin:dsh-event-reminder)]');
 const finish = (turn, answer = 'ACP synthetic reply') => { turn.update(answer); turn.reply(); };
 const ok = result => { assert.equal(result.ok, true, JSON.stringify(result)); return result.value; };
 const denied = (h, id) => assert.equal(end(h, id)?.error?.code, 'AGY_CHAT_ONLY', JSON.stringify(end(h, id)));

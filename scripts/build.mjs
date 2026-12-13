@@ -34,7 +34,7 @@ host = patchCatalogFreshness(patchOutboundImages(patchSubscriptionQuota(patchCod
 host = 'import * as writing from "./writing-host.js";\nimport * as agy from "./agy-local-plugin.js";\nimport * as codexTaste from "./codex-taste-host.js";\n' + host;
 host = replaceOnce(host, 'const Config = z.object({', `const Config = z.object({
 	codexTaste: z.object({
-		enabled: z.boolean().default(true).volatile().description("Apply GPT with Taste only to Codex and public OpenAI GPT/o-series models."),
+		enabled: z.boolean().default(false).volatile().description("Apply GPT with Taste only to Codex and public OpenAI GPT/o-series models."),
 		rootRole: z.union([z.const("main"), z.const("independent")]).default("main").volatile()
 	}).default({}),
 	remoteQuotaPort: z.union([z.const(0), z.number().step(1).min(1024).max(65535)]).default(REMOTE_QUOTA_DEFAULT_PORT)

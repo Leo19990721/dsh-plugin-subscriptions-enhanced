@@ -795,7 +795,7 @@ test('native local-op steer respects the running ACP and retains attributed hist
   assert.equal(cancelled, 0);
   assert.equal(h.events(id).filter(row => row.type === 'turn/start').length, priorTurns);
   assert.equal(calls(h).length, 2);
-  assert.match(second.prompt[0].text, /Local AI collaboration.*not a human request/u);
+  assert.match(second.prompt[0].text, /Local AI collaboration handoff/u);
   assert.equal(second.prompt[1].text, message);
   assert.deepEqual(h.events(id).findLast(event => event.type === 'user/message').data.source, { kind: 'user', rpcId: requestId });
   workspaceVersion++;
