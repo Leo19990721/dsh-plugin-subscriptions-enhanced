@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
 import { patchAccountRefresh } from './account-refresh-patch.mjs';
 import { patchCatalogFreshness } from './catalog-freshness-patch.mjs';
+import { patchCodexCache } from './codex-cache-patch.mjs';
 import { patchCodexUltrafastClient, patchCodexUltrafastHost } from './codex-ultrafast-patch.mjs';
 import { patchModelsSettings } from './models-settings-patch.mjs';
 import { patchOutboundImages } from './outbound-images-patch.mjs';
@@ -30,7 +31,7 @@ function replaceOnce(source, old, next) {
 host = retireAntigravityHost(host);
 host = patchTransport(host, replaceOnce);
 host = patchAccountRefresh(host, replaceOnce);
-host = patchCatalogFreshness(patchOutboundImages(patchSubscriptionQuota(patchCodexUltrafastHost(host, replaceOnce), replaceOnce), replaceOnce), replaceOnce);
+host = patchCodexCache(patchCatalogFreshness(patchOutboundImages(patchSubscriptionQuota(patchCodexUltrafastHost(host, replaceOnce), replaceOnce), replaceOnce), replaceOnce), replaceOnce);
 host = 'import * as writing from "./writing-host.js";\nimport * as agy from "./agy-local-plugin.js";\nimport * as codexTaste from "./codex-taste-host.js";\n' + host;
 host = replaceOnce(host, 'const Config = z.object({', `const Config = z.object({
 	codexTaste: z.object({
@@ -125,5 +126,5 @@ for (const name of ['subscription-quota.js', 'remote-quota-host.js', 'codex-tast
   await copyFile(join(root, 'src', name), join(root, 'lib', name));
 }
 await copyFile(join(upstream, 'LICENSE'), join(root, 'LICENSE'));
-await writeFile(join(root, 'lib/upstream.json'), JSON.stringify({ name: manifest.name, version: manifest.version, hostSha256, clientSha256, patches: ['Remove legacy Antigravity transport and sign-in', 'Route the Google subscription to local official ACP', 'Codex ultrafast service_tier and /speed command', 'Codex zstd requests and bounded SSE completion for HTTP reuse', 'Hourly CLI version cache invalidation, updated Codex fallback floor, and hiddenModels blacklist', 'Native subagent MCP tools for Gemini', 'Host-only writing policy for ordinary DSH models', 'DSH quota badge positioning compatibility', 'Native Models footer for subscription management', 'local package identity'] }, null, 2) + '\n');
+await writeFile(join(root, 'lib/upstream.json'), JSON.stringify({ name: manifest.name, version: manifest.version, hostSha256, clientSha256, patches: ['Remove legacy Antigravity transport and sign-in', 'Route the Google subscription to local official ACP', 'Codex ultrafast service_tier and /speed command', 'Codex prompt caching via in-input developer messages and in-history system updates', 'Codex zstd requests and bounded SSE completion for HTTP reuse', 'Hourly CLI version cache invalidation, updated Codex fallback floor, and hiddenModels blacklist', 'Native subagent MCP tools for Gemini', 'Host-only writing policy for ordinary DSH models', 'DSH quota badge positioning compatibility', 'Native Models footer for subscription management', 'local package identity'] }, null, 2) + '\n');
 console.log(`Built from ${manifest.name}@${manifest.version}; Google subscription uses official agy ACP.`);

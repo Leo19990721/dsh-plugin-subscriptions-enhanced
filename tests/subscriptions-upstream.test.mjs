@@ -81,7 +81,12 @@ test('bundled GPT keeps the original account, RPC and native LLM stream', async 
           assert.equal(init.headers.authorization, 'Bearer fixture-renewed');
           assert.equal(init.headers['chatgpt-account-id'], account);
           assert.equal(request.model, model);
-          assert.equal(request.instructions, 'Synthetic DSH system prompt.');
+          assert.equal('instructions' in request, false);
+          assert.deepEqual(request.input[0], {
+            type: 'message',
+            role: 'developer',
+            content: [{ type: 'input_text', text: 'Synthetic DSH system prompt.' }],
+          });
           assert.equal(request.stream, true);
           const events = [
             { type: 'response.output_text.delta', item_id: 'message-fixture', delta: 'Fixture reply' },
@@ -131,6 +136,7 @@ test('bundled GPT keeps the original account, RPC and native LLM stream', async 
     assert.equal(plugin.state, 2);
     assert.deepEqual(ctx.llm.listProviders().map(item => item.id), [provider]);
     assert.deepEqual((await ctx.llm.listModels(provider)).map(item => item.id), [model]);
+    assert.equal((await ctx.llm.resolveModelInfo(provider, model)).systemPromptUpdate, 'in-history');
 
     async function rpc(endpoint, payload) {
       const method = `subscriptions-auth.${endpoint}`;

@@ -130,7 +130,16 @@ function denyExternalIo(t) {
     const encoding = new Headers(init.headers).get('content-encoding');
     const body = JSON.parse(encoding === 'zstd' ? zstdDecompressSync(init.body) : init.body);
     assert.equal(body.model, model);
-    assert.equal(body.instructions, 'Synthetic release smoke');
+    if (encoding === 'zstd') {
+      assert.equal('instructions' in body, false);
+      assert.deepEqual(body.input[0], {
+        type: 'message',
+        role: 'developer',
+        content: [{ type: 'input_text', text: 'Synthetic release smoke' }],
+      });
+    } else {
+      assert.equal(body.instructions, 'Synthetic release smoke');
+    }
     assert.equal(body.stream, true);
     encodings.push(encoding);
     const events = [
