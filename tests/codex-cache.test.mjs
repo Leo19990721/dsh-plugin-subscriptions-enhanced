@@ -26,7 +26,7 @@ const helpers = new Function('createHash', `
   const DEFAULT_CODEX_INSTRUCTIONS = "DEFAULT_CODEX_PROMPT";
   class LlmError extends Error {}
   const codexWireEffort = x => x;
-  const toResponsesTools = tools => tools;
+  ${extractFn(hostSource.replace('toResponsesTools(tools, options = {})', 'toResponsesTools(tools, options)'), 'toResponsesTools')}
   ${extractFn(hostSource, 'withToolResultImages')}
   ${extractFn(hostSource, 'toolResultText$1')}
   ${extractFn(hostSource, 'toResponsesInput')}
@@ -34,8 +34,10 @@ const helpers = new Function('createHash', `
   ${extractFn(hostSource, 'reconcileResponsesToolCalls')}
   ${extractFn(hostSource, 'codexDeveloperMessage')}
   ${extractFn(hostSource, 'projectCodexSystemMessages')}
+  ${extractFn(hostSource, 'codexToolProjection')}
+  ${extractFn(hostSource, 'codexProjectedBody')}
   ${extractFn(hostSource, 'codexRequestBody')}
-  return { toResponsesInput, projectCodexSystemMessages, codexRequestBody };
+  return { toResponsesInput, projectCodexSystemMessages, codexRequestBody, codexProjectedBody };
 `)(createHash);
 
 const text = value => ({ type: 'text', text: value });
@@ -159,5 +161,30 @@ test('non-Codex toResponsesInput remains unchanged and Codex/Pool advertise in-h
 
   assert.match(hostSource, /defaultMaxTokens:\s*configured\?\.maxTokens\s*\?\?\s*CODEX_DEFAULT_MAX_TOKENS,\s*systemPromptUpdate:\s*"in-history",/);
   assert.match(hostSource, /resolved\.every\(\(info\)\s*=>\s*info\.systemPromptUpdate\s*===\s*"in-history"\)\s*\?\s*\{\s*systemPromptUpdate:\s*"in-history"\s*\}\s*:\s*\{\}/);
-  assert.match(hostSource, /codexRequestBody\(options,\s*toResponsesInput\(projectCodexSystemMessages\(messages,\s*options\.system\),\s*void 0\),\s*speedTier\)/);
+  assert.match(hostSource, /const body = codexProjectedBody\(options, messages, speedTier\)/);
+});
+
+test('Codex additions use only active projected schemas, preserve replay order and leave the top-level tools stable', () => {
+  const tool = name => ({name, description: name, parameters: {type:'object',properties:{}}});
+  const [first, a, b, c] = ['first','a','b','c'].map(tool);
+  const baseline = [{role:'system',content:[text('rules')]}, {role:'user',content:[text('question')]}];
+  const activate = (id, ...tools) => ({role:'developer', id, content:tools.map(t=>({type:'tool-addition',toolName:t.name}))});
+  const history = {tools:[first],updates:[{messageId:'one',additions:[a,b]}, {messageId:'two',additions:[c]}]};
+  const opts = {model:'gpt-6.3-astra',sessionId:'same',tools:[first,...[a,b,c].map(t=>({...t,deferLoading:true}))],toolHistory:history};
+  const messages = Object.freeze([...baseline,activate('one',a,b),{role:'user',content:[text('next')]},activate('two',c)]);
+  const before = helpers.codexProjectedBody({...opts, tools:[first]}, baseline, 'fast');
+  const after = helpers.codexProjectedBody(opts, messages, 'fast');
+  assert.deepEqual(after.tools,before.tools);
+  assert.deepEqual(after.input.slice(0,2),before.input);
+  assert.deepEqual(after.input.map(i=>i.type),['message','message','additional_tools','message','additional_tools']);
+  assert.deepEqual(after.input[2],{type:'additional_tools',role:'developer',tools:[a,b].map(t=>({type:'function',...t,strict:false}))});
+  assert.deepEqual(after.input[4].tools.map(t=>t.name),['c']);
+  assert.equal(JSON.stringify(after).includes('deferLoading'),false);
+  assert.deepEqual(helpers.codexProjectedBody({...opts,purpose:'compaction'},messages,'fast'), after);
+  for (const body of [helpers.codexProjectedBody(opts,messages,'fast',true), helpers.codexProjectedBody(opts,baseline,'fast'),
+    helpers.codexProjectedBody(opts,[...baseline,activate('forged',a)],'fast'),
+    helpers.codexProjectedBody(opts,[...baseline,{...activate('one',a),role:'user'}],'fast')]) {
+    assert.deepEqual(body.tools.map(t=>t.name),['first','a','b','c']);
+    assert.equal(body.input.some(i=>i.type==='additional_tools'),false);
+  }
 });

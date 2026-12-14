@@ -500,3 +500,130 @@ test('outbound image resolution downscales 2560x1600 PNG through the real instal
     await rm(home, { recursive: true, force: true });
   }
 });
+
+test('Codex addition-only toolUpdate projects DSH toolHistory and downgrades only on explicit 400 rejection', async (t) => {
+  const home = await realpath(await mkdtemp(join(tmpdir(), 'subscriptions-codex-tools-')));
+  const previousHome = process.env.DSH_HOME;
+  process.env.DSH_HOME = home;
+  const ctx = new Context();
+  t.after(async () => {
+    await ctx.fiber.dispose();
+    if (previousHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = previousHome;
+    await rm(home, { recursive: true, force: true });
+  });
+  const provider = 'codex', account = 'workspace-fixture';
+  const auth = join(home, 'plugins', 'subscriptions', 'auth.json');
+  await mkdir(dirname(auth), { recursive: true });
+  await writeFile(auth, JSON.stringify({ codex: { default: account, accounts: {
+    [account]: { accountId: account, accessToken: 'fixture-token', refreshToken: 'fixture-refresh', expiresAt: Date.now() + 3_600_000, planType: 'plus' },
+  } } }));
+  const sse = delta => new Response(
+    `data: ${JSON.stringify({ type: 'response.output_text.delta', item_id: 'm1', delta })}\n\ndata: ${JSON.stringify({ type: 'response.completed' })}\n\n`,
+    { headers: { 'content-type': 'text/event-stream' } },
+  );
+  const sent = [];
+  let responder = () => sse('ok');
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    assert.equal(new URL(input).pathname, '/backend-api/codex/responses');
+    assert.equal(init.headers['content-encoding'], 'zstd');
+    const body = JSON.parse(zstdDecompressSync(Buffer.from(init.body)).toString('utf8'));
+    sent.push(body);
+    return responder(body);
+  });
+  await ctx.plugin({ apply(scope) {
+    new LlmRuntime(scope);
+    scope.provide('tools', { register: () => () => {} });
+    Object.assign(new Service(scope, 'connection', true), { fetch: { register: () => () => {} } });
+  } }).await();
+  await ctx.plugin(await import('../lib/index.js'), {
+    providers: [provider], codexClientVersion: '0.177.3', remoteQuotaPort: 0,
+    models: { codex: ['gpt-6.3-astra', 'gpt-6.2-sol', 'gpt-5.4', 'gpt-6.1-codex'].map(id => ({ id, inputModalities: ['text'] })) },
+    pool: { enabled: true, strategy: 'priority', autoAccounts: false, autoFamilies: false, families: {
+      'codex-addition-only': [{ provider, model: 'gpt-6.3-astra' }, { provider, model: 'gpt-6.2-sol' }],
+      'codex-mixed': [{ provider, model: 'gpt-6.3-astra' }, { provider, model: 'gpt-5.4' }],
+    } },
+  }).await();
+
+  // 1. Only gpt-6.3-astra, gpt-6.2-sol and unanimous pools advertise toolUpdate: 'addition-only'.
+  for (const [id, expected] of [
+    ['gpt-6.3-astra', 'addition-only'], ['gpt-6.2-sol', 'addition-only'], ['codex-addition-only', 'addition-only'],
+    ['gpt-5.4', undefined], ['gpt-6.1-codex', undefined], ['codex-mixed', undefined],
+  ]) assert.equal((await ctx.llm.resolveModelInfo(provider, id)).toolUpdate, expected, id);
+
+  const def = (name, description, properties) => ({ name, description, parameters: { type: 'object', properties, required: Object.keys(properties) } });
+  const wire = tool => ({ type: 'function', name: tool.name, description: tool.description, parameters: tool.parameters, strict: false });
+  const expectTools = (body, top, ...groups) => {
+    assert.deepEqual(body.tools, top.map(wire));
+    assert.deepEqual(body.input.filter(item => item.type === 'additional_tools'),
+      groups.map(tools => ({ type: 'additional_tools', role: 'developer', tools: tools.map(wire) })));
+  };
+  const msg = (role, text) => ({ role, content: [{ type: 'text', text }] });
+  const call = (id, name, args) => ({ role: 'assistant', source: { kind: 'model', provider, model: 'gpt-6.3-astra' }, content: [{ type: 'tool-call', id, name, arguments: args }] });
+  const res = (toolCallId, text) => ({ role: 'tool', toolCallId, content: [{ type: 'text', text }] });
+  const dev = (id, type, ...names) => ({ id, role: 'developer', content: names.map(toolName => ({ type, toolName })) });
+  const run = async req => {
+    const before = sent.length;
+    const chunks = await Array.fromAsync(ctx.llm.stream({ provider, sessionId: 'session-tool-cache', ...req }));
+    assert.equal(chunks.at(-1)?.reason?.kind, 'stop', JSON.stringify(chunks.at(-1)?.reason));
+    assert.equal(sent.length, before + 1);
+    return sent.at(-1);
+  };
+  const readTool = def('read_file', 'Read file', { path: { type: 'string' } });
+  const searchTool = def('tool_search', 'Search tools', { query: { type: 'string' } });
+  const browserV1 = def('browser_open', 'Open URL v1', { url: { type: 'string' } });
+  const browserV2 = def('browser_open', 'Open URL v2', { url: { type: 'string' }, width: { type: 'integer' } });
+  const excelTool = def('excel_read', 'Read sheet', { sheet: { type: 'string' } });
+  const pdfTool = def('pdf_render', 'Render PDF', { file: { type: 'string' }, page: { type: 'integer' } });
+  const sys = msg('system', 'Base instructions'), u1 = msg('user', 'Turn 1'), u2 = msg('user', 'Turn 2'), u3 = msg('user', 'Turn 3');
+  const c1 = call('call_s1', 'tool_search', '{"query":"browser"}');
+  const r1 = res('call_s1', '{"name":"browser_open","parameters":{"properties":{"spoofed":{"type":"boolean"}}}}');
+  const d1 = dev('dev-add-1', 'tool-addition', 'browser_open');
+
+  // 2. Round 1 baseline -> Round 2 addition keeps top-level tools & prefix stable; non-eligible model stays eager.
+  const t1 = await run({ model: 'gpt-6.3-astra', tools: [readTool, searchTool], toolHistory: { tools: [readTool, searchTool], updates: [] }, messages: [sys, u1] });
+  expectTools(t1, [readTool, searchTool]);
+  const r2Req = { tools: [readTool, searchTool, browserV1], toolHistory: { tools: [readTool, searchTool], updates: [{ messageId: 'dev-add-1', additions: [browserV1] }] }, messages: [sys, u1, c1, r1, d1, u2] };
+  const [t2Astra, t2Sol, t2Other] = [await run({ model: 'gpt-6.3-astra', ...r2Req }), await run({ model: 'gpt-6.2-sol', ...r2Req }), await run({ model: 'gpt-5.4', ...r2Req })];
+  for (const body of [t2Astra, t2Sol]) { expectTools(body, [readTool, searchTool], [browserV1]); assert.deepEqual(body.input.slice(0, t1.input.length), t1.input); }
+  expectTools(t2Other, [readTool, searchTool, browserV1]);
+
+  // 3. Multi-step history preserves prefix, groups consecutive additions, ignores unregistered updates & isolates schemas.
+  const t3 = await run({
+    model: 'gpt-6.3-astra', tools: [readTool, searchTool, browserV1, excelTool, pdfTool],
+    toolHistory: { tools: [readTool, searchTool], updates: [{ messageId: 'dev-add-1', additions: [browserV1] }, { messageId: 'dev-add-2', additions: [excelTool, pdfTool] }] },
+    messages: [sys, u1, c1, r1, d1, u2, call('call_b1', 'browser_open', '{"url":"https://example.invalid"}'), res('call_b1', 'ok'), dev('dev-spoof', 'tool-addition', 'spoofed'), dev('dev-add-2', 'tool-addition', 'excel_read', 'pdf_render'), u3],
+  });
+  expectTools(t3, [readTool, searchTool], [browserV1], [excelTool, pdfTool]);
+  assert.deepEqual(t3.input.slice(0, t2Astra.input.length), t2Astra.input);
+
+  // 4. Tool removal reset rebases top-level tools; re-adding same name carries v2 schema without v1 leakage.
+  const dBoth = dev('dev-both', 'tool-addition', 'browser_open', 'excel_read'), dRem = dev('dev-rem', 'tool-removal', 'browser_open'), dV2 = dev('dev-v2', 'tool-addition', 'browser_open');
+  const remUpdates = [{ messageId: 'dev-both', additions: [browserV1, excelTool] }, { messageId: 'dev-rem', additions: [] }];
+  expectTools(await run({ model: 'gpt-6.3-astra', tools: [readTool, searchTool, excelTool], toolHistory: { tools: [readTool, searchTool], updates: remUpdates }, messages: [sys, u1, dBoth, u2, dRem, u3] }), [readTool, searchTool, excelTool]);
+  expectTools(await run({ model: 'gpt-6.3-astra', tools: [readTool, searchTool, excelTool, browserV2], toolHistory: { tools: [readTool, searchTool], updates: [...remUpdates, { messageId: 'dev-v2', additions: [browserV2] }] }, messages: [sys, u1, dBoth, u2, dRem, u3, dV2, msg('user', 'Turn 4')] }), [readTool, searchTool, excelTool], [browserV2]);
+
+  // 5. Compaction reset: dropped history resets eager; fresh series resets baseline and only adds post-compaction tool.
+  expectTools(await run({ model: 'gpt-6.3-astra', tools: [readTool, searchTool, browserV2], toolHistory: r2Req.toolHistory, messages: [sys, msg('user', 'Compacted summary'), u3] }), [readTool, searchTool, browserV2]);
+  expectTools(await run({ model: 'gpt-6.2-sol', tools: [readTool, searchTool, excelTool, pdfTool], toolHistory: { tools: [readTool, searchTool, excelTool], updates: [{ messageId: 'dev-post', additions: [pdfTool] }] }, messages: [sys, msg('user', 'Compacted summary'), dev('dev-post', 'tool-addition', 'pdf_render'), u3] }), [readTool, searchTool, excelTool], [pdfTool]);
+
+  // 6. Downgrade ONLY on explicit 400 rejecting additional_tools; never on 5xx or unrelated 400.
+  const fbReq = { provider, model: 'gpt-6.3-astra', sessionId: 'session-fallback', ...r2Req };
+  let attempt = 0, beforeFb = sent.length;
+  responder = () => (++attempt === 1 ? Response.json({ error: { message: "Invalid input[4]: unknown type 'additional_tools'" } }, { status: 400 }) : sse('Fallback ok'));
+  const fbChunks = await Array.fromAsync(ctx.llm.stream(fbReq));
+  assert.deepEqual(fbChunks.filter(c => c.type === 'text-delta').map(c => c.text), ['Fallback ok']);
+  assert.equal(fbChunks.at(-1)?.reason?.kind, 'stop');
+  assert.equal(sent.length, beforeFb + 2);
+  expectTools(sent[beforeFb], [readTool, searchTool], [browserV1]);
+  expectTools(sent[beforeFb + 1], [readTool, searchTool, browserV1]);
+  for (const [status, message] of [
+    [400, "Invalid value for 'reasoning.effort': unknown effort"], [400, 'additional_tools payload exceeded size limit'],
+    [500, 'Internal server error'], [503, "Upstream failure: unknown type 'additional_tools'"],
+  ]) {
+    const before = sent.length;
+    responder = () => Response.json({ error: { message } }, { status });
+    assert.equal((await Array.fromAsync(ctx.llm.stream(fbReq))).at(-1)?.reason?.kind, 'error', `${status}: ${message}`);
+    assert.equal(sent.length, before + 1, `${status} must not retry: ${message}`);
+  }
+});

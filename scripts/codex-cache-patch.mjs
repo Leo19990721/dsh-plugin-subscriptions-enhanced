@@ -44,6 +44,43 @@ function projectCodexSystemMessages(messages, system) {
 	}
 	return sawSystem ? out : [codexDeveloperMessage(DEFAULT_CODEX_INSTRUCTIONS), ...out];
 }
+/** DSH rebases the baseline on removals and schema changes. Only move a
+* declaration the Host actually projected, at its durable activation block.
+* Never trust a schema from tool output, user text, or a stale history entry.
+* https://developers.openai.com/api/docs/guides/tools-tool-search/#add-tools-at-a-specific-point-in-the-input
+*/
+function codexToolProjection(options, messages) {
+	const eager = { tools: options.tools };
+	if (!options.tools?.some(tool => tool.deferLoading) || !options.toolHistory?.updates?.length) return eager;
+	const deferred = new Map(options.tools.filter(tool => tool.deferLoading).map(tool => [tool.name, tool]));
+	const updates = new Map(options.toolHistory.updates.map(update => [update.messageId, new Set(update.additions.map(tool => tool.name))]));
+	const groups = new Map();
+	const moved = new Set();
+	for (const message of messages) {
+		if (message.role !== "developer") continue;
+		const allowed = updates.get(message.id);
+		let group;
+		for (const block of message.content) {
+			if (block.type !== "tool-addition") {
+				group = void 0;
+				continue;
+			}
+			const tool = deferred.get(block.toolName);
+			if (!tool || !allowed?.has(tool.name) || moved.has(tool.name)) return eager;
+			if (!group) groups.set(block, group = []);
+			group.push(tool);
+			moved.add(tool.name);
+		}
+	}
+	if (!moved.size || moved.size === options.tools.length) return eager;
+	return { tools: options.tools.filter(tool => !moved.has(tool.name)), groups };
+}
+function codexProjectedBody(options, messages, speedTier, eager = false) {
+	const projected = projectCodexSystemMessages(messages, options.system);
+	const plan = eager ? { tools: options.tools } : codexToolProjection(options, projected);
+	const resolved = toResponsesInput(projected, void 0, void 0, plan.groups);
+	return codexRequestBody({ ...options, tools: plan.tools }, resolved, speedTier);
+}
 `;
 
 export function patchCodexCache(host, replaceOnce) {
@@ -108,10 +145,47 @@ export function patchCodexCache(host, replaceOnce) {
 }`
   );
 
-  // 2. Project system messages in place into `developer` messages for CodexAdapter only.
+  // 2. Preserve the existing single pass, including the placement of tool images.
+  // Only Codex supplies the optional identity map. Other Responses routes are untouched.
+  replace('function toResponsesInput(messages, system, reasoningFor) {',
+    'function toResponsesInput(messages, system, reasoningFor, codexGroups) {');
+  replace(`\t\t\tcase "tool-call": {
+\t\t\t\tflushMessage();
+\t\t\t\tconst encrypted = reasoningFor?.(String(block.id));`,
+    `\t\t\tcase "tool-addition": {
+\t\t\t\tconst group = role === "developer" && codexGroups?.get(block);
+\t\t\t\tif (group) {
+\t\t\t\t\tflushMessage();
+\t\t\t\t\tinput.push({ type: "additional_tools", role: "developer", tools: toResponsesTools(group, { strict: false }) });
+\t\t\t\t}
+\t\t\t\tbreak;
+\t\t\t}
+\t\t\tcase "tool-call": {
+\t\t\t\tflushMessage();
+\t\t\t\tconst encrypted = reasoningFor?.(String(block.id));`);
   replace(
-    '\t\tconst body = codexRequestBody(options, toResponsesInput(messages, options.system), speedTier);',
-    '\t\tconst body = codexRequestBody(options, toResponsesInput(projectCodexSystemMessages(messages, options.system), void 0), speedTier);'
+    '\t\tconst body = codexRequestBody(options, toResponsesInput(messages, options.system), speedTier);\n\t\treturn proxiedFetch(CODEX_API_URL, {',
+    '\t\tconst body = codexProjectedBody(options, messages, speedTier);\n\t\tconst send = async (body) => proxiedFetch(CODEX_API_URL, {'
+  );
+  replace(
+    `\t\t\tbody: await compressCodexBody(JSON.stringify(body)),
+\t\t\tsignal
+\t\t});`,
+    `\t\t\tbody: await compressCodexBody(JSON.stringify(body)),
+\t\t\tsignal
+\t\t});
+\t\tconst response = await send(body);
+\t\t// Downgrade only a definitive protocol rejection, never a timeout,
+\t\t// streamed failure, authentication challenge or quota response.
+\t\tif ((response.status === 400 || response.status === 422) && body.input.some(item => item.type === "additional_tools")) {
+\t\t\tconst detail = await response.clone().text().catch(() => "");
+\t\t\tif (/\\badditional_tools\\b/i.test(detail) && /unsupported|not supported|unknown|invalid (?:type|value)|not (?:allowed|permitted)/i.test(detail)) {
+\t\t\t\tawait response.body?.cancel().catch(() => {});
+\t\t\t\tsignal?.throwIfAborted();
+\t\t\t\treturn send(codexProjectedBody(options, messages, speedTier, true));
+\t\t\t}
+\t\t}
+\t\treturn response;`
   );
 
   // 3. Advertise in-history system updates on Codex models and unanimous pools.
@@ -120,6 +194,7 @@ export function patchCodexCache(host, replaceOnce) {
 \t\t\t...reasoning === void 0 ? {} : { reasoning }`,
     `\t\t\tdefaultMaxTokens: configured?.maxTokens ?? CODEX_DEFAULT_MAX_TOKENS,
 \t\t\tsystemPromptUpdate: "in-history",
+\t\t\t...model === "gpt-6.3-astra" || model === "gpt-6.2-sol" ? { toolUpdate: "addition-only" } : {},
 \t\t\t...reasoning === void 0 ? {} : { reasoning }`
   );
   replace(
@@ -127,6 +202,7 @@ export function patchCodexCache(host, replaceOnce) {
 \t\t\t\t...reasoning === void 0 ? {} : { reasoning },`,
     `\t\t\t\t...maxTokens.length > 0 ? { defaultMaxTokens: Math.min(...maxTokens) } : {},
 \t\t\t\t...resolved.every((info) => info.systemPromptUpdate === "in-history") ? { systemPromptUpdate: "in-history" } : {},
+\t\t\t\t...resolved.every((info) => info.toolUpdate === "addition-only") ? { toolUpdate: "addition-only" } : {},
 \t\t\t\t...reasoning === void 0 ? {} : { reasoning },`
   );
 

@@ -2,6 +2,10 @@
 
 基于 [V1ki/dsh-plugin-subscriptions 0.9.13](https://github.com/V1ki/dsh-plugin-subscriptions) 的 MIT 增强版。
 
+## Codex 工具缓存
+
+`0.4.48` 起，Astra、Sol 使用 DSH 的 `addition-only` 工具历史。ToolSearch 新增的工具通过 Responses `additional_tools` 在历史中激活，之前的工具声明保持不变。移除工具、替换定义或历史不完整时由宿主重建声明；服务明确拒收增量协议时退回完整声明。仅改变出站格式，工具授权和执行仍由 DSH 管理。缓存能否命中以服务端用量回执为准。
+
 ## 在 DSH 用本机 Gemini 干活
 
 自 `0.3.5` 起，DSH 接口包的 peer 依赖不设版本区间，本机 `agy.exe` 也不再限定版本或文件摘要。请使用从 Google 安装的 Windows x64 CLI；运行时仍检查本机路径和 ACP 协议。在原来的聊天模型菜单或 `/model` 里选择 **Google Antigravity** 下的模型。自 `0.4.22` 起，官方目录中可用的 Claude Opus 和 Claude Sonnet 也可在普通模式选择；写作模式仍只使用 Gemini。接入只走[官方 `agy acp`](https://antigravity.google/docs/ide/extensions/acp/)，没有旧私有直连备用通道。
