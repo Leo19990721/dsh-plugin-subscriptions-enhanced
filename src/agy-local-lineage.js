@@ -56,6 +56,8 @@ function endRun(runIndex, runId) {
   const run = runIndex.get(runId);
   runIndex.delete(runId);
   if (!run) return;
+  clearTimeout(run.orphanTimer);
+  run.orphanTimer = undefined;
   // Native publication follows settlement insertion. Later activations never
   // inherit the classification from this exact run.
   run.ended = true;
@@ -237,8 +239,9 @@ export function installAgyLineage(ctx, matchesBackground = () => false, schedule
     if (!root || !messages.length) return false;
     const entries = trees.get(root);
     const member = agent !== root && entries?.get(agent.id);
+    const matchesRun = Boolean(member?.run && !member.run.ended && runs.get(agent) === member.run);
     const liveChild = agent !== root && hasRootAuthority(root) && agent.session.header.origin === 'subagent';
-    if (agent !== root && member?.agent !== agent && !liveChild
+    if (agent !== root && !matchesRun && !liveChild
       && !messages.every(message => ['trusted', 'scheduled', 'goal'].includes(callbackOf(agent, message)) || relayAuthority(agent, message))) return false;
     const admission = admissions.get(agent);
     return messages.every(message => {
@@ -492,8 +495,16 @@ export function installAgyLineage(ctx, matchesBackground = () => false, schedule
     }
     if (child) runs.set(child, run);
     runIndex.set(runId, run);
-    entries.set(id, { agent: child, parent: parentSessionId, run, initialAuthorized, initial: initial?.id });
+    entries.set(id, { parent: parentSessionId, run, initialAuthorized, initial: initial?.id });
     trees.set(root, entries);
+  }, { global: true });
+  observe('agent/disposed', ({ agent } = {}) => {
+    const run = agent && runs.get(agent);
+    if (!run || run.ended || run.orphanTimer) return;
+    run.orphanTimer = setTimeout(() => {
+      run.orphanTimer = undefined;
+      if (!run.ended && runIndex.get(run.id) === run) endRun(runIndex, run.id);
+    }, 10_000).unref();
   }, { global: true });
   observe('subagent/end', ({ runId }) => endRun(runIndex, runId), { global: true });
   function authorize(agent, messages, boundary) {

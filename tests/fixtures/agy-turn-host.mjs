@@ -98,7 +98,7 @@ function fakeSessionFactory({ root, cwd, configurations, acpConfig, acpCalls, ac
           const update = text => delta({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } });
           for (const old of lateReplay ?? []) update(old);
            lateReplay = undefined;
-           const reply = (stopReason = 'end_turn') => result({ stopReason });
+           const reply = (stopReason = 'end_turn', extra) => result({ stopReason, ...(extra && typeof extra === 'object' ? extra : {}) });
           const prompt = apis.acpPrompt ?? acpPrompt;
           const ask = (permissionId, toolCall, options = [{ kind: 'allow_once', optionId: 'allow' }, { kind: 'reject_once', optionId: 'deny' }]) => child.send({
             id: permissionId, method: 'session/request_permission', params: { sessionId: id, toolCall, options },

@@ -3,8 +3,9 @@ import { constants, createWriteStream } from 'node:fs';
 import { link, lstat, mkdir, mkdtemp, open, readFile, readdir, realpath, rename, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { basename, dirname, join, relative, isAbsolute, resolve, sep } from 'node:path';
+import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { isLocalAgyPath, sameAgyPath } from './agy-launch.js';
+import { agyPathKey, isLocalAgyPath, sameAgyPath } from './agy-launch.js';
 
 const absent = error => error?.code === 'ENOENT';
 const skippableFsError = error => ['ENOENT', 'ENOTDIR', 'ELOOP', 'EPERM', 'EACCES', 'EBUSY', 'UNKNOWN'].includes(error?.code);
@@ -197,8 +198,14 @@ export async function inventoryAgyWorkspace({ cwd, agentsFile, agentsHome, globa
     return entry ? { ...entry, scope: candidate.scope, label: candidate.label } : undefined;
   }));
   const merged = new Map();
-  for (const source of [userAgents, userGrouped, global, workspaceAgents, workspace]) {
-    for (const [key, skill] of source) merged.set(key, skill);
+  for (const [scope, source] of [
+    ['agents-user', userAgents],
+    ['dsh-user', userGrouped],
+    ['dsh-global', global],
+    ['workspace-agents', workspaceAgents],
+    ['workspace-dsh', workspace],
+  ]) {
+    for (const [key, skill] of source) merged.set(key, { ...skill, sourceScope: scope });
   }
   const rules = resolvedRules.filter(Boolean);
   const hash = createHash('sha256');
@@ -211,7 +218,8 @@ export async function inventoryAgyWorkspace({ cwd, agentsFile, agentsHome, globa
     if (!entries.some(entry => sameAgyPath(entry.name, 'SKILL.md') && entry.file)) throw new Error('Skill definition changed');
     record(['skill', skill.name]);
     for (const entry of entries) record(entry);
-    skills.push({ name: skill.name, entries });
+    const sourcePath = skill.path ?? skill.file?.path;
+    skills.push({ name: skill.name, sourceScope: skill.sourceScope, sourcePath: sourcePath ? agyPathKey(sourcePath) : '', entries });
   }
   signal?.throwIfAborted();
   const skillsFingerprint = hash.copy().digest('hex');
@@ -233,9 +241,125 @@ async function useSourceFile({ path, stamp: expected }, use, identify = stamp) {
     };
     if (!await unchanged() || !await checkPath()) throw new Error('Workspace context source changed');
     const result = await use(handle);
-    if (!await unchanged()) throw new Error('Workspace context source changed');
+    if (!await unchanged() || !await checkPath()) throw new Error('Workspace context source changed');
     return result;
   } finally { await handle.close(); }
+}
+
+export const AGY_WORKSPACE_CONTENT_BUDGET_BYTES = 8 * 1024 * 1024;
+const WORKSPACE_HASH_CHUNK_BYTES = 64 * 1024;
+const SKILL_MARKER_CONTENT_VERSION = 2;
+const SHA256_HEX = /^[0-9a-f]{64}$/u;
+
+function ruleContentEntry(file, digest) {
+  return ['rule', file.scope, file.label ?? 'AGENTS.md', agyPathKey(file.path), digest];
+}
+function skillHeaderEntry(skill) {
+  return ['skill', skill.name, skill.sourceScope ?? '', skill.sourcePath ?? ''];
+}
+function skillFileEntry(name, file, digest) {
+  return ['file', name, file?.path ? agyPathKey(file.path) : '', digest];
+}
+
+async function hashHandleWithinBudget(handle, budget, signal) {
+  signal?.throwIfAborted();
+  const st = await handle.stat({ bigint: true });
+  if (st.size > BigInt(budget.remaining)) {
+    budget.exceeded = true;
+    return undefined;
+  }
+  const digest = createHash('sha256');
+  const chunk = Buffer.allocUnsafe(Math.min(WORKSPACE_HASH_CHUNK_BYTES, Math.max(1, Number(st.size))));
+  let offset = 0;
+  for (;;) {
+    signal?.throwIfAborted();
+    const { bytesRead } = await handle.read(chunk, 0, chunk.length, offset);
+    if (bytesRead === 0) break;
+    offset += bytesRead;
+    budget.remaining -= bytesRead;
+    if (budget.remaining < 0) {
+      budget.exceeded = true;
+      return undefined;
+    }
+    digest.update(chunk.subarray(0, bytesRead));
+  }
+  return digest.digest('hex');
+}
+
+function combineWorkspaceContentDigest(inventory, ruleDigests, skillsContentDigest) {
+  if (!ruleDigests || typeof skillsContentDigest !== 'string') return undefined;
+  const hash = createHash('sha256');
+  hash.update(JSON.stringify(['skills-content', skillsContentDigest]) + '\n');
+  for (let i = 0; i < inventory.rules.length; i++) {
+    const digest = ruleDigests[i];
+    if (typeof digest !== 'string') return undefined;
+    hash.update(JSON.stringify(ruleContentEntry(inventory.rules[i], digest)) + '\n');
+  }
+  return hash.digest('hex');
+}
+
+export async function readAgyRulesWithContent(inventory, { signal, maxBytes = AGY_WORKSPACE_CONTENT_BUDGET_BYTES } = {}) {
+  const budget = { remaining: maxBytes, exceeded: false };
+  const sections = [];
+  const digests = [];
+  for (const file of inventory.rules) {
+    signal?.throwIfAborted();
+    const raw = await useSourceFile(file, handle => handle.readFile());
+    if (!budget.exceeded) {
+      budget.remaining -= raw.byteLength;
+      if (budget.remaining < 0) budget.exceeded = true;
+      else digests.push(createHash('sha256').update(raw).digest('hex'));
+    }
+    const body = raw.toString('utf8');
+    if (body.trim()) sections.push(`## ${file.scope} instructions (${file.label ?? 'AGENTS.md'})\n\n${body}`);
+  }
+  return {
+    sections,
+    ruleDigests: budget.exceeded ? undefined : digests,
+    remainingBytes: Math.max(0, budget.remaining),
+  };
+}
+
+async function computeSkillsContentDigest(inventory, budget, signal) {
+  if (budget.exceeded) return undefined;
+  const hash = createHash('sha256');
+  for (const skill of inventory.skills) {
+    signal?.throwIfAborted();
+    hash.update(JSON.stringify(skillHeaderEntry(skill)) + '\n');
+    for (const { name, file } of skill.entries) {
+      signal?.throwIfAborted();
+      if (!file) {
+        hash.update(JSON.stringify(['dir', name]) + '\n');
+        continue;
+      }
+      const digest = await useSourceFile(file, handle => hashHandleWithinBudget(handle, budget, signal));
+      if (!digest || budget.exceeded) return undefined;
+      hash.update(JSON.stringify(skillFileEntry(name, file, digest)) + '\n');
+    }
+  }
+  return hash.digest('hex');
+}
+
+/** Independent bounded content digest for ACP process reuse; fails closed to undefined on any error or budget overflow. */
+export async function computeAgyWorkspaceContentFingerprint(inventory, { signal, maxBytes = AGY_WORKSPACE_CONTENT_BUDGET_BYTES, ruleDigests, skillsContentDigest } = {}) {
+  signal?.throwIfAborted();
+  const budget = { remaining: maxBytes, exceeded: false };
+  let resolvedRuleDigests = ruleDigests;
+  if (!resolvedRuleDigests) {
+    resolvedRuleDigests = [];
+    for (const file of inventory.rules) {
+      signal?.throwIfAborted();
+      const digest = await useSourceFile(file, handle => hashHandleWithinBudget(handle, budget, signal));
+      if (!digest || budget.exceeded) return undefined;
+      resolvedRuleDigests.push(digest);
+    }
+  }
+  let resolvedSkillsDigest = skillsContentDigest;
+  if (resolvedSkillsDigest === null) return undefined;
+  if (typeof resolvedSkillsDigest !== 'string') {
+    resolvedSkillsDigest = await computeSkillsContentDigest(inventory, budget, signal);
+  }
+  return combineWorkspaceContentDigest(inventory, resolvedRuleDigests, resolvedSkillsDigest);
 }
 
 export async function readAgyRules(inventory) {
@@ -471,7 +595,7 @@ async function mirrorFingerprint(dir, signal) {
 const skillMirrorPaths = settingsDir => [join(settingsDir, 'skills'), join(dirname(settingsDir), 'config', 'skills')];
 
 /** Materialize the inventory in the private agy home before the CLI scans it. */
-export async function syncAgySkills(inventory, settingsDir, signal) {
+export async function syncAgySkills(inventory, settingsDir, signal, { maxContentBytes = AGY_WORKSPACE_CONTENT_BUDGET_BYTES } = {}) {
   if (!await ordinaryAgyDirectory(settingsDir)) throw new Error('Unsafe Antigravity settings directory');
   const [legacy, migrated] = skillMirrorPaths(settingsDir);
   const legacyEntry = await entryAt(legacy), migratedEntry = await entryAt(migrated);
@@ -491,27 +615,67 @@ export async function syncAgySkills(inventory, settingsDir, signal) {
     if (marker?.source === inventory.skillsFingerprint && typeof marker.mirror === 'string'
       && marker.mirror === await mirrorFingerprint(skills, signal).catch(error => { if (!skippableFsError(error)) throw error; })) {
       signal.throwIfAborted();
-      return;
+      if (marker.contentVersion === SKILL_MARKER_CONTENT_VERSION
+        && typeof marker.content === 'string' && SHA256_HEX.test(marker.content)
+        && Number.isSafeInteger(marker.contentBytes) && marker.contentBytes >= 0) {
+        return marker.contentBytes <= maxContentBytes
+          ? { skillsContentDigest: marker.content }
+          : { skillsContentDigest: null };
+      }
+      return {};
     }
   }
+  const budget = { remaining: maxContentBytes, exceeded: false, used: 0 };
+  const contentHash = createHash('sha256');
   const stage = await mkdtemp(join(targetParent, '.dsh-skills-'));
   try {
     await writeFile(join(stage, mirrorMarker), '', { flag: 'wx' });
     for (const skill of inventory.skills) {
       signal.throwIfAborted();
+      if (!budget.exceeded) contentHash.update(JSON.stringify(skillHeaderEntry(skill)) + '\n');
       const target = join(stage, skill.name);
       await mkdir(target);
       for (const { name, file } of skill.entries) {
         signal.throwIfAborted();
         const path = join(target, name);
-        if (file) await useSourceFile(file, handle => pipeline(handle.createReadStream({ autoClose: false }),
-          createWriteStream(path, { flags: 'wx' }), { signal }));
-        else await mkdir(path);
+        if (file) {
+          let fileHash = budget.exceeded ? undefined : createHash('sha256');
+          await useSourceFile(file, handle => {
+            const tap = new Transform({
+              transform(chunk, _enc, cb) {
+                if (fileHash && !budget.exceeded) {
+                  budget.remaining -= chunk.byteLength;
+                  budget.used += chunk.byteLength;
+                  if (budget.remaining < 0) {
+                    budget.exceeded = true;
+                    fileHash = undefined;
+                  } else {
+                    fileHash.update(chunk);
+                  }
+                }
+                cb(null, chunk);
+              },
+            });
+            return pipeline(handle.createReadStream({ autoClose: false }), tap, createWriteStream(path, { flags: 'wx' }), { signal });
+          });
+          if (fileHash && !budget.exceeded) contentHash.update(JSON.stringify(skillFileEntry(name, file, fileHash.digest('hex'))) + '\n');
+        } else {
+          if (!budget.exceeded) contentHash.update(JSON.stringify(['dir', name]) + '\n');
+          await mkdir(path);
+        }
       }
     }
     signal.throwIfAborted();
-    await writeFile(join(stage, mirrorMarker), JSON.stringify({ source: inventory.skillsFingerprint,
-      mirror: await mirrorFingerprint(stage, signal) }) + '\n');
+    const skillsContentDigest = budget.exceeded ? undefined : contentHash.digest('hex');
+    await writeFile(join(stage, mirrorMarker), JSON.stringify({
+      source: inventory.skillsFingerprint,
+      mirror: await mirrorFingerprint(stage, signal),
+      ...(skillsContentDigest !== undefined ? {
+        contentVersion: SKILL_MARKER_CONTENT_VERSION,
+        content: skillsContentDigest,
+        contentBytes: budget.used,
+      } : {}),
+    }) + '\n');
     signal.throwIfAborted();
     const previous = existing ? join(targetParent, `.dsh-skills-previous-${randomUUID()}`) : undefined;
     // Keep an unowned existing directory as a reversible backup, never recursively delete it.
@@ -522,6 +686,7 @@ export async function syncAgySkills(inventory, settingsDir, signal) {
       throw error;
     }
     if (owned) await rm(previous, { recursive: true, force: true, maxRetries: 2 });
+    return skillsContentDigest !== undefined ? { skillsContentDigest } : { skillsContentDigest: null };
   } finally {
     await rm(stage, { recursive: true, force: true });
   }

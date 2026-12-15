@@ -21,24 +21,30 @@ function isDirectExecution() {
 
 // Private per-process preflight. This endpoint returns a decision only;
 // it neither returns file contents nor grants ACP permission.
-export async function openAgyFileHook({ readOnly, reason }, check) {
+export async function openAgyFileHook({ readOnly, reason, captureLease }, check) {
   const key = randomUUID();
   const server = createServer(async (req, res) => {
     if (req.method !== 'POST' || req.url !== `/${key}`) { res.writeHead(403).end(); return; }
+    // Pin the originating turn lease before reading the async request body so a
+    // slow request from a retired or parked turn cannot borrow a later turn's access.
     const ended = new AbortController();
     res.on('close', () => ended.abort());
     const signal = AbortSignal.any([ended.signal, AbortSignal.timeout(timeoutMs - 1_000)]);
     try {
+      const lease = captureLease ? captureLease() : true;
+      if (!lease) { res.writeHead(403).end(); return; }
       let bytes = 0;
       const parts = [];
       for await (const part of req) {
         if ((bytes += part.length) > 128 * 1024) { res.writeHead(413).end(); return; }
         parts.push(part);
       }
+      if (captureLease && captureLease() !== lease) { res.writeHead(403).end(); return; }
       const { read, paths } = JSON.parse(Buffer.concat(parts));
       const allowed = (read === true || read === false && !readOnly) && Array.isArray(paths) && paths.length >= 1 && paths.length <= 2
-        && paths.every(path => typeof path === 'string') && await check(paths, read, signal);
-      if (!res.destroyed) res.writeHead(allowed && !signal.aborted ? 204 : 403).end();
+        && paths.every(path => typeof path === 'string') && await check(paths, read, signal, lease);
+      const stillValid = !captureLease || captureLease() === lease;
+      if (!res.destroyed) res.writeHead(allowed && stillValid && !signal.aborted ? 204 : 403).end();
     } catch { if (!res.destroyed) res.writeHead(403).end(); }
   });
   await listenLocalHttp(server);

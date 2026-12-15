@@ -1,5 +1,13 @@
 # Subscriptions Enhanced
 
+## 0.4.49
+
+- 修复 Google Antigravity 缓存统计口径：修正 `agyUsage` 对 `inputTokens` 重复扣减 `cachedReadTokens` 的问题，同时将原生窗口占用映射和真实多步累计消耗拆分为双通道；原生 `usage` 保持单请求上下文窗口安全边界（无窗口样本且累计超限时不再灌入数百万 Token），真实累计四桶通过适配器私有 `replayState.response.agyUsage`（v1）无损透传并区分 `reported` / `context-only`，背景波次不再被误计为零命中冷启动。
+- 分级优化 Antigravity ACP 空闲保活策略：主会话空闲回收由 10 分钟延长至 60 分钟；正常结案（`subagent/end` 为 `completed`）的本地子代理不再在释放句柄瞬间强杀 ACP 进程，改为经过严格状态机（`attached → pendingPark → parked → claiming`）受控停泊 10 分钟（上限 16 个 LRU 淘汰），复派时零重建零 `session/resume` 温复用。
+- 加固停泊安全围栏：MCP 回环桥改为按每轮 `turn.agent.ctx` 实时解析工具管线并统计全量在途请求/权限校验，文件钩子在读取异步请求体前固定租约并双端复核，`agy-local-lineage` 结案清理子代理强引用，长寿进程/监听/定时器脱离请求 `AsyncLocalStorage`；停泊期间若发生后台更新、权限请求、会话归档/停止、父根释放、登录切换、热卸载或未确认结案，一律 fail-closed 立即淘汰。
+- 提升 Antigravity 会话稳定性：新增有界（8 MiB）工作区规则/技能内容摘要复用键，忽略同内容改写或时间戳变动导致的无谓重建；规范工具声明键序；`full` 模式下工作区根目录或额外可写目录变动不再触发无谓重建（受限模式及 `samePolicy` 校验不变）。
+- 新增可选白名单结构化缓存诊断日志（`agy-cache-diag`），记录打开模式、变更字段名、冷启动标志及用量一致性，严格禁止输出原始会话 ID、路径、指纹或消息正文。
+
 ## 0.4.42
 
 - 适配 DSH 0.3.0-rc.1 附件缩放目标字段（`maxImageBytes`、`imageTargetBytes`），同时保留旧版字段（`maxPixels`、`maxBytes`）兼容。修复 Google Antigravity 会话发送长边超过 2048px 的全屏截图时报错 `AGY_ATTACHMENT_UNAVAILABLE` 的问题。

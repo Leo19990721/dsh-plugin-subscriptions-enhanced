@@ -1,6 +1,7 @@
-import { AsyncLocalStorage } from 'node:async_hooks';
+import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks';
 import { stat } from 'node:fs/promises';
 import { join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { agyStateKey } from './agy-local-lifecycle.js';
 import { agyReadOnlyRef, isAgyReadOnlyRefPath, matchesAgyReadOnlyRef, withinAgyWritableRoots } from './agy-local-storage.js';
 import { LlmAdapter, LlmError, createUserMessage, resolveRetryPolicy, isAgentLoopRequest } from '@deepseek-ai/dsh-llm';
@@ -8,12 +9,13 @@ import { agyHostRoot, auxiliaryPrompt, backgroundSummary, carriedLocalSubmission
   isLocalCollaboration, prepareLocalHistory, localPrompt, localSubmissionContent, localSubmissions, previousLocalAttachments, readCurrentGoal,
   verifyLocalAttachment } from './agy-local-context.js';
 import { backgroundEvent, backgroundWave, trackAgyTool } from './agy-local-background.js';
+import { createCorrelationId, emitAgyDiagnostic } from './agy-local-diagnostics.js';
 import { agyMcpDeclarations, agyMcpTerminalTools, agyMcpTools, captureAgyToolSet, openAgyMcp } from './agy-local-mcp.js';
 import { isAgyClaudeModel, isLocalAgyModel } from './agy-identity.js';
 import { normalizeGoogleQuota, peekGoogleQuota, shouldRefreshGoogleQuota } from './subscription-quota.js';
 import { redactRemoteGoogleQuota, remoteGoogleQuotaView } from './remote-quota-host.js';
 import { resolveAgyPresetPersona } from './agy-local-persona.js';
-import { agyProgress, agyQuotaReset, agyUsage } from './agy-local-progress.js';
+import { agyProgress, agyQuotaReset, agyUsageEnvelope } from './agy-local-progress.js';
 import { AGY_TOOL_RECORD, rememberAgyTool } from './agy-local-tool-data.js';
 import { AgyAcpError, AgyAcpErrorCode as ACP } from './agy-acp-client.js';
 import { createLocalAgy } from './agy-local-runtime.js';
@@ -31,7 +33,10 @@ const READY_CATALOG_RECHECK_MS = 60 * 60_000;
 const UNAVAILABLE_RECHECK_MS = 5 * 60_000;
 const SIGNED_OUT_RECHECK_MS = 10 * 60_000;
 const MISSING_CLI_RECHECK_MS = 15 * 60_000;
-const ACP_IDLE_MS = 10 * 60_000;
+const ACP_MAIN_IDLE_MS = 60 * 60_000;
+const ACP_SUBAGENT_IDLE_MS = 10 * 60_000;
+const MAX_PARKED_SUBAGENTS = 16;
+const SUBAGENT_PARK_END_TIMEOUT_MS = 2_000;
 const GC_START_DELAY_MS = 30_000;
 const GC_INTERVAL_MS = 60 * 60_000;
 // Cordis 4 ships FiberState as an erased const enum.
@@ -137,6 +142,18 @@ async function prepareLocalModel(session, { model, reasoningEffort }, signal, de
   await session.prepare({ model, reasoningEffort: effectiveEffort }, signal);
 }
 const composedPreset = agent => agent.ctx.get('agentPresets')?.composedPreset(agent.ctx);
+function canonicalizeJson(value) {
+  if (Array.isArray(value)) return value.map(canonicalizeJson);
+  if (value !== null && typeof value === 'object') {
+    const out = Object.create(null);
+    for (const key of Object.keys(value).sort()) {
+      const entry = value[key];
+      if (entry !== undefined) out[key] = canonicalizeJson(entry);
+    }
+    return out;
+  }
+  return value;
+}
 const canLoadFallback = error => ['history-unavailable', 'history-too-large', 'RPC_ERROR', 'invalid-session',
   'config-unconfirmed', 'catalog-unavailable'].includes(error?.code);
 const cancelledPermission = { outcome: { outcome: 'cancelled' } };
@@ -326,11 +343,30 @@ function createHostOwner(root) {
 /** Install an ordinary DSH adapter; it owns the ACP process, not the chat surface. */
 export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(config, { logger: ctx.logger }), authorize = () => true) {
   const pluginLifetime = new AbortController();
+  const hostAsync = new AsyncResource('subscriptions-enhanced.agy-host');
   const root = agyHostRoot(ctx);
   const logger = ctx.logger;
   const agents = ctx.get?.('agents'), sessions = ctx.get?.('sessions');
   const owner = root[hostOwner] ??= createHostOwner(root);
   owner.undispatched ??= new Map();
+  owner.authEpoch ??= 0;
+  const activeSubagentRuns = new Map();
+  const endedSubagentRuns = new Map();
+  const isArchivedSession = sessionId => {
+    if (!sessionId) return false;
+    const archived = ctx.get?.('workspaceRegistry')?.archivedSessionIds;
+    if (archived instanceof Set) return archived.has(sessionId);
+    return Array.isArray(archived) && archived.includes(sessionId);
+  };
+  const resolveRootSessionId = agent => {
+    if (!agent) return undefined;
+    try {
+      const subagentsService = agent.ctx?.get?.('subagents') ?? ctx.get?.('subagents');
+      const rootAgent = agent.session?.header?.origin === 'subagent' ? subagentsService?.rootOf?.(agent) : agent;
+      if (rootAgent?.id) return rootAgent.id;
+    } catch { /* Detached or unowned native child. */ }
+    return agent.session?.header?.parentSession ?? agent.id;
+  };
   const bindingKey = id => config.dataDir ? agyPathKey(join(config.dataDir, agyStateKey(id), 'binding.json')) : id;
   function readUndispatched(id, turn, createdAt) {
     const key = bindingKey(id);
@@ -386,7 +422,12 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
   const chats = new Map();
   const closingChats = new Set();
   const checkpointWrites = new Set();
-  const generation = { chats, retire: abandon, authBusy: () => authInFlight, terminate, shutdown: hardShutdown };
+  let auxiliaryInFlight = 0;
+  const generation = {
+    chats, retire: abandon, closeIdle: closeIdleChat,
+    authBusy: () => authInFlight, auxiliaryBusy: () => auxiliaryInFlight > 0,
+    terminate, shutdown: hardShutdown,
+  };
   const authBusy = () => [...owner.generations].some(item => item.authBusy());
   const rootListeners = [];
   let shutdown, disposal, stopping, released;
@@ -526,10 +567,24 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
     return { status, modelCount: catalog?.length ?? 0 };
   }
 
+  const detached = fn => hostAsync.runInAsyncScope(fn);
+  const pruneEndedSubagentRuns = () => {
+    const cutoff = Date.now() - 15_000;
+    for (const [key, entry] of endedSubagentRuns) {
+      if (entry.at < cutoff || endedSubagentRuns.size > 64) endedSubagentRuns.delete(key);
+    }
+  };
+  function clearChatTimers(chat) {
+    clearTimeout(chat.idleTimer);
+    chat.idleTimer = undefined;
+    clearTimeout(chat.pendingParkTimer);
+    chat.pendingParkTimer = undefined;
+  }
   function sameOwner(chat) {
-    const agent = chat.agent;
+    const agent = chat?.agent;
+    if (!agent || chat.state !== 'attached') return false;
     const selected = agent.model.current();
-    return chats.get(agent.id) === chat && agents?.get(agent.id) === agent
+    return chats.get(chat.id) === chat && agents?.get(chat.id) === agent
       && selected?.provider === GOOGLE && selected.model === chat.armedModel;
   }
   function matchesBackground(agent, message) {
@@ -540,11 +595,110 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
   function matchesScheduledBackground(agent, message) {
     return matchesBackground(agent, message) && chats.get(agent.id)?.armedScheduled === true;
   }
+  const isIgnorableParkedUpdate = update => update?.sessionUpdate === 'usage_update'
+    || update?.sessionUpdate === 'config_option_update'
+    || update?.sessionUpdate === 'available_commands_update';
+
+  function createEpochHooks(chat, epoch, bridge, restricted) {
+    const captureFileLease = () => {
+      const access = chat.activeAccess;
+      if (!access || chat.state !== 'attached' || chat.epoch !== epoch || access.epoch !== epoch) return undefined;
+      if (!access.policy()) return undefined;
+      const isForeground = Boolean(chat.foregroundPermission && chat.agent === access.agent);
+      const isArmedBg = Boolean(chat.armed && !pluginLifetime.signal.aborted && !authBusy()
+        && chat.agent === access.agent && sameOwner(chat)
+        && (!authorize.mayWake || authorize.mayWake(access.agent)));
+      return isForeground || isArmedBg ? access : undefined;
+    };
+    return {
+      ...(restricted ? {
+        captureFileLease,
+        async checkFileAccess(paths, read, signal, fileLease) {
+          const access = fileLease && typeof fileLease === 'object' ? fileLease : captureFileLease();
+          const live = () => Boolean(access && captureFileLease() === access);
+          return Boolean(live() && await permitsAgyPaths(paths, { cwd: access.cwd, workspaceRoot: access.workspaceRoot,
+            additionalWritableRoots: access.additionalWritableRoots }, access.refs, read, signal) && live());
+        },
+      } : {}),
+      onBackgroundUpdate(update) {
+        if (chat.epoch !== epoch) return;
+        if (chat.state === 'pendingPark' || chat.state === 'parked') {
+          if (!isIgnorableParkedUpdate(update)) void evictChat(chat, 'parked-background-update');
+          return;
+        }
+        if (chat.state === 'claiming') {
+          if (!isIgnorableParkedUpdate(update)) {
+            chat.claimingInvalidated = true;
+            chat.cancel?.(new LlmError('Antigravity 停泊会话出现未预期后台活动，已重置。', 'AGY_HANDOFF_FAILED'));
+            abandon(chat, 'claiming-background-update');
+          }
+          return;
+        }
+        const event = backgroundEvent(update, bridge?.servers[0].name);
+        if (event) ensureBackgroundWave(chat, epoch, event);
+      },
+      onBackgroundPermission(params) {
+        if (chat.epoch !== epoch) return cancelledPermission;
+        if (chat.state === 'pendingPark' || chat.state === 'parked') {
+          void evictChat(chat, 'parked-background-permission');
+          return cancelledPermission;
+        }
+        if (chat.state === 'claiming') {
+          chat.claimingInvalidated = true;
+          chat.cancel?.(new LlmError('Antigravity 停泊会话出现未预期权限请求，已重置。', 'AGY_HANDOFF_FAILED'));
+          abandon(chat, 'claiming-background-permission');
+          return cancelledPermission;
+        }
+        return ensureBackgroundWave(chat, epoch)?.permission(params) ?? cancelledPermission;
+      },
+      onDisconnect() {
+        if (chat.epoch !== epoch) return;
+        chat.armed = false;
+        chat.bg?.finish();
+        if (chat.state === 'pendingPark' || chat.state === 'parked') {
+          void evictChat(chat, 'parked-disconnect');
+          return;
+        }
+        if (chat.state === 'claiming') {
+          chat.claimingInvalidated = true;
+          chat.cancel?.(new LlmError('Antigravity 停泊会话已断开，已重置。', 'AGY_HANDOFF_FAILED'));
+          abandon(chat, 'claiming-disconnect');
+          return;
+        }
+        if (!chat.running && !chat.bg) abandon(chat, 'disconnect');
+      },
+      async onPermission(params, control) {
+        if (chat.epoch !== epoch || !chat.foregroundPermission) return cancelledPermission;
+        epoch.approvals++;
+        try { return await chat.foregroundPermission(params, control, bridge); }
+        finally {
+          epoch.approvals--;
+          if (chat.epoch === epoch) chat.bg?.permissionCount(epoch.approvals);
+        }
+      },
+    };
+  }
+
+  function openEpochSession(chat, signal, { id, cwd, mode, officialId, persona, diskBinding, restricted, bridge, toolFlags }) {
+    const epoch = chat.epoch = { approvals: 0 };
+    chat.toolCards = new Map();
+    const hooks = createEpochHooks(chat, epoch, bridge, restricted);
+    return detached(() => runtime.open(signal, {
+      id, cwd, mode, officialId, persona, expectedBinding: { row: diskBinding },
+      ...hooks,
+      ...toolFlags,
+      mcpServers: bridge?.servers,
+    }));
+  }
+
   function ensureBackgroundWave(chat, epoch, event) {
-    if (pluginLifetime.signal.aborted || chat.epoch !== epoch || !chat.armed || !chat.session?.options) return;
-    if (!sameOwner(chat) || !chat.policy?.()) { abandon(chat); return; }
+    if (pluginLifetime.signal.aborted || authBusy() || chat.state !== 'attached' || chat.epoch !== epoch || !chat.armed || !chat.session?.options) {
+      if (authBusy() && chat.session) abandon(chat, 'auth-changing');
+      return;
+    }
+    if (!sameOwner(chat) || !chat.policy?.()) { abandon(chat, 'policy-change'); return; }
     if (authorize.mayWake && !authorize.mayWake(chat.agent)) {
-      if (chat.bg) abandon(chat);
+      if (chat.bg) abandon(chat, 'wake-denied');
       return;
     }
     let bg = chat.bg;
@@ -556,38 +710,66 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
       // chat/process generation can redeem it; the durable row is not authority.
       bg = chat.bg = backgroundWave({ ...config.backgroundTiming, token: message.id, activeTools: chat.activeTools,
         onSeal() { if (bg.claimed && chat.bg === bg) chat.bg = undefined; },
-        onRetire() { if (chat.epoch === epoch && (!chat.bg || chat.bg === bg)) abandon(chat); },
+        onRetire() { if (chat.epoch === epoch && (!chat.bg || chat.bg === bg)) abandon(chat, 'wave-retired'); },
       });
       bg.permissionCount(epoch.approvals);
       chat.bridge?.beginWave(bg);
       if (event) bg.push(event);
       if (chat.bg !== bg || bg.sealed) return;
       try { chat.agent.followup(message); }
-      catch { abandon(chat); return; }
+      catch { abandon(chat, 'followup-failed'); return; }
     } else if (event) bg.push(event);
     return chat.bg === bg && !bg.sealed ? bg : undefined;
   }
   function discardBackground(chat) {
-    const { bg } = chat;
+    const { bg, agent } = chat;
     chat.bg = undefined;
     bg?.dispose();
     // Session rejects a nested durable append during model/selection publication.
-    if (bg && !bg.claimed) queueMicrotask(() => {
-      try { chat.agent.inbox.remove(bg.token); } catch { /* disposed inbox */ }
+    if (bg && !bg.claimed && agent) queueMicrotask(() => {
+      try { agent.inbox.remove(bg.token); } catch { /* disposed inbox */ }
     });
   }
+  function revokeLiveAuthority(chat) {
+    chat.armed = false;
+    chat.armedModel = undefined;
+    chat.armedScheduled = undefined;
+    chat.armedPluginReminder = undefined;
+    chat.foregroundPermission = undefined;
+    chat.activeAccess = undefined;
+    chat.policy = undefined;
+    chat.refs = undefined;
+    chat.activeTools = undefined;
+    chat.toolCards = undefined;
+    if (chat.epoch) chat.epoch.directTools = undefined;
+    chat.bridge?.park?.();
+    chat.bridge?.setTurn(undefined);
+    discardBackground(chat);
+  }
 
-  async function closeChat(chat, confirm = false) {
-    clearTimeout(chat.idleTimer);
+  async function closeChat(chat, confirm = false, reason = 'close') {
+    clearChatTimers(chat);
     if (!chat.closing || chat.session || chat.bridge || chat.openingBridge) {
       const { session, bridge, openingBridge } = chat;
-      chat.epoch = chat.policy = chat.activeTools = chat.toolCards = chat.refs = chat.armedModel = undefined;
-      chat.foregroundPermission = chat.armedScheduled = chat.armedPluginReminder = undefined;
-      chat.armed = false;
-      discardBackground(chat);
+      const hadLive = Boolean(session || bridge || openingBridge);
+      const idleMs = hadLive && chat.lastActivityAt !== undefined && !chat.running
+        ? Math.max(0, Date.now() - chat.lastActivityAt) : undefined;
+      revokeLiveAuthority(chat);
+      chat.epoch = undefined;
+      chat.mode = undefined;
+      chat.dirtyRoute = false;
+      chat.authEpoch = undefined;
+      chat.routeKey = undefined;
+      chat.routeParts = undefined;
       chat.session = chat.bridge = chat.openingBridge = undefined;
-      bridge?.setTurn(undefined);
-      const key = bindingKey(chat.agent.id);
+      if (hadLive) {
+        emitAgyDiagnostic(logger, {
+          event: 'close', corr: chat.corr,
+          origin: chat.isSubagent ? 'subagent' : 'main',
+          closeReason: reason, idleMs,
+        });
+      }
+      const key = bindingKey(chat.id);
       const pending = chat.closing = Promise.allSettled([bridge?.close(), openingBridge?.then(bridge => bridge.close()),
         chat.closing, chat.rollback]).then(async results => {
         try { await session?.close(); }
@@ -607,28 +789,162 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
     return fault;
   }
 
+  function closeIdleChat(chat, reason = 'auth-change') {
+    if (chat.running || chat.bg || chat.retiring || chat.provisional || chat.state === 'claiming') return;
+    if (chats.get(chat.id) === chat) chats.delete(chat.id);
+    chat.state = 'closing';
+    chat.agent = undefined;
+    chat.sessionRef = undefined;
+    chat.claimingAgent = undefined;
+    chat.claimingSession = undefined;
+    chat.disposingSubjects = undefined;
+    chat.parkedAt = undefined;
+    return closeChat(chat, false, reason);
+  }
+
+  function evictChat(chat, reason) {
+    if (!chat) return Promise.resolve();
+    clearChatTimers(chat);
+    if (chats.get(chat.id) === chat) chats.delete(chat.id);
+    chat.state = 'closing';
+    chat.agent = undefined;
+    chat.sessionRef = undefined;
+    chat.claimingAgent = undefined;
+    chat.claimingSession = undefined;
+    chat.disposingSubjects = undefined;
+    chat.parkedAt = undefined;
+    return Promise.allSettled([chat.rollback, closeChat(chat, false, reason)]).then(() => {
+      if (pluginLifetime.signal.aborted) finishRuntimeIfIdle();
+    });
+  }
+
+  function evictParkedSubtree(ancestorId, reason) {
+    if (!ancestorId) return;
+    const revoked = new Set([ancestorId]);
+    for (let changed = true; changed;) {
+      changed = false;
+      for (const candidate of [...chats.values()]) {
+        if (revoked.has(candidate.id)) continue;
+        if ((candidate.state === 'pendingPark' || candidate.state === 'parked' || candidate.state === 'claiming')
+          && (revoked.has(candidate.parentSession) || revoked.has(candidate.rootSessionId))) {
+          revoked.add(candidate.id);
+          changed = true;
+          if (candidate.state === 'claiming') {
+            candidate.claimingInvalidated = true;
+            void disposeChatEntry(candidate, reason);
+          } else {
+            void evictChat(candidate, reason);
+          }
+        }
+      }
+    }
+  }
+
+  function evictExcessParked(keepChat) {
+    const parked = [...chats.values()]
+      .filter(item => item.state === 'parked' && item !== keepChat)
+      .sort((left, right) => (left.parkedAt ?? 0) - (right.parkedAt ?? 0));
+    while (parked.length >= MAX_PARKED_SUBAGENTS) {
+      const victim = parked.shift();
+      if (victim) void evictChat(victim, 'park-lru-evicted');
+    }
+  }
+
+  function canEnterPendingPark(chat) {
+    if (!chat?.isSubagent || chat.state !== 'attached') return false;
+    if (pluginLifetime.signal.aborted || shutdown || authBusy()) return false;
+    if (chat.authEpoch !== owner.authEpoch || chat.dirtyRoute) return false;
+    if (chat.running || chat.bg || chat.provisional || chat.rollback || chat.retiring || chat.draining || chat.closing) return false;
+    if (!chat.session?.options) return false;
+    if (!chat.lastTurnCompleted) return false;
+    if (!chat.binding?.officialId || chat.binding.invalid === true || chat.binding.createdAt !== chat.createdAt) return false;
+    if (!chat.persisted || !isDeepStrictEqual(chat.persisted, chat.binding)) return false;
+    if ((chat.activeTools?.size ?? 0) > 0) return false;
+    if ((chat.epoch?.approvals ?? 0) > 0) return false;
+    if ((chat.bridge?.totalInFlight ?? chat.bridge?.inFlight ?? 0) > 0) return false;
+    if (typeof chat.runId !== 'string' || !chat.runId) return false;
+    if (typeof chat.parentSession !== 'string' || !chat.parentSession) return false;
+    if (isArchivedSession(chat.id) || isArchivedSession(chat.parentSession) || isArchivedSession(chat.rootSessionId)) return false;
+    if (agents && chat.rootSessionId && !agents.get(chat.rootSessionId)) return false;
+    return true;
+  }
+
+  function promoteToParked(chat) {
+    if (chat.state !== 'pendingPark' || chats.get(chat.id) !== chat) return false;
+    clearTimeout(chat.pendingParkTimer);
+    chat.pendingParkTimer = undefined;
+    if (pluginLifetime.signal.aborted || shutdown || authBusy() || chat.authEpoch !== owner.authEpoch || chat.dirtyRoute
+      || !chat.session?.options || chat.closing || chat.retiring || chat.draining
+      || (chat.bridge?.totalInFlight ?? chat.bridge?.inFlight ?? 0) > 0
+      || (chat.epoch?.approvals ?? 0) > 0
+      || isArchivedSession(chat.id) || isArchivedSession(chat.parentSession) || isArchivedSession(chat.rootSessionId)
+      || (agents && chat.rootSessionId && !agents.get(chat.rootSessionId))) {
+      void evictChat(chat, 'park-precondition-lost');
+      return false;
+    }
+    chat.state = 'parked';
+    chat.parkedAt = Date.now();
+    chat.lastActivityAt = chat.parkedAt;
+    evictExcessParked(chat);
+    armIdleRetirement(chat);
+    emitAgyDiagnostic(logger, { event: 'park', corr: chat.corr, origin: 'subagent', outcome: 'parked' });
+    return true;
+  }
+
+  function enterPendingPark(chat) {
+    clearChatTimers(chat);
+    const paired = new WeakSet();
+    if (chat.agent) paired.add(chat.agent);
+    if (chat.sessionRef) paired.add(chat.sessionRef);
+    chat.disposingSubjects = paired;
+    chat.state = 'pendingPark';
+    chat.agent = undefined;
+    chat.sessionRef = undefined;
+    chat.lastTurnCompleted = false;
+    revokeLiveAuthority(chat);
+    pruneEndedSubagentRuns();
+    const alreadyEnded = endedSubagentRuns.get(chat.runId);
+    if (alreadyEnded && alreadyEnded.id === chat.id) {
+      endedSubagentRuns.delete(chat.runId);
+      if (Date.now() - alreadyEnded.at <= 15_000 && alreadyEnded.local && alreadyEnded.stopReason === 'completed') {
+        promoteToParked(chat);
+      } else {
+        void evictChat(chat, `park-rejected-${alreadyEnded.stopReason ?? 'unknown'}`);
+      }
+      return;
+    }
+    const runId = chat.runId;
+    chat.pendingParkTimer = detached(() => setTimeout(() => {
+      if (activeSubagentRuns.get(chat.id)?.runId === runId) activeSubagentRuns.delete(chat.id);
+      endedSubagentRuns.delete(runId);
+      if (chat.state === 'pendingPark' && chat.runId === runId && chats.get(chat.id) === chat) {
+        void evictChat(chat, 'park-end-timeout');
+      }
+    }, SUBAGENT_PARK_END_TIMEOUT_MS).unref());
+  }
+
   // There is no cancel acknowledgement for an unsolicited generation. Queue
   // session/cancel then reap the process before a new prompt can use the ID.
-  function retireBackground(chat) {
+  function retireBackground(chat, reason = 'retire-background') {
     if (chat.retiring) return chat.retiring;
     const session = chat.session;
     chat.armed = false;
     const cancelled = Promise.resolve(session?.cancelBackground?.()).catch(() => {});
-    const closed = closeChat(chat, true);
+    const closed = closeChat(chat, true, reason);
     chat.retiring = Promise.all([cancelled, closed]).finally(() => { chat.retiring = undefined; });
     return chat.retiring;
   }
 
   async function writeCheckpoint(chat, row, signal) {
     if (chat.session?.writeBinding) await chat.session.writeBinding(row, signal);
-    else await runtime.writeBinding?.(chat.agent.id, row, signal);
+    else await runtime.writeBinding?.(chat.id, row, signal);
     chat.persisted = row;
     if (chat.provisional) chat.provisional.expected = row;
   }
 
   function takeCheckpoint(chat, turn, start) {
-    const saved = owner.checkpoints.get(bindingKey(chat.agent.id));
-    if (!saved || saved.chat === chat || saved.chat.agent.session !== chat.agent.session || saved.turn !== turn || saved.turnStart !== start) return;
+    const saved = owner.checkpoints.get(bindingKey(chat.id));
+    if (!saved || saved.chat === chat || saved.chat.sessionRef !== chat.sessionRef || saved.turn !== turn || saved.turnStart !== start) return;
     const { chat: previous, retire } = saved;
     previous.provisional = undefined;
     saved.chat = chat;
@@ -644,7 +960,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
     const next = { ...previous, throughTurn: turn, throughStep: step };
     if (chat.provisional?.turn !== turn || chat.provisional?.turnStart !== start) {
       chat.provisional = { chat, retire: finishRetired, turn, turnStart: start, previous, start: chat.completed, expected: chat.persisted };
-      owner.checkpoints.set(bindingKey(chat.agent.id), chat.provisional);
+      owner.checkpoints.set(bindingKey(chat.id), chat.provisional);
     }
     if (next.officialId) {
       try { await writeCheckpoint(chat, next, signal); }
@@ -662,7 +978,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
   function confirmCheckpoint(chat, end) {
     const saved = chat.provisional;
     if (!saved || saved.turn !== end.turn) return;
-    const id = chat.agent.id, key = bindingKey(id);
+    const id = chat.id, key = bindingKey(id);
     chat.provisional = undefined;
     if (owner.checkpoints.get(key) !== saved) return;
     owner.checkpoints.delete(key);
@@ -690,13 +1006,25 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
     return true;
   }
 
+  const hasBusyChatAcrossGenerations = () => [...owner.generations].some(gen => Boolean(gen.auxiliaryBusy?.())
+    || [...gen.chats.values()].some(chat => chat.running || chat.bg || chat.retiring || chat.provisional || chat.state === 'claiming'));
+  const closeIdleAcrossGenerations = reason => Promise.allSettled([...owner.generations].flatMap(gen => [...gen.chats.values()]
+    .map(chat => (typeof gen.closeIdle === 'function' ? gen.closeIdle(chat, reason) : gen.retire?.(chat, reason)))));
+
   async function login(requestSignal) {
     if (authBusy()) throw new LlmError('Google 登录或退出操作正在进行中，请稍候。', 'AGY_AUTH_BUSY');
+    if (hasBusyChatAcrossGenerations()) {
+      throw new LlmError('当前有正在进行的 Antigravity 对话，请等本轮回复完成后再登录。', 'AGY_BUSY');
+    }
     if (typeof runtime.authenticate !== 'function') throw new LlmError('当前环境不支持在 DSH 内发起 Google 登录。', 'AGY_AUTH_UNSUPPORTED');
     const signal = requestSignal ? AbortSignal.any([requestSignal, pluginLifetime.signal]) : pluginLifetime.signal;
+    owner.authEpoch++;
     authInFlight = (async () => {
+      await closeIdleAcrossGenerations('login');
       clearQuota();
       await runtime.authenticate(signal);
+      owner.authEpoch++;
+      await closeIdleAcrossGenerations('login');
       return inspect(true);
     })().finally(() => { authInFlight = undefined; });
     try { return await authInFlight; }
@@ -708,16 +1036,18 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
 
   async function logout(requestSignal) {
     if (authBusy()) throw new LlmError('Google 登录或退出操作正在进行中，请稍候。', 'AGY_AUTH_BUSY');
-    if ([...owner.generations].some(({ chats }) => [...chats.values()].some(chat => chat.running || chat.bg || chat.retiring || chat.provisional))) {
+    if (hasBusyChatAcrossGenerations()) {
       throw new LlmError('当前有正在进行的 Antigravity 对话，请等本轮回复完成后再退出登录。', 'AGY_BUSY');
     }
     if (typeof runtime.logout !== 'function') throw new LlmError('当前环境不支持在 DSH 内退出 Google 登录。', 'AGY_AUTH_UNSUPPORTED');
     const signal = requestSignal ? AbortSignal.any([requestSignal, pluginLifetime.signal]) : pluginLifetime.signal;
+    owner.authEpoch++;
     authInFlight = (async () => {
-      await Promise.allSettled([...chats.values()].map(closeChat));
-      chats.clear();
+      await closeIdleAcrossGenerations('logout');
       clearQuota();
       await runtime.logout(signal);
+      owner.authEpoch++;
+      await closeIdleAcrossGenerations('logout');
       signedOutByUser = true;
       return inspect(true);
     })().finally(() => { authInFlight = undefined; });
@@ -866,6 +1196,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
 
     async *stream(request) {
       pluginLifetime.signal.throwIfAborted();
+      if (authBusy()) throw new LlmError('Google 登录或退出操作正在进行中，请稍候。', 'AGY_AUTH_BUSY');
       if (request.provider !== GOOGLE || !isLocalAgyModel(request.model)) throw chooseOfficialModel();
       const id = request.sessionId;
       const registry = agents;
@@ -877,26 +1208,37 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
         const lease = agent && authorize.auxiliarySignal?.(agent);
         const signal = AbortSignal.any([pluginLifetime.signal, ...[request.signal, lease].filter(Boolean)]);
         signal.throwIfAborted();
-        await inspect(false, true);
-        if (status !== 'ready' || !catalog?.some(model => model.id === request.model)) {
-          throw catalogError ?? asLocalError({ code: status === 'ready' ? 'model-unavailable' : 'connection-failed' });
-        }
-        let promptBlocks;
-        try { promptBlocks = auxiliaryPrompt(request); }
-        catch (error) {
-          if (error?.code === 'empty-prompt') throw new LlmError('缺少可用于生成的对话内容。', 'AGY_EMPTY_RESPONSE');
-          throw asLocalError(error);
-        }
+        if (authBusy()) throw new LlmError('Google 登录或退出操作正在进行中，请稍候。', 'AGY_AUTH_BUSY');
+        const auxAuthEpoch = owner.authEpoch;
+        auxiliaryInFlight++;
         let session;
         try {
-          session = await runtime.open(signal, { ephemeral: true });
+          await inspect(false, true);
+          signal.throwIfAborted();
+          if (authBusy() || auxAuthEpoch !== owner.authEpoch) throw new LlmError('Google 登录或退出操作正在进行中，请稍候。', 'AGY_AUTH_BUSY');
+          if (status !== 'ready' || !catalog?.some(model => model.id === request.model)) {
+            throw catalogError ?? asLocalError({ code: status === 'ready' ? 'model-unavailable' : 'connection-failed' });
+          }
+          let promptBlocks;
+          try { promptBlocks = auxiliaryPrompt(request); }
+          catch (error) {
+            if (error?.code === 'empty-prompt') throw new LlmError('缺少可用于生成的对话内容。', 'AGY_EMPTY_RESPONSE');
+            throw asLocalError(error);
+          }
+          session = await detached(() => runtime.open(signal, { ephemeral: true }));
           signal.throwIfAborted();
           await prepareLocalModel(session, request, signal, config.defaultEfforts);
           signal.throwIfAborted();
+          if (authBusy() || auxAuthEpoch !== owner.authEpoch) throw new LlmError('Google 登录或退出操作正在进行中，请稍候。', 'AGY_AUTH_BUSY');
           const chunks = [];
           let pulse = Promise.withResolvers(), finished = false, failure, outcome, answer = '';
           const task = session.runTurn(promptBlocks, {
             signal,
+            beforeDispatch() {
+              if (authBusy() || auxAuthEpoch !== owner.authEpoch) {
+                throw new LlmError('Google 登录或退出操作正在进行中，请稍候。', 'AGY_AUTH_BUSY');
+              }
+            },
             onDelta: delta => { answer += delta; chunks.push(delta); pulse.resolve(); },
           }).then(value => { outcome = value; }, error => { failure = error; }).finally(() => { finished = true; pulse.resolve(); });
           const wake = () => pulse.resolve();
@@ -916,14 +1258,23 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
           if (reset) throw quotaExhausted(reset);
           if (!answer.trim()) throw new LlmError('Google Antigravity 没有返回正文。', 'AGY_EMPTY_RESPONSE');
           yield { type: 'block-end', index: 0, block: { type: 'text', text: answer } };
-          const usage = agyUsage(outcome?.usage, outcome?.contextUsage);
+          const { usage, replayState, diagnostic } = agyUsageEnvelope(outcome?.usage, outcome?.contextUsage, { maxDirectPromptTokens: DSH_CONTEXT_BUDGET });
           if (usage) yield { type: 'usage', usage };
-          yield { type: 'finish', reason: { kind: outcome?.stopReason === 'max_tokens' ? 'max-tokens' : 'stop' } };
+          emitAgyDiagnostic(logger, {
+            event: 'turn', origin: agent?.session?.header?.origin === 'subagent' ? 'subagent' : 'main',
+            purpose: request.purpose, model: request.model, openMode: 'new',
+            outcome: outcome?.stopReason ?? 'stop', ...diagnostic,
+          });
+          yield { type: 'finish', reason: { kind: outcome?.stopReason === 'max_tokens' ? 'max-tokens' : 'stop' },
+            ...(replayState ? { replayState } : {}) };
           return;
         } catch (error) {
           if (signal.aborted) throw signal.reason;
           throw asLocalError(error);
-        } finally { await session?.close().catch(() => {}); }
+        } finally {
+          try { await session?.close().catch(() => {}); }
+          finally { auxiliaryInFlight = Math.max(0, auxiliaryInFlight - 1); }
+        }
       }
       const native = nativeCall.getStore();
       if (!agent || request.purpose || (!isAgentLoopRequest(request) && !(native && native.sessionId === id
@@ -938,17 +1289,96 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
       }
       const scheduled = authorize.isScheduled?.(agent) === true;
       const goal = authorize.isGoal?.(agent) === true;
-      const chat = chats.get(id) ?? { agent, running: false };
+      const createdAt = agent.session.header?.createdAt;
+      const isSubagent = agent.session.header?.origin === 'subagent';
+      const parentSession = agent.session.header?.parentSession;
+      const rootSessionId = resolveRootSessionId(agent);
+      const activeRun = isSubagent ? activeSubagentRuns.get(id) : undefined;
+      pluginLifetime.signal.throwIfAborted();
+      if (authBusy()) throw new LlmError('Google 登录或退出操作正在进行中，请稍候。', 'AGY_AUTH_BUSY');
+      let chat = chats.get(id);
+      let reclaimedFromPark = false;
+      let reclaimedIdleMs;
+      if (chat) {
+        if (chat.running || chat.state === 'claiming') throw new LlmError('请等本轮 Google 回复完成。', 'AGY_BUSY');
+        if (chat.state === 'pendingPark') {
+          void evictChat(chat, 'reclaim-before-end');
+          chat = undefined;
+        } else if (chat.createdAt !== createdAt) {
+          void evictChat(chat, 'created-at-mismatch');
+          chat = undefined;
+        } else if (chat.state === 'parked') {
+          const freshLocalRun = Boolean(
+            activeRun && activeRun.local === true
+            && typeof activeRun.runId === 'string' && activeRun.runId.length > 0
+            && activeRun.runId !== chat.runId
+            && activeRun.parentSessionId === parentSession,
+          );
+          const reclaimable = Boolean(
+            freshLocalRun
+            && chat.isSubagent && isSubagent
+            && chat.authEpoch === owner.authEpoch && !authBusy() && !chat.dirtyRoute
+            && chat.parentSession === parentSession && chat.rootSessionId === rootSessionId
+            && !isArchivedSession(id) && !isArchivedSession(parentSession) && !isArchivedSession(rootSessionId)
+            && chat.session?.options && !chat.closing && !chat.retiring && !chat.rollback && !chat.draining
+            && (chat.bridge?.totalInFlight ?? chat.bridge?.inFlight ?? 0) === 0
+            && !(chat.epoch?.approvals > 0),
+          );
+          if (reclaimable) {
+            clearChatTimers(chat);
+            reclaimedFromPark = true;
+            reclaimedIdleMs = chat.parkedAt !== undefined ? Math.max(0, Date.now() - chat.parkedAt) : undefined;
+            chat.state = 'claiming';
+            chat.claimingInvalidated = false;
+            chat.claimingAgent = agent;
+            chat.claimingSession = agent.session;
+            chat.agent = agent;
+            chat.sessionRef = agent.session;
+            chat.runId = activeRun.runId;
+            chat.disposingSubjects = undefined;
+            chat.parkedAt = undefined;
+          } else {
+            void evictChat(chat, 'park-reclaim-rejected');
+            chat = undefined;
+          }
+        } else if (chat.state !== 'attached' || chat.agent !== agent) {
+          void evictChat(chat, 'agent-replaced');
+          chat = undefined;
+        } else if (activeRun?.runId && !chat.runId) {
+          chat.runId = activeRun.runId;
+        }
+      }
+      if (!chat) {
+        chat = {
+          id,
+          corr: createCorrelationId(),
+          isSubagent,
+          createdAt,
+          parentSession,
+          rootSessionId,
+          runId: activeRun?.runId,
+          state: 'attached',
+          agent,
+          sessionRef: agent.session,
+          running: false,
+          lastTurnCompleted: false,
+        };
+      }
       const inputs = messages.filter(message => !match(message));
       const admittedWave = inputs.length ? undefined : chat.bg;
       const pluginReminder = authorize.isPluginReminder?.(agent) === true || Boolean(admittedWave && chat.armedPluginReminder);
       const enabled = () => (!scheduled || config.scheduleEnabled?.() !== false) && (!goal || config.goalEnabled?.() !== false)
         && (!pluginReminder || config.pluginRemindersEnabled?.() !== false);
-      pluginLifetime.signal.throwIfAborted();
-      if (chat.running) throw new LlmError('请等本轮 Google 回复完成。', 'AGY_BUSY');
-      if (chat.attemptedStep === step) throw new LlmError('这条消息已交给 Antigravity，DSH 不会重复发送。', 'AGY_NO_RESEND');
-      clearTimeout(chat.idleTimer);
+      if (chat.attemptedStep === step) {
+        if (reclaimedFromPark && chat.state === 'claiming') {
+          void evictChat(chat, 'reclaim-duplicate-step');
+        }
+        throw new LlmError('这条消息已交给 Antigravity，DSH 不会重复发送。', 'AGY_NO_RESEND');
+      }
+      clearChatTimers(chat);
       chat.running = true;
+      chat.lastTurnCompleted = false;
+      chat.lastAttemptedTurn = turn;
       chat.runningScheduled = scheduled;
       chat.runningGoal = goal;
       chat.runningPluginReminder = pluginReminder;
@@ -1074,9 +1504,14 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
           if (!progress.hasAnswer && progress.receipt()) yield* progress.push({ kind: 'text', value: progress.receipt() });
           yield* progress.close();
           await checkpoint(chat, start, step, turn, signal);
-          const usage = agyUsage(undefined, syncing.usage);
+          const { usage, replayState, diagnostic } = agyUsageEnvelope(undefined, syncing.usage, { maxDirectPromptTokens: DSH_CONTEXT_BUDGET });
           if (usage) yield { type: 'usage', usage };
-          yield { type: 'finish', reason: { kind: 'stop' } };
+          emitAgyDiagnostic(logger, {
+            event: 'turn', corr: chat.corr, origin: chat.isSubagent ? 'subagent' : 'main',
+            purpose: 'background', turn, step, model: request.model, openMode: 'reuse', outcome: 'stop',
+            ...diagnostic,
+          });
+          yield { type: 'finish', reason: { kind: 'stop' }, ...(replayState ? { replayState } : {}) };
           return;
         }
         if (chat.bg) yield* preempt(chat.bg);
@@ -1123,7 +1558,6 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
             && JSON.stringify(current.additionalWritableRoots) === JSON.stringify(additionalWritableRoots)
             && current.cwd === cwd && composedPreset(agent) === preset && currentPersona(preset) === persona;
         };
-        const createdAt = agent.session.header.createdAt;
         const undispatchedSteps = new Set(readUndispatched(id, turn, createdAt)?.steps ?? []);
         const currentInputIds = new Set(inputs.map(message => message.id).filter(value => typeof value === 'string'));
         const buildPrompt = async (throughTurn, throughStep) => {
@@ -1169,8 +1603,33 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
         const nativeSchedules = tools.has('schedule_create') || tools.has('schedule_edit');
         const nativeTodo = tools.has('todo_write');
         const nativeReadImage = tools.has('read_image');
-        const routeKey = (workspace, proxy) => JSON.stringify([mode, approvalPolicy, workspaceRoot, additionalWritableRoots,
-          preset, persona, workspace, proxy, compaction, useMcp, nativeTodo, nativeReadImage, nativeSchedules, terminalTools, declarations]);
+        const canonicalDeclarations = canonicalizeJson(declarations);
+        const buildRouteParts = (workspace, proxy) => ({
+          mode,
+          approvalPolicy,
+          ...(mode === 'full' ? {} : { workspaceRoot, additionalWritableRoots }),
+          preset,
+          persona,
+          workspace,
+          proxy,
+          compaction,
+          useMcp,
+          nativeTodo,
+          nativeReadImage,
+          nativeSchedules,
+          terminalTools,
+          declarations: canonicalDeclarations,
+        });
+        const routeKeyOf = parts => JSON.stringify(parts);
+        const diffRouteFields = (prevParts, nextParts, prevCwd, nextCwd) => {
+          const changed = [];
+          if (prevCwd !== undefined && !sameAgyPath(prevCwd, nextCwd)) changed.push('cwd');
+          if (!prevParts || !nextParts) return changed;
+          for (const field of Object.keys({ ...prevParts, ...nextParts })) {
+            if (JSON.stringify(prevParts[field]) !== JSON.stringify(nextParts[field])) changed.push(field);
+          }
+          return changed;
+        };
         // A native aborted turn can start another queued turn immediately
         // after publishing turn/end. Join any older generation's rollback first.
         const disk = bindingKey(id);
@@ -1184,6 +1643,44 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
         turnSignal.throwIfAborted();
         let diskBinding = await runtime.readBinding?.(id);
         turnSignal.throwIfAborted();
+        if (authBusy()) throw new LlmError('Google 登录或退出操作正在进行中，请稍候。', 'AGY_AUTH_BUSY');
+        if (reclaimedFromPark) {
+          const hasReader = typeof runtime.readBinding === 'function';
+          const bindingMatches = !hasReader
+            ? Boolean(chat.persisted && isDeepStrictEqual(chat.persisted, chat.binding))
+            : Boolean(diskBinding && chat.persisted && isDeepStrictEqual(diskBinding, chat.persisted)
+              && diskBinding.createdAt === createdAt && diskBinding.invalid !== true);
+          if (!bindingMatches || chat.authEpoch !== owner.authEpoch || chat.claimingInvalidated) {
+            await closeChat(chat, true, 'park-binding-mismatch');
+            chat.binding = undefined;
+            chat.persisted = undefined;
+            reclaimedFromPark = false;
+            chat.state = 'attached';
+            chat.claimingAgent = undefined;
+            chat.claimingSession = undefined;
+            chat.claimingInvalidated = false;
+          }
+        }
+        let effectiveWorkspace = workspaceFingerprint;
+        if (chat.session?.options && chat.routeParts && chat.routeParts.workspace !== undefined
+          && workspaceFingerprint !== undefined && chat.routeParts.workspace !== workspaceFingerprint
+          && chat.session.workspaceContentFingerprint && typeof runtime.workspaceContentFingerprint === 'function') {
+          const currentSnapshot = await Promise.resolve()
+            .then(() => runtime.workspaceContentFingerprint(cwd, turnSignal))
+            .catch(() => undefined);
+          turnSignal.throwIfAborted();
+          const matchedSnapshot = typeof currentSnapshot === 'string'
+            ? currentSnapshot === chat.session.workspaceContentFingerprint
+            : Boolean(currentSnapshot && currentSnapshot.fingerprint === workspaceFingerprint
+              && currentSnapshot.contentFingerprint === chat.session.workspaceContentFingerprint);
+          if (matchedSnapshot) {
+            effectiveWorkspace = workspaceFingerprint;
+            chat.routeParts = { ...chat.routeParts, workspace: workspaceFingerprint };
+            chat.routeKey = routeKeyOf(chat.routeParts);
+          }
+        }
+        const expectedRouteParts = buildRouteParts(effectiveWorkspace, proxyFingerprint);
+        const expectedRouteKey = routeKeyOf(expectedRouteParts);
         const stored = chat.binding ?? diskBinding;
         const binding = stored?.createdAt === createdAt ? stored : undefined;
         // AgentLoop can enter a second step (steer or a native relay) as soon
@@ -1195,19 +1692,55 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
             && event.data.step === coveredStep.data.step));
         const lastCoveredEnd = binding?.throughStep === undefined ? undefined : agent.session.snapshotEvents(binding.throughStep)
           .find(event => event.type === 'turn/end' && event.data.turn === binding.throughTurn);
-        const fresh = binding?.invalid === true || binding && ((binding.compaction ?? -1) !== compaction
-          || (binding.throughTurn >= turn && !openTurn)
-          || (binding.throughStep !== undefined && !openTurn
-            && (!lastCoveredEnd || !['completed', 'max-tokens'].includes(lastCoveredEnd.data.reason?.kind))));
+        const compactionChanged = Boolean(binding && (binding.compaction ?? -1) !== compaction);
+        const freshReason = binding?.invalid === true ? 'binding-invalid'
+          : compactionChanged ? 'compaction-changed'
+          : binding && (binding.throughTurn >= turn && !openTurn) ? 'turn-regression'
+          : binding && (binding.throughStep !== undefined && !openTurn
+            && (!lastCoveredEnd || !['completed', 'max-tokens'].includes(lastCoveredEnd.data.reason?.kind))) ? 'unconfirmed-turn'
+          : undefined;
+        const fresh = Boolean(freshReason);
+        let openMode = 'reuse';
+        let resumeFallback = false;
+        let changedFields;
+        let turnIdleMs;
+        let openLogged = false;
+        const toolFlags = {
+          nativeSubagents: tools.has('subagent'),
+          nativeQuestions: tools.has('ask_user_question'),
+          nativeTodo,
+          nativeReadImage,
+          nativeSchedules,
+          nativeQuota: tools.has('subscription_quota_status'),
+          terminalTools,
+        };
         for (;;) {
           if (chat.bg) yield* preempt(chat.bg);
-          if (chat.session && (fresh || !chat.session.options || chat.routeKey !== routeKey(workspaceFingerprint, proxyFingerprint)
-            || !sameAgyPath(chat.cwd, cwd))) await closeChat(chat, true);
+          if (chat.session && (fresh || chat.dirtyRoute || chat.claimingInvalidated || chat.authEpoch !== owner.authEpoch
+            || !chat.session.options || chat.routeKey !== expectedRouteKey || !sameAgyPath(chat.cwd, cwd))) {
+            changedFields = diffRouteFields(chat.routeParts, expectedRouteParts, chat.cwd, cwd);
+            const closeReason = fresh ? freshReason
+              : chat.dirtyRoute ? 'workspace-root-dirty'
+              : chat.authEpoch !== owner.authEpoch ? 'auth-epoch-changed'
+              : chat.claimingInvalidated ? 'claiming-invalidated'
+              : !chat.session.options ? 'options-missing'
+              : !sameAgyPath(chat.cwd, cwd) ? 'cwd-changed'
+              : 'route-changed';
+            await closeChat(chat, true, closeReason);
+            reclaimedFromPark = false;
+            if (chat.state === 'claiming') {
+              chat.state = 'attached';
+              chat.claimingAgent = undefined;
+              chat.claimingSession = undefined;
+              chat.claimingInvalidated = false;
+            }
+          }
           if (!chat.session) {
+            if (authBusy()) throw new LlmError('Google 登录或退出操作正在进行中，请稍候。', 'AGY_AUTH_BUSY');
             if (useMcp) {
               const serverName = await runtime.mcpNamespace?.(id, createdAt);
               turnSignal.throwIfAborted();
-              const opening = chat.openingBridge = openAgyMcp(agentCtx, { waitMs: config.backgroundTiming?.waitMs, declarations, serverName });
+              const opening = chat.openingBridge = detached(() => openAgyMcp(ctx, { waitMs: config.backgroundTiming?.waitMs, declarations, serverName }));
               const bridge = await opening;
               if (chat.openingBridge === opening) {
                 chat.openingBridge = undefined;
@@ -1215,54 +1748,37 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
               }
               turnSignal.throwIfAborted();
             }
-            chat.bridge?.setTurn(mcpTurn);
-            const open = officialId => {
-              const epoch = chat.epoch = { approvals: 0 };
-              previousCards = chat.toolCards = new Map();
-              const bridge = chat.bridge;
-              return runtime.open(turnSignal, { id, cwd, mode, officialId, persona, expectedBinding: { row: diskBinding },
-                ...(restricted && { async checkFileAccess(paths, read, signal) {
-                  const access = chat.refs;
-                  const live = () => chat.epoch === epoch && chat.refs === access && samePolicy() && (chat.foregroundPermission
-                    || (chat.armed && !pluginLifetime.signal.aborted && sameOwner(chat) && (!authorize.mayWake || authorize.mayWake(agent))));
-                  return Boolean(access && live() && await permitsAgyPaths(paths, { cwd, workspaceRoot, additionalWritableRoots },
-                    access, read, signal) && live());
-                } }),
-                onBackgroundUpdate(update) {
-                  const event = backgroundEvent(update, bridge?.servers[0].name);
-                  if (event) ensureBackgroundWave(chat, epoch, event);
-                },
-                onBackgroundPermission: params => ensureBackgroundWave(chat, epoch)?.permission(params) ?? cancelledPermission,
-                onDisconnect() {
-                   if (chat.epoch !== epoch) return;
-                   chat.armed = false;
-                   chat.bg?.finish();
-                   if (!chat.running && !chat.bg) abandon(chat);
-                 },
-                nativeSubagents: tools.has('subagent'), nativeQuestions: tools.has('ask_user_question'),
-                nativeTodo, nativeReadImage, nativeSchedules, nativeQuota: tools.has('subscription_quota_status'), terminalTools, mcpServers: bridge?.servers,
-                async onPermission(params, control) {
-                  if (chat.epoch !== epoch || !chat.foregroundPermission) return cancelledPermission;
-                  epoch.approvals++;
-                  try { return await chat.foregroundPermission(params, control, bridge); }
-                  finally {
-                    epoch.approvals--;
-                    if (chat.epoch === epoch) chat.bg?.permissionCount(epoch.approvals);
-                  }
-                },
-              });
-            };
+            const openAuthEpoch = owner.authEpoch;
+            const open = officialId => openEpochSession(chat, turnSignal, {
+              id, cwd, mode, officialId, persona, diskBinding, restricted, bridge: chat.bridge, toolFlags,
+            });
             let throughTurn = 0, throughStep;
+            openMode = 'new';
+            resumeFallback = false;
             if (!fresh && binding?.officialId && binding.persona === persona && sameAgyPath(binding.cwd, cwd)) {
-              try { chat.session = await open(binding.officialId); throughTurn = binding.throughTurn; throughStep = binding.throughStep; }
-              catch (error) {
+              try {
+                chat.session = await open(binding.officialId);
+                throughTurn = binding.throughTurn;
+                throughStep = binding.throughStep;
+                openMode = 'resume';
+              } catch (error) {
                 turnSignal.throwIfAborted();
                 if (!canLoadFallback(error)) throw error;
+                resumeFallback = true;
               }
             }
-            chat.session ??= await open();
+            if (!chat.session) {
+              chat.session = await open();
+              openMode = 'new';
+            }
+            previousCards = chat.toolCards;
             chat.cwd = cwd;
-            chat.routeKey = routeKey(chat.session.workspaceFingerprint ?? workspaceFingerprint, chat.session.proxyFingerprint ?? proxyFingerprint);
+            chat.mode = mode;
+            chat.dirtyRoute = false;
+            chat.authEpoch = openAuthEpoch;
+            const openedParts = buildRouteParts(chat.session.workspaceFingerprint ?? workspaceFingerprint, chat.session.proxyFingerprint ?? proxyFingerprint);
+            chat.routeParts = openedParts;
+            chat.routeKey = routeKeyOf(openedParts);
             chat.binding = { createdAt, cwd, officialId: chat.session.id, throughTurn, compaction,
               ...(throughStep === undefined ? {} : { throughStep }), ...(persona ? { persona } : {}) };
             if (chat.session.id) {
@@ -1270,7 +1786,30 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
               diskBinding = chat.binding;
             }
             turnSignal.throwIfAborted();
-          } else chat.bridge?.setTurn(mcpTurn);
+            if (!openLogged) {
+              openLogged = true;
+              emitAgyDiagnostic(logger, {
+                event: 'open', corr: chat.corr, origin: chat.isSubagent ? 'subagent' : 'main',
+                purpose: 'chat', turn, step, model: request.model,
+                openMode, freshReason, resumeFallback, changedFields, compactionChanged,
+              });
+            }
+          } else {
+            previousCards = chat.toolCards ??= new Map();
+            chat.mode = mode;
+            if (!openLogged) {
+              openLogged = true;
+              openMode = reclaimedFromPark ? 'reuse-parked' : 'reuse';
+              turnIdleMs = reclaimedFromPark
+                ? reclaimedIdleMs
+                : (chat.lastActivityAt !== undefined ? Math.max(0, Date.now() - chat.lastActivityAt) : undefined);
+              emitAgyDiagnostic(logger, {
+                event: 'open', corr: chat.corr, origin: chat.isSubagent ? 'subagent' : 'main',
+                purpose: 'chat', turn, step, model: request.model,
+                openMode, idleMs: turnIdleMs, compactionChanged,
+              });
+            }
+          }
           if (chat.binding.throughTurn !== promptThroughTurn || chat.binding.throughStep !== promptThroughStep) {
             promptThroughTurn = chat.binding.throughTurn;
             promptThroughStep = chat.binding.throughStep;
@@ -1308,11 +1847,20 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
           task = chat.session.runTurn(prompt, { signal: acpSignal, onDelta: value => { answer += value; push('text', value); },
             beforeDispatch() {
               collision = Boolean(chat.bg);
+              if (authBusy()) throw new LlmError('Google 登录或退出操作正在进行中，请稍候。', 'AGY_AUTH_BUSY');
               if (!enabled()) throw new LlmError('Antigravity 自动续跑已关闭。', 'AGY_CHAT_ONLY');
-              if (collision || !samePolicy()) throw new Error('DSH execution context changed');
+              if (collision || chat.claimingInvalidated || chat.authEpoch !== owner.authEpoch || !samePolicy()) {
+                throw new Error('DSH execution context changed');
+              }
             },
             onIdleControl(setBusy) { setPromptBusy = setBusy; },
             onDispatch() {
+              if (chat.state === 'claiming') {
+                chat.state = 'attached';
+                chat.claimingAgent = undefined;
+                chat.claimingSession = undefined;
+                chat.claimingInvalidated = false;
+              }
               writeStarted.resolve();
               exposedBinding = chat.binding;
               chat.attemptedStep = step;
@@ -1326,8 +1874,10 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
               chat.epoch.directTools = directTools;
               chat.activeTools ??= new Set();
               chat.policy = samePolicy; chat.refs = readOnlyAccess;
+              chat.activeAccess = { epoch: chat.epoch, refs: readOnlyAccess, policy: samePolicy, cwd, workspaceRoot, additionalWritableRoots, agent };
               foregroundPermission = chat.foregroundPermission = (params, control, bridge) => samePolicy()
                 ? agyLocalPermission(ctx, agent, params, control, readOnlyAccess, bridge) : cancelledPermission;
+              chat.bridge?.setTurn(mcpTurn);
             },
             onTerminal() { wireOpen = false; setPromptBusy = undefined; lease.abort(); chat.bridge?.clearTurn(mcpTurn); },
             onToolActivity: value => { if (chat.activeTools) trackAgyTool(chat.activeTools, value); },
@@ -1370,9 +1920,17 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
         }
         yield* progress.close();
         await checkpoint(chat, start, step, turn, signal);
-        const usage = agyUsage(outcome?.usage, outcome?.contextUsage);
+        const { usage, replayState, diagnostic } = agyUsageEnvelope(outcome?.usage, outcome?.contextUsage, { maxDirectPromptTokens: DSH_CONTEXT_BUDGET });
         if (usage) yield { type: 'usage', usage };
-        yield { type: 'finish', reason: { kind: outcome?.stopReason === 'max_tokens' ? 'max-tokens' : 'stop' } };
+        emitAgyDiagnostic(logger, {
+          event: 'turn', corr: chat.corr, origin: chat.isSubagent ? 'subagent' : 'main',
+          purpose: 'chat', turn, step, model: request.model,
+          openMode, freshReason, resumeFallback, changedFields, idleMs: turnIdleMs,
+          compactionChanged, outcome: outcome?.stopReason ?? 'stop',
+          ...diagnostic,
+        });
+        yield { type: 'finish', reason: { kind: outcome?.stopReason === 'max_tokens' ? 'max-tokens' : 'stop' },
+          ...(replayState ? { replayState } : {}) };
       } catch (error) {
         if (signal.aborted) {
           clearUndispatched(id, agent.session.header?.createdAt, turn);
@@ -1380,7 +1938,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
         }
         if (!steer.signal.aborted) {
           clearUndispatched(id, agent.session.header?.createdAt, turn);
-          const cleanup = await closeChat(chat);
+          const cleanup = await closeChat(chat, false, 'turn-error');
           const fault = asLocalError(localErrorCode(cleanup) === ACP.CLOSE_TIMEOUT ? cleanup : error);
           if (!pluginLifetime.signal.aborted && ['AGY_CONNECTION_FAILED', 'AGY_PROCESS_EXIT', 'AGY_PROCESS_IO', 'AGY_TIMEOUT', 'AGY_CLI_START_FAILED', 'AGY_PROTOCOL_ERROR']
             .includes(fault.code) && status === 'ready') {
@@ -1414,6 +1972,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
             if (chat.bg) await retireBackground(chat).catch(error => { retirementError = error; });
           }
           if (chat.foregroundPermission === foregroundPermission) chat.foregroundPermission = undefined;
+          if (!chat.armed && !chat.foregroundPermission) chat.activeAccess = undefined;
           signal.removeEventListener('abort', cancelDrain);
           acpSignal.removeEventListener('abort', stopWaiting);
           if (task && !finished && !steer.signal.aborted) cancellation.abort();
@@ -1422,20 +1981,32 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
           cancellation.abort();
           chat.bridge?.setTurn(undefined);
           if (stopped && chat.provisional) confirmCheckpoint(chat, { turn });
-          if (exposedBinding && (stopped || failure || chat.binding === exposedBinding)) {
+          if (chat.state === 'claiming') {
+            await closeChat(chat, false, chat.claimingInvalidated ? 'claiming-invalidated' : 'claim-aborted');
+            if (chats.get(chat.id) === chat) chats.delete(chat.id);
+            chat.state = 'closing';
+            chat.agent = undefined;
+            chat.sessionRef = undefined;
+            chat.claimingAgent = undefined;
+            chat.claimingSession = undefined;
+            chat.claimingInvalidated = false;
+          } else if (chat.session && chat.authEpoch !== owner.authEpoch) {
+            await closeChat(chat, false, 'auth-epoch-changed');
+          } else if (exposedBinding && (stopped || failure || chat.binding === exposedBinding)) {
             // The dispatch path already persisted uncertainty.
             chat.binding = { ...chat.binding, invalid: true };
-            await closeChat(chat);
-          } else if (!chat.session?.options && !chat.bg) await closeChat(chat);
+            await closeChat(chat, false, stopped ? 'turn-aborted' : 'turn-unconfirmed');
+          } else if (!chat.session?.options && !chat.bg) await closeChat(chat, false, 'options-missing');
           if (retirementError) throw asLocalError(retirementError);
         } finally {
           if (chat.draining || pluginLifetime.signal.aborted) {
-            const cleanup = await closeChat(chat);
+            const cleanup = await closeChat(chat, false, 'plugin-unload');
             if (cleanup) reportCloseFailure(cleanup);
           }
           chat.running = chat.promptStarted = chat.steering = false;
           chat.runningScheduled = chat.runningGoal = chat.runningPluginReminder = undefined;
           chat.cancel = chat.settled = undefined;
+          chat.lastActivityAt = Date.now();
           settled.resolve();
           if (pluginLifetime.signal.aborted) finishRetired(chat);
           else armIdleRetirement(chat);
@@ -1445,27 +2016,56 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
   }
 
   ctx.effect(() => ctx.llm.registerAdapter([GOOGLE], new LocalGoogle()));
-  function disposeChat(subject) {
-    clearUndispatched(subject.id, subjectCreatedAt(subject));
-    const chat = chats.get(subject.id);
-    if (!chat || (chat.agent !== subject && chat.agent.session !== subject)) return;
+  function disposeChatEntry(chat, reason = 'disposed') {
+    if (!chat) return Promise.resolve();
+    clearChatTimers(chat);
     chat.cancel?.();
     if (chat.running) {
       chat.session?.terminate?.();
       // The stream owns the last checkpoint write; do not release its lease first.
-      return chat.settled.then(() => disposeChat(subject));
+      return chat.settled.then(() => disposeChatEntry(chat, reason));
     }
     if (chat.provisional) confirmCheckpoint(chat, { turn: chat.provisional.turn });
-    chats.delete(subject.id);
-    return Promise.allSettled([chat.rollback, closeChat(chat)]).then(() => {
-      if (pluginLifetime.signal.aborted) finishRuntimeIfIdle();
-    });
+    return evictChat(chat, reason);
+  }
+  function handleDisposed(subject) {
+    if (!subject?.id) return;
+    clearUndispatched(subject.id, subjectCreatedAt(subject));
+    evictParkedSubtree(subject.id, 'ancestor-disposed');
+    const chat = chats.get(subject.id);
+    if (!chat) return;
+    if (chat.state === 'pendingPark') {
+      if (chat.disposingSubjects?.has(subject)) return;
+      return evictChat(chat, 'disposed-while-pending-park');
+    }
+    if (chat.state === 'parked') {
+      if (chat.disposingSubjects?.has(subject)) return;
+      return evictChat(chat, 'disposed-while-parked');
+    }
+    if (chat.state === 'claiming') {
+      if (chat.claimingAgent !== subject && chat.claimingSession !== subject && chat.agent !== subject && chat.sessionRef !== subject) return;
+      return disposeChatEntry(chat, 'disposed-while-claiming');
+    }
+    if (chat.agent !== subject && chat.sessionRef !== subject) return;
+    if (canEnterPendingPark(chat)) {
+      enterPendingPark(chat);
+      return;
+    }
+    return disposeChatEntry(chat, 'disposed');
   }
 
   function finishRetired(chat) {
     if (chat.running || !pluginLifetime.signal.aborted || chat.provisional) return;
-    if (chats.get(chat.agent.id) === chat) chats.delete(chat.agent.id);
-    void closeChat(chat).then(error => { if (error) reportCloseFailure(error); });
+    clearChatTimers(chat);
+    if (chats.get(chat.id) === chat) chats.delete(chat.id);
+    chat.state = 'closing';
+    chat.agent = undefined;
+    chat.sessionRef = undefined;
+    chat.claimingAgent = undefined;
+    chat.claimingSession = undefined;
+    chat.disposingSubjects = undefined;
+    chat.parkedAt = undefined;
+    void closeChat(chat, false, 'plugin-unload').then(error => { if (error) reportCloseFailure(error); });
     finishRuntimeIfIdle();
   }
 
@@ -1483,6 +2083,8 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
         owner.remove(generation);
         for (const off of rootListeners) off();
         authorize.dispose?.();
+        activeSubagentRuns.clear();
+        endedSubagentRuns.clear();
         chats.clear();
       }
     })();
@@ -1498,7 +2100,10 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
 
   function terminate() {
     stopPlugin();
-    for (const chat of chats.values()) chat.cancel?.();
+    for (const chat of chats.values()) {
+      clearChatTimers(chat);
+      chat.cancel?.();
+    }
     runtime.terminate?.(); // Synchronously signal each owned child, including during process 'exit'.
   }
 
@@ -1508,7 +2113,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
     return shutdown = (async () => {
       // The caller already fenced the wire. Finish the checkpoint before
       // releasing any binding lease, even on a shutdown in mid-output.
-      await Promise.allSettled([...chats.values()].map(chat => disposeChat(chat.agent)));
+      await Promise.allSettled([...chats.values()].map(chat => disposeChatEntry(chat, 'shutdown')));
       await finishRuntime();
     })();
   }
@@ -1517,68 +2122,140 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
 
   owner.add(generation);
   if (root.fiber) {
-    rootListeners.push(root.on('session/disposed', session => { clearUndispatched(session.id, session.header?.createdAt); void disposeChat(session); }, { global: true }),
-      root.on('agent/disposed', ({ agent }) => { clearUndispatched(agent.id, agent.session?.header?.createdAt); void disposeChat(agent); }, { global: true }));
+    rootListeners.push(
+      root.on('session/disposed', session => { void handleDisposed(session); }, { global: true }),
+      root.on('agent/disposed', ({ agent }) => { void handleDisposed(agent); }, { global: true }),
+    );
   }
+  rootListeners.push(
+    root.on('subagent/start', ({ id, runId, parentSessionId, local } = {}) => {
+      if (local === true && typeof id === 'string' && typeof runId === 'string') {
+        activeSubagentRuns.set(id, { runId, parentSessionId, local: true });
+        const chat = chats.get(id);
+        if (chat && chat.state === 'attached' && !chat.running && !chat.runId) chat.runId = runId;
+      }
+    }, { global: true }),
+    root.on('subagent/end', ({ id, runId, local, stopReason } = {}) => {
+      if (typeof id === 'string' && typeof runId === 'string') {
+        if (activeSubagentRuns.get(id)?.runId === runId) activeSubagentRuns.delete(id);
+        const chat = chats.get(id);
+        if (chat && chat.state === 'pendingPark' && chat.runId === runId) {
+          if (local === true && stopReason === 'completed') {
+            promoteToParked(chat);
+          } else {
+            void evictChat(chat, `park-rejected-${stopReason ?? 'unknown'}`);
+          }
+        } else if (chat && chat.state === 'parked') {
+          if (chat.runId !== runId || stopReason !== 'completed') {
+            void evictChat(chat, `subagent-end-${stopReason ?? 'unknown'}`);
+          }
+        } else if (chat && chat.state === 'attached' && chat.runId === runId) {
+          pruneEndedSubagentRuns();
+          endedSubagentRuns.set(runId, { id, local: local === true, stopReason, at: Date.now() });
+        }
+      }
+    }, { global: true }),
+    root.on('workspace/session-archived', ({ sessionId } = {}) => {
+      if (!sessionId) return;
+      // Runs inside workspaceRegistry's parallel write queue: synchronously
+      // detach & revoke authority, then close asynchronously without blocking.
+      evictParkedSubtree(sessionId, 'ancestor-archived');
+      const chat = chats.get(sessionId);
+      if (chat?.state === 'claiming') {
+        chat.claimingInvalidated = true;
+        void disposeChatEntry(chat, 'session-archived');
+      } else if (chat && !chat.running) {
+        void evictChat(chat, 'session-archived');
+      }
+    }, { global: true }),
+    root.on('workspace/session-stop', ({ sessionId } = {}) => {
+      if (!sessionId) return;
+      evictParkedSubtree(sessionId, 'ancestor-stop');
+      const chat = chats.get(sessionId);
+      if (chat?.state === 'claiming') {
+        chat.claimingInvalidated = true;
+        void disposeChatEntry(chat, 'session-stop');
+      } else if (chat && (chat.state === 'pendingPark' || chat.state === 'parked')) {
+        void evictChat(chat, 'session-stop');
+      }
+    }, { global: true }),
+  );
   function armIdleRetirement(chat) {
     clearTimeout(chat.idleTimer);
+    chat.idleTimer = undefined;
     if (!chat.session || chat.bg || chat.running || pluginLifetime.signal.aborted) return;
+    if (chat.state !== 'attached' && chat.state !== 'parked') return;
     const current = chat.session;
-    chat.idleTimer = setTimeout(() => {
-      if (chat.session === current && !chat.running && !chat.bg) abandon(chat);
-    }, ACP_IDLE_MS).unref();
+    const delayMs = chat.isSubagent ? ACP_SUBAGENT_IDLE_MS : ACP_MAIN_IDLE_MS;
+    chat.idleTimer = detached(() => setTimeout(() => {
+      if (chat.session !== current || chat.running || chat.bg) return;
+      if (chat.state === 'parked') void evictChat(chat, 'idle-timeout-parked');
+      else if (chat.state === 'attached') abandon(chat, 'idle-timeout');
+    }, delayMs).unref());
   }
-  function abandon(chat) { void retireBackground(chat).catch(() => ctx.logger.warn('Antigravity background process did not close cleanly.')); }
+  function abandon(chat, reason = 'abandon') {
+    void retireBackground(chat, reason).catch(() => ctx.logger.warn('Antigravity background process did not close cleanly.'));
+  }
   ctx.on('agent/inbox/discarded', ({ agent, message }) => {
     const chat = chats.get(agent.id);
-    if (chat?.bg?.token === message.id && !chat.bg.claimed) abandon(chat);
+    if (chat?.bg?.token === message.id && !chat.bg.claimed) abandon(chat, 'inbox-discarded');
   }, { global: true });
   ctx.on('agent/status', ({ agent, status }) => {
     const chat = chats.get(agent.id), bg = chat?.bg;
     if (status !== 'idle' || chat?.agent !== agent || !bg || bg.claimed) return;
     queueMicrotask(() => {
       // A failed/rejected preceding step may leave next-turn work undrained.
-      if (agent.status === 'idle' && chat.bg === bg && !bg.claimed) abandon(chat);
+      if (agent.status === 'idle' && chat.bg === bg && !bg.claimed) abandon(chat, 'idle-undrained');
     });
   }, { global: true });
   rootListeners.push(root.on('session/event', (session, event) => {
     if (event.type === 'turn/end') clearUndispatched(session.id, session.header?.createdAt, event.data.turn);
     else if (event.type === 'model/selection' && event.data?.provider !== GOOGLE) clearUndispatched(session.id, session.header?.createdAt);
     const chat = chats.get(session.id);
-    if (event.type === 'turn/end' && chat?.agent.session === session) {
+    if (event.type === 'turn/end' && chat?.agent?.session === session) {
       const rolledBack = confirmCheckpoint(chat, event.data);
+      const okReason = ['completed', 'max-tokens'].includes(event.data.reason?.kind);
+      chat.lastTurnCompleted = Boolean(!rolledBack && okReason && event.data.turn === chat.lastAttemptedTurn);
       if (pluginLifetime.signal.aborted) finishRetired(chat);
-      else if (rolledBack) abandon(chat);
+      else if (rolledBack) abandon(chat, 'turn-rollback');
     }
   }, { global: true }), root.on('agent/status', ({ agent, status }) => {
     const chat = chats.get(agent.id);
     if (status !== 'idle' || chat?.agent !== agent || !chat.provisional) return;
     // The native driver also becomes idle when appending turn/end throws.
     confirmCheckpoint(chat, { turn: chat.provisional.turn });
+    chat.lastTurnCompleted = false;
     if (pluginLifetime.signal.aborted) finishRetired(chat);
-    else abandon(chat);
+    else abandon(chat, 'idle-unconfirmed');
   }, { global: true }));
   ctx.on('session/event', (session, event) => {
     const chat = chats.get(session.id);
-    if (!chat || chat.agent.session !== session) return;
+    if (!chat || chat.state !== 'attached' || chat.agent?.session !== session) return;
     if (event.type === 'model/selection' && chat.armed
       && (event.data.provider !== GOOGLE || event.data.model !== chat.armedModel)) {
       chat.armed = false;
-      if (chat.bg || chat.activeTools?.size) abandon(chat);
+      if (!chat.foregroundPermission) chat.activeAccess = undefined;
+      if (chat.bg || chat.activeTools?.size) abandon(chat, 'model-changed');
     } else if (['working-directory/change', 'workspace-root/change'].includes(event.type) && !event.data.host && chat.running && !chat.bg && chat.policy) {
       // DSH's working_directory tool may change cwd mid-prompt. Do not cut
       // off its MCP reply. The old lease stops accepting calls via samePolicy;
       // no detached work can wake from this process, and the next prompt reopens.
       chat.armed = false;
+      chat.dirtyRoute = true;
     } else if ((chat.running || chat.armed) && ['sandbox/mode', 'approval/policy', 'permission/preset', 'working-directory/change', 'workspace-root/change'].includes(event.type)) {
+      if (event.type === 'workspace-root/change' && !chat.running && !chat.bg && !(chat.activeTools?.size > 0) && chat.mode === 'full') {
+        const current = executionPolicy(chat.agent, ctx);
+        if (current.mode === 'full' && typeof current.cwd === 'string' && isLocalAgyPath(current.cwd)
+          && typeof chat.cwd === 'string' && sameAgyPath(current.cwd, chat.cwd)) return;
+      }
       const epoch = chat.epoch;
       queueMicrotask(() => {
-        if (chat.epoch === epoch && (chat.running || chat.armed) && chat.policy && !chat.policy()) abandon(chat);
+        if (chat.epoch === epoch && (chat.running || chat.armed) && chat.policy && !chat.policy()) abandon(chat, 'policy-change');
       });
     } else if (event.type === 'turn/end' && chat.bg && !chat.bg.claimed
       && !chat.agent.inbox.nextTurn.some(message => message.id === chat.bg.token)) {
       // Stop/pre-step rejection can occur after the inbox claim but before stream().
-      abandon(chat);
+      abandon(chat, 'wave-unclaimed');
     }
   }, { global: true });
   ctx.effect(() => {
@@ -1599,7 +2276,8 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
       return chat?.agent === agent && chat.draining && chat.provisional?.turn === turn;
     });
     stopPlugin();
-    for (const chat of chats.values()) {
+    for (const chat of [...chats.values()]) {
+      clearChatTimers(chat);
       chat.armed = false;
       chat.draining = true;
       if (chat.running && (chat.promptStarted || chat.steering)) {
@@ -1611,7 +2289,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
         chat.bridge?.setTurn(undefined);
         discardBackground(chat);
         if (!chat.running || !chat.promptStarted && chat.session) {
-          if (chat.running || chat.provisional) void closeChat(chat).then(error => { if (error) reportCloseFailure(error); });
+          if (chat.running || chat.provisional) void closeChat(chat, false, 'plugin-unload').then(error => { if (error) reportCloseFailure(error); });
           else finishRetired(chat);
         }
       }

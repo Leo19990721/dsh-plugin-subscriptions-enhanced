@@ -201,7 +201,7 @@ test('idle retirement reaps ACP and the next native turn resumes the same offici
   const arm = globalThis.setTimeout, cancelled = Promise.withResolvers();
   let expire;
   t.mock.method(globalThis, 'setTimeout', (fn, ms, ...args) => {
-    if (ms === 10 * 60_000) expire = fn;
+    if (ms === 60 * 60_000) expire = fn;
     return arm(fn, ms, ...args);
   });
   const h = await fixture(t, { apis: { onCancel: cancelled.resolve } });

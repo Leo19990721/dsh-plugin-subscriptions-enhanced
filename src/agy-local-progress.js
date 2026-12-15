@@ -232,36 +232,163 @@ export function agyProgress(nextIndex = 0, { displayTool, previousTool, now = Da
   };
 }
 
-export function agyUsage(usage, contextUsage) {
-  const number = (source, key) => Number.isSafeInteger(source?.[key]) && source[key] >= 0 ? source[key] : undefined;
-  const rawInput = number(usage, 'inputTokens'), outputTokens = number(usage, 'outputTokens');
-  const liveUsed = number(contextUsage, 'used');
-  if (rawInput === undefined && liveUsed === undefined) return;
-  const read = number(usage, 'cachedReadTokens') ?? 0;
-  const write = number(usage, 'cachedWriteTokens') ?? 0;
-  const out = outputTokens ?? 0;
-  // DSH computes prompt pressure as inputTokens + cacheReadTokens + cacheWriteTokens.
-  // ACP inputTokens already includes cachedReadTokens (and sums across tool loops).
-  const uncachedRaw = rawInput !== undefined ? (read <= rawInput ? rawInput - read : rawInput) : 0;
-  const totalPromptRaw = uncachedRaw + read + write;
-  let inputTokens = uncachedRaw;
-  let cacheReadTokens = read;
-  let cacheWriteTokens = write;
-  if (liveUsed !== undefined) {
-    if (totalPromptRaw > 0 && liveUsed < totalPromptRaw) {
-      const ratio = liveUsed / totalPromptRaw;
-      cacheReadTokens = Math.min(liveUsed, Math.round(read * ratio));
-      cacheWriteTokens = Math.min(liveUsed - cacheReadTokens, Math.round(write * ratio));
-      inputTokens = Math.max(0, liveUsed - cacheReadTokens - cacheWriteTokens);
-    } else if (totalPromptRaw === 0) {
-      inputTokens = liveUsed;
+const AGY_USAGE_SCHEMA_VERSION = 1;
+const DEFAULT_MAX_DIRECT_PROMPT_TOKENS = 1_000_000;
+
+function nonNegInt(source, key) {
+  const value = source?.[key];
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0)
+    ? value : undefined;
+}
+
+function posInt(source, key) {
+  const value = nonNegInt(source, key);
+  return value !== undefined && value > 0 ? value : undefined;
+}
+
+/**
+ * Separate conservative window-safe DSH TokenUsage from exact cumulative ACP turn usage.
+ *
+ * - Native `usage` keeps `contextPressure` / `ContextMeter` bounded to a single
+ *   request's window (`contextUsage.used`) without double-subtracting `cachedReadTokens`
+ *   from `inputTokens` (official agy reports disjoint uncached `inputTokens`).
+ * - Adapter-private `replayState.response.agyUsage` (v1) carries the exact cumulative
+ *   four-bucket turn accounting for enhanced projections (`cache-window`) without
+ *   inflating context occupancy.
+ */
+export function agyUsageEnvelope(usage, contextUsage, { maxDirectPromptTokens = DEFAULT_MAX_DIRECT_PROMPT_TOKENS } = {}) {
+  const rawInput = nonNegInt(usage, 'inputTokens');
+  const read = nonNegInt(usage, 'cachedReadTokens');
+  const write = nonNegInt(usage, 'cachedWriteTokens');
+  const out = nonNegInt(usage, 'outputTokens');
+  const thought = nonNegInt(usage, 'thoughtTokens');
+  const total = nonNegInt(usage, 'totalTokens');
+  const liveUsed = nonNegInt(contextUsage, 'used');
+  const liveSize = posInt(contextUsage, 'size');
+
+  const maxDirect = Number.isSafeInteger(maxDirectPromptTokens) && maxDirectPromptTokens > 0
+    ? maxDirectPromptTokens : DEFAULT_MAX_DIRECT_PROMPT_TOKENS;
+  const effectiveUsed = liveUsed !== undefined
+    && (liveSize === undefined || liveUsed <= liveSize)
+    && liveUsed <= maxDirect
+    ? liveUsed : undefined;
+
+  if (rawInput === undefined && liveUsed === undefined) {
+    return { usage: undefined, replayState: undefined, diagnostic: undefined };
+  }
+
+  if (rawInput === undefined) {
+    const nativeUsage = effectiveUsed !== undefined
+      ? { inputTokens: effectiveUsed, outputTokens: 0, totalTokens: effectiveUsed }
+      : undefined;
+    const agyUsageRecord = {
+      v: AGY_USAGE_SCHEMA_VERSION,
+      kind: 'context-only',
+      contextUsed: liveUsed,
+      ...(liveSize !== undefined ? { contextSize: liveSize } : {}),
+    };
+    return {
+      usage: nativeUsage,
+      replayState: { response: { agyUsage: agyUsageRecord } },
+      diagnostic: {
+        usageKind: 'context-only',
+        thoughtPresent: false,
+        totalPresent: false,
+        totalConsistency: 'absent',
+        contextUsed: liveUsed,
+        ...(liveSize !== undefined ? { contextSize: liveSize } : {}),
+        cacheHitPct: null,
+        coldCache: 'unknown',
+      },
+    };
+  }
+
+  const cacheRead = read ?? 0;
+  const cacheWrite = write ?? 0;
+  const outputTokens = out ?? 0;
+  const promptSum = rawInput + cacheRead + cacheWrite;
+  const totalSum = promptSum + outputTokens;
+  if (!Number.isSafeInteger(promptSum) || !Number.isSafeInteger(totalSum)) {
+    return { usage: undefined, replayState: undefined, diagnostic: undefined };
+  }
+
+  let totalConsistency = 'absent';
+  if (total !== undefined) {
+    if (total === totalSum) totalConsistency = 'exact';
+    else if (thought !== undefined && Number.isSafeInteger(totalSum + thought) && total === totalSum + thought) {
+      totalConsistency = 'plus-thought';
+    } else {
+      totalConsistency = 'mismatch';
     }
   }
-  const totalTokens = inputTokens + cacheReadTokens + cacheWriteTokens + out;
-  return {
-    inputTokens, outputTokens: out,
-    ...(cacheReadTokens ? { cacheReadTokens } : {}),
-    ...(cacheWriteTokens ? { cacheWriteTokens } : {}),
-    ...(totalTokens >= inputTokens + out ? { totalTokens } : {}),
+
+  // Omit native usage if valid window occupancy is absent and the cumulative prompt
+  // exceeds a single context window, preventing false 100% pressure or compaction.
+  let nativeUsage;
+  if (!(effectiveUsed === undefined && promptSum > maxDirect)) {
+    let inputTokens = rawInput;
+    let cacheReadTokens = cacheRead;
+    let cacheWriteTokens = cacheWrite;
+    if (effectiveUsed !== undefined && promptSum > 0 && effectiveUsed < promptSum) {
+      const ratio = effectiveUsed / promptSum;
+      cacheReadTokens = Math.min(effectiveUsed, Math.round(cacheRead * ratio));
+      cacheWriteTokens = Math.min(effectiveUsed - cacheReadTokens, Math.round(cacheWrite * ratio));
+      inputTokens = Math.max(0, effectiveUsed - cacheReadTokens - cacheWriteTokens);
+    }
+    const nativePrompt = inputTokens + cacheReadTokens + cacheWriteTokens;
+    const nativeTotal = nativePrompt + outputTokens;
+    if (Number.isSafeInteger(nativePrompt) && Number.isSafeInteger(nativeTotal)) {
+      const includeRead = read !== undefined;
+      const includeWrite = write !== undefined || cacheWriteTokens > 0;
+      nativeUsage = {
+        inputTokens,
+        outputTokens,
+        ...(includeRead ? { cacheReadTokens } : {}),
+        ...(includeWrite ? { cacheWriteTokens } : {}),
+        totalTokens: nativeTotal,
+      };
+    }
+  }
+
+  const agyUsageRecord = {
+    v: AGY_USAGE_SCHEMA_VERSION,
+    kind: 'reported',
+    inputTokens: rawInput,
+    outputTokens,
+    cacheReadTokens: cacheRead,
+    cacheWriteTokens: cacheWrite,
+    totalTokens: totalSum,
+    ...(read === undefined ? { cacheReadKnown: false } : {}),
+    ...(totalConsistency !== 'absent' ? { totalConsistency } : {}),
+    ...(liveUsed !== undefined ? { contextUsed: liveUsed } : {}),
+    ...(liveSize !== undefined ? { contextSize: liveSize } : {}),
   };
+
+  const cacheHitPct = promptSum > 0 && read !== undefined
+    ? Math.round((cacheRead / promptSum) * 10000) / 100
+    : null;
+  const coldCache = promptSum > 0 && read !== undefined ? cacheRead === 0 : 'unknown';
+
+  return {
+    usage: nativeUsage,
+    replayState: { response: { agyUsage: agyUsageRecord } },
+    diagnostic: {
+      usageKind: 'reported',
+      rawInput,
+      ...(read !== undefined ? { cacheRead: read } : {}),
+      ...(write !== undefined ? { cacheWrite: write } : {}),
+      ...(out !== undefined ? { output: out } : {}),
+      thoughtPresent: thought !== undefined,
+      totalPresent: total !== undefined,
+      totalConsistency,
+      ...(liveUsed !== undefined ? { contextUsed: liveUsed } : {}),
+      ...(liveSize !== undefined ? { contextSize: liveSize } : {}),
+      cacheHitPct,
+      coldCache,
+    },
+  };
+}
+
+export function agyUsage(usage, contextUsage, options) {
+  return agyUsageEnvelope(usage, contextUsage, options).usage;
 }

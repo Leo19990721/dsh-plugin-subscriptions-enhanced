@@ -7,8 +7,8 @@ import { AgyAcpClient, AgyAcpError, AgyAcpErrorCode as ACP } from './agy-acp-cli
 import { agyPathKey, agyWindowsEnv, discoverAgyExecutable, isLocalAgyPath, sameAgyPath, verifiedAgyExecutable } from './agy-launch.js';
 import { LOCAL_FRAME_BYTES } from './agy-local-context.js';
 import { agyProxyEnv, agyProxySnapshot, agyRecoveryFingerprint } from './agy-local-proxy.js';
-import { agentsHomePath, agentsSkillsPath, agyBrainMediaAccess, agySkillMirrorAccess, AGY_RULE_CHUNK_BYTES, dshHomePath, ensureAgyDirectory, inventoryAgyWorkspace, loadAgyMcpNamespaceKey,
-  ordinaryAgyDirectory, readAgyRules, retireAgyLegacyBrowserCaches, syncAgyRules, syncAgySkills, withinAgyWritableRoots } from './agy-local-storage.js';
+import { agentsHomePath, agentsSkillsPath, agyBrainMediaAccess, agySkillMirrorAccess, AGY_RULE_CHUNK_BYTES, computeAgyWorkspaceContentFingerprint, dshHomePath, ensureAgyDirectory, inventoryAgyWorkspace, loadAgyMcpNamespaceKey,
+  ordinaryAgyDirectory, readAgyRulesWithContent, retireAgyLegacyBrowserCaches, syncAgyRules, syncAgySkills, withinAgyWritableRoots } from './agy-local-storage.js';
 import { openAgyFileHook } from './agy-local-file-hook.js';
 import { agySubagentHookConfig } from './agy-local-subagent-hook.js';
 import { agyStateKey, createAgyStorageLifecycle } from './agy-local-lifecycle.js';
@@ -367,13 +367,33 @@ export function createLocalAgy({ executable, proxy, dataDir, agentsFile } = {}, 
     return (await workspaceInventory(contextCwd(cwd, canonical), signal)).fingerprint;
   }
 
+  async function workspaceContentFingerprint(cwd, signal) {
+    signal?.throwIfAborted();
+    if (disposed) throw fault('closed');
+    const canonical = await actualDirectory(cwd);
+    const contextDir = contextCwd(cwd, canonical);
+    const inventory = await workspaceInventory(contextDir, signal);
+    const contentFingerprint = await computeAgyWorkspaceContentFingerprint(inventory, { signal }).catch(() => undefined);
+    if (!contentFingerprint) return undefined;
+    // Re-check the stat snapshot after hashing so concurrent edits fail closed.
+    const verified = await workspaceInventory(contextDir, signal).catch(() => undefined);
+    if (!verified || verified.fingerprint !== inventory.fingerprint) return undefined;
+    return { fingerprint: inventory.fingerprint, contentFingerprint };
+  }
+
   async function materializeWorkspace(settingsDir, cwd, signal) {
     // The same lease protects setup, the live process and all retirement work.
     const inventory = await workspaceInventory(cwd, signal);
     try {
-      const rules = await readAgyRules(inventory);
-      await syncAgySkills(inventory, settingsDir, signal);
-      return { rules, fingerprint: inventory.fingerprint };
+      const { sections: rules, ruleDigests, remainingBytes } = await readAgyRulesWithContent(inventory, { signal });
+      const synced = await syncAgySkills(inventory, settingsDir, signal, { maxContentBytes: remainingBytes });
+      const contentFingerprint = await computeAgyWorkspaceContentFingerprint(inventory, {
+        signal,
+        maxBytes: remainingBytes,
+        ruleDigests,
+        skillsContentDigest: synced?.skillsContentDigest,
+      }).catch(() => undefined);
+      return { rules, fingerprint: inventory.fingerprint, contentFingerprint };
     } catch (error) {
       signal.throwIfAborted();
       warnSkillSync('skill sync', error);
@@ -441,7 +461,7 @@ export function createLocalAgy({ executable, proxy, dataDir, agentsFile } = {}, 
     if (!await pending.reap(signal)) throw new AgyAcpError(ACP.CLOSE_TIMEOUT);
   }
 
-  async function open(signal, { id, cwd: requestedCwd, mode = 'read-only', officialId, expectedBinding, mcpServers = [], onPermission, checkFileAccess,
+  async function open(signal, { id, cwd: requestedCwd, mode = 'read-only', officialId, expectedBinding, mcpServers = [], onPermission, checkFileAccess, captureFileLease,
     onBackgroundUpdate, onBackgroundPermission, onDisconnect, persona, nativeSubagents = false, nativeQuestions = false,
     nativeTodo = false, nativeReadImage = false, nativeSchedules = false, nativeQuota = false, terminalTools, ephemeral = false } = {}) {
     if (disposed) throw fault('closed');
@@ -497,7 +517,7 @@ export function createLocalAgy({ executable, proxy, dataDir, agentsFile } = {}, 
       const bridgeGuidance = text => bridgeName ? text.replaceAll('mcp_dsh_', `mcp_${bridgeName}_`) : text;
       const effectiveMode = ephemeral ? 'read-only' : mode;
       const restricted = !catalog && restrictedMode(effectiveMode) ? restrictedToolsFor(effectiveMode, bridgeName, terminalTools) : undefined;
-      if (restricted) fileHook = await openAgyFileHook({ reason: restricted.fileReason, readOnly: effectiveMode === 'read-only' }, checkFileAccess ?? (async (paths, read) => {
+      if (restricted) fileHook = await openAgyFileHook({ reason: restricted.fileReason, readOnly: effectiveMode === 'read-only', captureLease: captureFileLease }, checkFileAccess ?? (async (paths, read) => {
         for (const path of paths) {
           const brainMedia = await agyBrainMediaAccess(settingsDir, path, cwd, read);
           if (brainMedia === false || (brainMedia === undefined && !await withinAgyWritableRoots(path, cwd, cwd))) return false;
@@ -588,7 +608,7 @@ export function createLocalAgy({ executable, proxy, dataDir, agentsFile } = {}, 
       if (disposed || closing) throw fault('closed');
       if (!session.options) throw fault('catalog-unavailable');
       return { id: session.id, get options() { return session.options; }, get capabilities() { return session.capabilities; },
-        workspaceFingerprint: workspace?.fingerprint, proxyFingerprint: proxySnapshot.fingerprint,
+        workspaceFingerprint: workspace?.fingerprint, workspaceContentFingerprint: workspace?.contentFingerprint, proxyFingerprint: proxySnapshot.fingerprint,
         ...(lease && {
           writeBinding: (row, control) => withBinding(() => writeBinding(id, row, control)),
           rollbackBinding: (expected, previous) => withBinding(() => restoreBinding(id, expected, previous)),
@@ -698,7 +718,7 @@ export function createLocalAgy({ executable, proxy, dataDir, agentsFile } = {}, 
   const logout = signal => track(runAuthAction(signal, 'logout'));
   const historyArchivePath = id => id === undefined ? undefined : join(directory(id), 'dsh-history-archive.md');
 
-  return Object.freeze({ open: openTracked, mcpNamespace, workspaceFingerprint, proxyFingerprint, recoveryFingerprint,
+  return Object.freeze({ open: openTracked, mcpNamespace, workspaceFingerprint, workspaceContentFingerprint, proxyFingerprint, recoveryFingerprint,
     readBinding, writeBinding, rollbackBinding, historyArchivePath, authenticate, logout, fetchQuota,
     collectGarbage: storage.collectGarbage, stopGarbage: storage.dispose, terminate, async dispose(retain) {
       disposed = true;

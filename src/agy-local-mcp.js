@@ -246,8 +246,8 @@ export function agyMcpTools(ctx, agent, toolSet, servers, allowSubagents = false
     .map(tool => [tool.name, tool]));
 }
 
-/** Private ACP MCP capability. The owning agent's context outlives a provider hot reload. */
-export async function openAgyMcp(ctx, { waitMs = 5000, declarations = [], serverName } = {}) {
+/** Private ACP MCP capability. Resolves tools and execution against the active turn's live context. */
+export async function openAgyMcp(hostCtx, { waitMs = 5000, declarations = [], serverName } = {}) {
   // ACP reports the generated function name, not a server ID or its transport.
   // A private server namespace keeps an external static alias from overlapping it.
   if (serverName === undefined) serverName = `dsh${randomBytes(12).toString('hex')}`;
@@ -260,22 +260,35 @@ export async function openAgyMcp(ctx, { waitMs = 5000, declarations = [], server
   const declarationPayload = JSON.stringify(published);
   const namesByAlias = new Map(published.map(({ name }) => [`${prefix}${name}`, name]));
   const token = randomUUID();
-  let pipeline;
-  const getPipeline = () => (pipeline ??= new pipelineApi.ToolExecutionPipeline(ctx));
+  const pipelines = new WeakMap();
+  const turnCtxOf = turn => turn?.agent?.ctx ?? hostCtx;
+  const getPipeline = turnCtx => {
+    let pipeline = pipelines.get(turnCtx);
+    if (!pipeline) {
+      pipeline = new pipelineApi.ToolExecutionPipeline(turnCtx);
+      pipelines.set(turnCtx, pipeline);
+    }
+    return pipeline;
+  };
   let active, wave;
+  let totalInFlight = 0;
+  let activeHttpRequests = 0;
+  let activePermissionChecks = 0;
   const inFlight = new Map(), waiters = new Set();
   const count = (origin, delta) => {
-    const total = (inFlight.get(origin) ?? 0) + delta;
+    totalInFlight = Math.max(0, totalInFlight + delta);
+    const total = Math.max(0, (inFlight.get(origin) ?? 0) + delta);
     if (total) inFlight.set(origin, total); else inFlight.delete(origin);
     if (origin === wave) origin.mcpCount(total);
     else if (origin === active) origin.onMcpCount?.(total);
   };
   const directNames = new Set(declarations.map(({ name }) => name));
-  const agents = ctx.get?.('agents');
   const leased = turn => Boolean(turn && turn === active && !turn.signal.aborted && turn.canCall());
   const withInitiator = (turn, fn) => {
     // The authenticated HTTP receiver must restore the native AgentLoop's
     // initiator scope; goal tools in particular require this, not just exec.agent.
+    const turnCtx = turnCtxOf(turn);
+    const agents = turnCtx?.get?.('agents') ?? hostCtx?.get?.('agents');
     if (agents?.get(turn.agent.id) === turn.agent && turn.agent.status === 'running' && typeof agents.withInitiator === 'function') {
       return agents.withInitiator(turn.agent, fn);
     }
@@ -283,17 +296,18 @@ export async function openAgyMcp(ctx, { waitMs = 5000, declarations = [], server
   };
   const withTools = async (turn, signal, fn) => {
     const { agent, servers, allowSubagents, mode, modelSelection } = turn;
+    const turnCtx = turnCtxOf(turn);
     // A resolved DSH tool set loses revoked tools immediately but never gains
     // tools missing at admission. Resolve afresh so lazily revealed tools are
     // usable in the same ACP prompt, with native conditions still evaluated.
-    const toolSet = await captureAgyToolSet(ctx.tools, { agent, modelSelection, signal });
+    const toolSet = await captureAgyToolSet(turnCtx.tools, { agent, modelSelection, signal });
     try {
       if (!leased(turn) || signal.aborted) return;
-      const tools = agyMcpTools(ctx, agent, toolSet, servers, allowSubagents, mode);
+      const tools = agyMcpTools(turnCtx, agent, toolSet, servers, allowSubagents, mode);
       // A cached direct schema only authorizes the exact definition declared for this
       // prompt. The catalog, fallback calls and ACP permission checks share this cut.
       for (const name of directNames) if (tools.get(name) !== turn.directTools?.get(name)) tools.delete(name);
-      return await fn(tools, toolSet);
+      return await fn(tools, toolSet, turnCtx);
     } finally { toolSet.dispose?.(); }
   };
   const release = turn => { for (const resolve of waiters) resolve(turn); };
@@ -322,71 +336,76 @@ export async function openAgyMcp(ctx, { waitMs = 5000, declarations = [], server
     // Pin the originating lease before reading the async body. A slow request
     // from an idle/retired generation must not borrow a later turn's tools.
     const origin = wave ?? active;
-    let rpc;
-    try {
-      const parts = [];
-      let bytes = 0;
-      for await (const part of req) {
-        if ((bytes += part.length) > 1024 * 1024) return end(413);
-        parts.push(part);
-      }
-      rpc = JSON.parse(Buffer.concat(parts));
-    } catch { return end(400); }
-    if (rpc?.jsonrpc !== '2.0' || typeof rpc.method !== 'string') return end(400);
-    if (rpc.id === undefined) return end(202);
-    const reply = result => end(200, { jsonrpc: '2.0', id: rpc.id, result });
-    const fail = (code, message) => end(200, { jsonrpc: '2.0', id: rpc.id, error: { code, message } });
-    if (rpc.method === 'initialize') return reply({ protocolVersion: SUPPORTED_VERSIONS.has(rpc.params?.protocolVersion)
-      ? rpc.params.protocolVersion : MCP_VERSION, capabilities: { tools: {} }, serverInfo: { name: 'dsh-tools', version: '1' } });
-    if (rpc.method === 'ping') return reply({});
+    activeHttpRequests++;
     let counted = false;
     const stopCounting = () => {
       if (counted) { counted = false; count(origin, -1); }
     };
     try {
-      if (rpc.method === 'tools/list') {
-        // ACP can eagerly load all supplied declarations and silently truncate
-        // them. Expose a fixed discovery surface; only core tools use direct
-        // declarations. The entire exact DSH set remains available on demand.
-        return reply({ tools: JSON.parse(declarationPayload) });
-      }
-      if (rpc.method !== 'tools/call') return fail(-32601, 'Method not found');
-      if (!origin || origin !== (wave ?? active)) return fail(-32602, 'Tool unavailable in this DSH turn');
-      // Only a signed, live wave opens this bounded wait. Never let an idle
-      // HTTP call hitch a ride on a future ordinary prompt or another wave.
-      if (origin === wave) { count(origin, 1); counted = true; }
-      const turn = active ?? (wave && await waitForTurn(res));
-      let { name, arguments: args = {} } = rpc.params ?? {};
-      if (res.destroyed || origin !== (wave ?? active) || !leased(turn)) return fail(-32602, 'Tool unavailable in this DSH turn');
-      const discovery = name === CATALOG_TOOL;
-      if (name === CALL_TOOL) {
-        if (!objectValue(args) || typeof args.name !== 'string' || typeof args.arguments_json !== 'string') return fail(-32602, 'Expected a tool name and JSON arguments object');
-        name = args.name;
-        if (gatewayName(name)) return fail(-32602, 'Tool unavailable in this DSH turn');
-        try { args = JSON.parse(args.arguments_json); } catch { return fail(-32602, 'Invalid JSON arguments'); }
-        if (!objectValue(args)) return fail(-32602, 'Expected a JSON arguments object');
-      } else if (!discovery && !directNames.has(name)) return fail(-32602, 'Use the DSH tool catalog and exact-name invocation');
-      const disconnect = new AbortController();
-      res.on('close', () => { disconnect.abort(); stopCounting(); });
-      const callSignal = AbortSignal.any([turn.signal, disconnect.signal]);
-      if (!counted) { counted = true; count(origin, 1); }
-      const result = await withInitiator(turn, () => withTools(turn, callSignal, async (tools, toolSet) => {
-        if (discovery) {
-          const found = catalogResponse(tools, args, prefix, directNames);
-          return found && { content: [{ type: 'text', text: JSON.stringify(found) }], isError: false };
+      let rpc;
+      try {
+        const parts = [];
+        let bytes = 0;
+        for await (const part of req) {
+          if ((bytes += part.length) > 1024 * 1024) return end(413);
+          parts.push(part);
         }
-        if (!tools.has(name)) return;
-        const input = { agent: turn.agent, signal: callSignal,
-          calls: [{ type: 'tool-call', id: randomUUID(), name, arguments: JSON.stringify(args) }] };
-        const { results } = typeof ctx.tools.resolve === 'function'
-          ? await pipelineApi.executeToolBatch({ ...input, toolSet }, getPipeline(), () => 1)
-          : await ctx.tools.execute({ ...input, toolStep: toolSet });
-        if (!results[0]?.result) throw new Error('DSH tool did not settle');
-        return mcpToolResult(ctx, name, results[0].result, callSignal);
-      }));
-      return result ? reply(result) : fail(-32602, 'Tool unavailable in this DSH turn');
-    } catch { return fail(-32603, 'DSH tool execution failed'); }
-    finally { stopCounting(); }
+        rpc = JSON.parse(Buffer.concat(parts));
+      } catch { return end(400); }
+      if (rpc?.jsonrpc !== '2.0' || typeof rpc.method !== 'string') return end(400);
+      if (rpc.id === undefined) return end(202);
+      const reply = result => end(200, { jsonrpc: '2.0', id: rpc.id, result });
+      const fail = (code, message) => end(200, { jsonrpc: '2.0', id: rpc.id, error: { code, message } });
+      if (rpc.method === 'initialize') return reply({ protocolVersion: SUPPORTED_VERSIONS.has(rpc.params?.protocolVersion)
+        ? rpc.params.protocolVersion : MCP_VERSION, capabilities: { tools: {} }, serverInfo: { name: 'dsh-tools', version: '1' } });
+      if (rpc.method === 'ping') return reply({});
+      try {
+        if (rpc.method === 'tools/list') {
+          // ACP can eagerly load all supplied declarations and silently truncate
+          // them. Expose a fixed discovery surface; only core tools use direct
+          // declarations. The entire exact DSH set remains available on demand.
+          return reply({ tools: JSON.parse(declarationPayload) });
+        }
+        if (rpc.method !== 'tools/call') return fail(-32601, 'Method not found');
+        if (!origin || origin !== (wave ?? active)) return fail(-32602, 'Tool unavailable in this DSH turn');
+        // Only a signed, live wave opens this bounded wait. Never let an idle
+        // HTTP call hitch a ride on a future ordinary prompt or another wave.
+        if (origin === wave) { count(origin, 1); counted = true; }
+        const turn = active ?? (wave && await waitForTurn(res));
+        let { name, arguments: args = {} } = rpc.params ?? {};
+        if (res.destroyed || origin !== (wave ?? active) || !leased(turn)) return fail(-32602, 'Tool unavailable in this DSH turn');
+        const discovery = name === CATALOG_TOOL;
+        if (name === CALL_TOOL) {
+          if (!objectValue(args) || typeof args.name !== 'string' || typeof args.arguments_json !== 'string') return fail(-32602, 'Expected a tool name and JSON arguments object');
+          name = args.name;
+          if (gatewayName(name)) return fail(-32602, 'Tool unavailable in this DSH turn');
+          try { args = JSON.parse(args.arguments_json); } catch { return fail(-32602, 'Invalid JSON arguments'); }
+          if (!objectValue(args)) return fail(-32602, 'Expected a JSON arguments object');
+        } else if (!discovery && !directNames.has(name)) return fail(-32602, 'Use the DSH tool catalog and exact-name invocation');
+        const disconnect = new AbortController();
+        res.on('close', () => { disconnect.abort(); stopCounting(); });
+        const callSignal = AbortSignal.any([turn.signal, disconnect.signal]);
+        if (!counted) { counted = true; count(origin, 1); }
+        const result = await withInitiator(turn, () => withTools(turn, callSignal, async (tools, toolSet, turnCtx) => {
+          if (discovery) {
+            const found = catalogResponse(tools, args, prefix, directNames);
+            return found && { content: [{ type: 'text', text: JSON.stringify(found) }], isError: false };
+          }
+          if (!tools.has(name)) return;
+          const input = { agent: turn.agent, signal: callSignal,
+            calls: [{ type: 'tool-call', id: randomUUID(), name, arguments: JSON.stringify(args) }] };
+          const { results } = typeof turnCtx.tools.resolve === 'function'
+            ? await pipelineApi.executeToolBatch({ ...input, toolSet }, getPipeline(turnCtx), () => 1)
+            : await turnCtx.tools.execute({ ...input, toolStep: toolSet });
+          if (!results[0]?.result) throw new Error('DSH tool did not settle');
+          return mcpToolResult(turnCtx, name, results[0].result, callSignal);
+        }));
+        return result ? reply(result) : fail(-32602, 'Tool unavailable in this DSH turn');
+      } catch { return fail(-32603, 'DSH tool execution failed'); }
+    } finally {
+      stopCounting();
+      activeHttpRequests = Math.max(0, activeHttpRequests - 1);
+    }
   });
   await listenLocalHttp(server);
   server.unref();
@@ -400,8 +419,13 @@ export async function openAgyMcp(ctx, { waitMs = 5000, declarations = [], server
       if (name === CATALOG_TOOL) return true;
       const target = name === CALL_TOOL ? toolCall.rawInput?.name : name;
       if (typeof target !== 'string') return false;
-      return Boolean(await withInitiator(turn, () => withTools(turn, AbortSignal.any([turn.signal, signal]), tools => tools.has(target)))
-        .catch(() => false)) && !signal.aborted && leased(turn);
+      activePermissionChecks++;
+      try {
+        return Boolean(await withInitiator(turn, () => withTools(turn, AbortSignal.any([turn.signal, signal]), tools => tools.has(target)))
+          .catch(() => false)) && !signal.aborted && leased(turn);
+      } finally {
+        activePermissionChecks = Math.max(0, activePermissionChecks - 1);
+      }
     },
     beginWave(value) {
       forgetWave(); active = undefined; wave = value;
@@ -409,6 +433,12 @@ export async function openAgyMcp(ctx, { waitMs = 5000, declarations = [], server
       wave.signal.addEventListener('abort', forgetWave, { once: true });
     },
     get inFlight() { return inFlight.get(wave ?? active) ?? 0; },
+    get totalInFlight() { return totalInFlight + activeHttpRequests + activePermissionChecks; },
+    park() {
+      forgetWave();
+      active = undefined;
+      release(undefined);
+    },
     clearTurn(value) { if (active === value) active = undefined; },
     setTurn(value) {
       if (value && wave && value.wave !== wave) return;

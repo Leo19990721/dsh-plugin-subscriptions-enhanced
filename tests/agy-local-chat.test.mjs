@@ -247,7 +247,7 @@ test('idle ACP retirement waits for the real child and lease before resuming the
   let runtime, dataDir, retire;
   const schedule = globalThis.setTimeout;
   t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
-    if (ms === 600_000) { retire = callback; ms = 2_147_483_647; }
+    if (ms === 3_600_000) { retire = callback; ms = 2_147_483_647; }
     return schedule(callback, ms, ...args);
   });
   const h = await createTurnHost(t, { releasedReader: true, desktopRequests: true,
