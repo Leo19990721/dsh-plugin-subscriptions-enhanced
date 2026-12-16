@@ -3,7 +3,66 @@ import { randomUUID } from 'node:crypto';
 import test from 'node:test';
 import { AGY_API, AGY_METHOD } from '../lib/agy-ingress.js';
 import { apply } from '../lib/agy-local-plugin.js';
+import { withRemoteAgyPaused } from '../lib/agy-local-remote-auth.js';
 import { agyMcpDeclarations, agyMcpTools } from '../lib/agy-local-mcp.js';
+
+function remoteFixture() {
+  const original = { enabled: true, backends: [{ id: 'antigravity', enabled: true }] };
+  const acp = { config: original, pendingReconfiguration: new Set(),
+    ...Object.fromEntries(['backendInstances', 'launching', 'startingClients', 'backendHistoryChains', 'restartTimers',
+      'promptsInProgress', 'approvals', 'sessionOperations', 'terminalOwners', 'peers'].map(k => [k, new Map()])),
+    async reconfigure(cfg) { this.config = cfg; this.backendInstances.clear(); } };
+  const host = { backendUpdate: Promise.resolve(), acp };
+  const controller = new AbortController(), pending = new Set();
+  const run = (change, current = () => host) => withRemoteAgyPaused(current, controller.signal, change, undefined, pending);
+  return { acp, host, original, controller, run };
+}
+
+test('Remote auth: require confirmed exit even after failed cleanup, retries and detached services', async () => {
+  const { run, acp } = remoteFixture();
+  const child = { exitCode: null, signalCode: null, killed: true };
+  const client = { backend: 'antigravity', isReady: () => true, process: child, modelBusy: new Set(),
+    rpc: { pending: new Map() }, loads: new Map(), closingSessions: new Map(), retiringHistoryStops: new Set() };
+  acp.backendInstances.set('antigravity', { client });
+  const noop = () => assert.fail('must not change credentials');
+  const unsafe = { code: 'agy-remote-unsafe' };
+  child.spawnfile = 'C:\\Windows\\System32\\cmd.exe';
+  await assert.rejects(run(noop), unsafe);
+  assert.equal(acp.backendInstances.get('antigravity').client, client);
+  child.spawnfile = 'agy.exe';
+  await assert.rejects(run(noop), unsafe);
+  await assert.rejects(run(noop), unsafe);
+  await assert.rejects(run(noop, () => undefined), unsafe);
+  child.signalCode = 'SIGTERM';
+  assert.equal(await run(() => 1), 1);
+  acp.config = { enabled: false, backends: [] };
+  acp.pendingReconfiguration.add('antigravity');
+  await assert.rejects(run(noop), { code: 'agy-remote-busy' });
+  acp.pendingReconfiguration.clear();
+  acp.backendInstances.set('antigravity', { client });
+  await assert.rejects(run(noop), unsafe);
+  acp.backendInstances.clear();
+  assert.equal(await run(() => 2), 2);
+});
+
+test('Remote auth: cancellation restores before queued settings; do not overwrite replacement', async () => {
+  const { run, acp, host, original, controller } = remoteFixture();
+  const started = Promise.withResolvers(), finish = Promise.withResolvers();
+  const changing = run(async () => { started.resolve(); await finish.promise; controller.signal.throwIfAborted(); });
+  await started.promise;
+  assert.equal(acp.config.backends[0].enabled, false);
+  const edit = host.backendUpdate.then(() => { assert.equal(acp.config, original); });
+  controller.abort(); finish.resolve();
+  await assert.rejects(changing, { name: 'AbortError' });
+  await edit;
+  const next = remoteFixture();
+  const replacement = { enabled: false, backends: [] };
+  await next.run(() => { next.acp.config = replacement; });
+  assert.equal(next.acp.config, replacement);
+  let remote;
+  await assert.rejects(next.run(() => { remote = host; }, () => remote), { code: 'agy-remote-changed' });
+  await assert.rejects(next.run(() => { next.host.closed = true; }), { code: 'agy-remote-changed' });
+});
 
 test('Remote bridge only exposes tools in the current session tool set', () => {
   const agent = {}, toolSet = {};

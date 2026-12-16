@@ -7,7 +7,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { join } from 'node:path';
 import test from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { createUserMessage, LlmAdapter } from '@deepseek-ai/dsh-llm';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { AGY_API, AGY_METHOD } from '../lib/agy-ingress.js';
@@ -44,7 +44,7 @@ async function deadline(work, ms, message) {
 const promptDeadline = work => deadline(work, 3_500, 'ACP cleanup waited for ordinary cancellation');
 const processCounts = () => processEvents.map(name => process.listenerCount(name));
 
-async function fixture(t, { ignoreCancel = false, closeTimeouts, beforeOpen, ...extra } = {}) {
+async function fixture(t, { ignoreCancel = false, closeTimeouts, beforeOpen, beforeAuth, ...extra } = {}) {
   const baseline = processCounts(), children = [], approvals = [], turns = new Map(), wire = [];
   const settings = { schedule: true, goal: true, reminders: true };
   const config = { allowScheduledTasks: { get: () => settings.schedule }, allowGoalContinuation: { get: () => settings.goal },
@@ -55,7 +55,7 @@ async function fixture(t, { ignoreCancel = false, closeTimeouts, beforeOpen, ...
     const disposed = Promise.withResolvers();
     const runtime = createLocalAgy({ dataDir }, {
       verify: () => process.execPath, resolveProxy: () => ({}),
-      parentEnv: { DSH_HOME: join(root, 'empty-dsh-home'), SystemRoot: process.env.SystemRoot ?? root },
+      parentEnv: { DSH_HOME: join(root, 'empty-dsh-home'), LOCALAPPDATA: root, SystemRoot: process.env.SystemRoot ?? root },
       timeLimits: { open: 5000, cancel: ignoreCancel ? 8000 : 500 },
       makeTransport(options) {
         const row = { generation, permission: undefined, fileHook: options.env.DSH_AGY_HOOK_URL };
@@ -75,7 +75,9 @@ async function fixture(t, { ignoreCancel = false, closeTimeouts, beforeOpen, ...
           },
         });
         const logout = client.logout.bind(client);
-        client.logout = () => { wire.push({ row, method: 'logout' }); return logout(); };
+        client.logout = () => { beforeAuth?.('logout'); wire.push({ row, method: 'logout' }); return logout(); };
+        const authenticate = client.authenticate.bind(client);
+        client.authenticate = (...args) => { beforeAuth?.('login'); return authenticate(...args); };
         row.finish = () => client.notify('test/drain-finish');
         row.delayClose = ms => client.request('test/drain-close-delay', { ms });
         row.background = text => client.request('test/drain-background', { text });
@@ -145,13 +147,13 @@ async function fixture(t, { ignoreCancel = false, closeTimeouts, beforeOpen, ...
   const rpc = async (server, name, args) => (await fetch(server.url, { method: 'POST', signal: t.signal,
     headers: { authorization: server.headers[0].value }, body: JSON.stringify({ jsonrpc: '2.0', id: 1,
       method: 'tools/call', params: { name, arguments: args } }) })).json();
-  async function logout() {
+  async function auth(action = 'logout') {
     const response = await h.requestPost(AGY_API, JSON.stringify({ type: 'client-request', rpcId: randomUUID(),
-      method: AGY_METHOD, payload: { action: 'logout' } }));
+      method: AGY_METHOD, payload: { action } }));
     assert.equal(response.status, 200);
     return (await response.json()).result;
   }
-  return { ...h, baseline, approvals, children, lease, binding, ready, start, rpc, old, pluginScope, wire, logout,
+  return { ...h, baseline, approvals, children, lease, binding, ready, start, rpc, old, pluginScope, wire, logout: auth, login: () => auth('login'),
     disable(kind) { settings[kind] = false; h.ctx.emit('subscriptions-enhanced/schedule-config'); },
     nextDisposal: () => nextDisposal,
     unload: () => pluginScope.fiber.dispose(),
@@ -368,6 +370,56 @@ test('replacement settings stop draining automation by kind and guard logout unt
   await ordinary.finish(); await h.idle(ordinary.id); await h.old;
   await get(h.logout());
   assert.equal(h.wire.filter(row => row.method === 'logout').length, 1);
+});
+
+test('installed Remote ACP: only idle Antigravity is recycled before subscription login/logout', { timeout: 25_000 }, async t => {
+  const entry = join(process.env.DSH_PROFILE_DIR, 'node_modules', 'ds-harness-remote', 'dist', 'index.js');
+  try { await lstat(entry); } catch (error) { if (error.code === 'ENOENT') return t.skip('Remote not installed'); throw error; }
+  const { AcpRemoteGateway } = await import(pathToFileURL(entry));
+  const backend = id => ({ id, enabled: true, command: process.execPath, args: [cli, 'drain'] });
+  const cfg = { enabled: true, backends: [backend('antigravity'), backend('claude')] };
+  const gateway = new AcpRemoteGateway(cfg, { info() {}, warn() {}, error() {}, debug() {} });
+  t.after(() => gateway.close());
+  await gateway.start();
+  const client = id => gateway.backendInstances.get(id)?.client;
+  const id = 'antigravity';
+  assert.equal(client(id)?.isReady(), true);
+  const other = client('claude');
+  assert.ok(other?.isReady());
+  let old = client(id).process;
+  const order = [];
+  const h = await fixture(t, { beforeAuth(action) {
+    assert.equal(client(id), undefined);
+    assert.ok(old.exitCode !== null || old.signalCode !== null, 'old child must exit before auth');
+    assert.equal(client('claude'), other);
+    order.push(action);
+  } });
+  h.ctx.provide('dsHarnessRemote', { acp: gateway, backendUpdate: Promise.resolve() });
+  gateway.promptsInProgress.set('busy', { backend: id });
+  assert.equal((await h.logout()).error?.code, 'AGY_BUSY');
+  assert.equal(client(id).process, old);
+  gateway.promptsInProgress.clear();
+  gateway.approvals.set('approval', { backend: id });
+  assert.equal((await h.login()).error?.code, 'AGY_BUSY');
+  gateway.approvals.clear();
+  gateway.terminalOwners.set('acp:session/terminal', 'owner');
+  assert.equal((await h.logout()).error?.code, 'AGY_BUSY');
+  gateway.terminalOwners.clear();
+  gateway.sessionCwds.set('watch', { backend: id });
+  gateway.peers.set('observer', { hasStreamFor: sid => sid === 'watch' });
+  assert.equal((await h.login()).error?.code, 'AGY_BUSY');
+  gateway.peers.clear();
+  assert.equal(client(id).process, old);
+  await get(h.logout());
+  assert.notEqual(client(id)?.process, old);
+  assert.equal(client(id)?.isReady(), true);
+  old = client(id).process;
+  await get(h.login());
+  assert.notEqual(client(id)?.process, old);
+  assert.equal(client(id)?.isReady(), true);
+  assert.equal(client('claude'), other);
+  assert.equal(gateway.config, cfg);
+  assert.deepEqual(order, ['logout', 'login']);
 });
 
 test('an idle Agent rolls back and releases a draining chat when append(turn/end) fails', { timeout: 12_000 }, async t => {

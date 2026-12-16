@@ -1,5 +1,10 @@
 # Subscriptions Enhanced
 
+## 0.4.50
+
+- 从订阅面板登录或退出 Antigravity 前，协调同一宿主内 DSH Remote 的独立 Antigravity ACP。空闲时先回收旧实例，操作结束后按原设置恢复；远程有请求、审批或终端在用时提示稍后再试，避免旧账号定时刷新覆盖新登录。
+- 不持久修改 Remote 设置，不读取系统凭据，不按进程名结束 CLI。外部独立启动的 CLI 不在此协调范围内。
+
 ## 0.4.49
 
 - 修复 Google Antigravity 缓存统计口径：修正 `agyUsage` 对 `inputTokens` 重复扣减 `cachedReadTokens` 的问题，同时将原生窗口占用映射和真实多步累计消耗拆分为双通道；原生 `usage` 保持单请求上下文窗口安全边界（无窗口样本且累计超限时不再灌入数百万 Token），真实累计四桶通过适配器私有 `replayState.response.agyUsage`（v1）无损透传并区分 `reported` / `context-only`，背景波次不再被误计为零命中冷启动。

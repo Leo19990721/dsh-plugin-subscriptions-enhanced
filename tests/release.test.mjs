@@ -49,7 +49,7 @@ test('packed subscription release has no private host data or local source map p
     'codex-taste-host.js', 'codex-taste-texts.json', 'agy-local-plugin.js', 'agy-local-host.js', 'agy-local-runtime.js', 'agy-local-lifecycle.js',
     'agy-local-http.js', 'agy-local-background.js', 'agy-local-context.js', 'agy-local-diagnostics.js', 'agy-local-progress.js', 'agy-local-tool-data.js',
     'agy-local-proxy.js', 'agy-local-mcp.js', 'agy-local-lineage.js', 'agy-local-schedule.js', 'agy-local-storage.js', 'agy-local-persona.js', 'agy-local-file-hook.js', 'agy-local-subagent-hook.js', 'agy-ingress.js', 'agy-identity.js',
-    'agy-launch.js', 'agy-acp-client.js', 'agy-session.js', 'agy-turn-session.js', 'agy-turn-options.js'];
+    'agy-local-remote-auth.js', 'agy-launch.js', 'agy-acp-client.js', 'agy-session.js', 'agy-turn-session.js', 'agy-turn-options.js'];
   const expected = [...runtime.map(file => `lib/${file}`), 'package.json', 'NOTICE', 'LICENSE', 'LICENSE-DSH', 'LICENSE-GPT-WITH-TASTE',
     'README.md', 'cordis.patch.yml', 'icon.svg', 'locale/en.json', 'locale/zh.json'];
   assert.deepEqual([...files.keys()].sort(), expected.map(file => `package/${file}`).sort());

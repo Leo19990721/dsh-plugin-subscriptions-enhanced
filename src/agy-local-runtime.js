@@ -719,6 +719,7 @@ export function createLocalAgy({ executable, proxy, dataDir, agentsFile } = {}, 
   const historyArchivePath = id => id === undefined ? undefined : join(directory(id), 'dsh-history-archive.md');
 
   return Object.freeze({ open: openTracked, mcpNamespace, workspaceFingerprint, workspaceContentFingerprint, proxyFingerprint, recoveryFingerprint,
+    hasPendingChildren: () => sessions.size > 0 || opening.size > 0,
     readBinding, writeBinding, rollbackBinding, historyArchivePath, authenticate, logout, fetchQuota,
     collectGarbage: storage.collectGarbage, stopGarbage: storage.dispose, terminate, async dispose(retain) {
       disposed = true;
