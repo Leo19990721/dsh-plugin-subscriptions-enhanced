@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
-import { cp } from 'node:fs/promises';
+import { cp, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import { assertV4RowAdmission } from '@deepseek-ai/dsh-session-format-v3-to-v4';
 import { apply } from '../lib/agy-local-plugin.js';
+import { HANDOFF_TEXT_BYTES, prepareLocalHistory } from '../lib/agy-local-context.js';
 import { Config } from '../lib/index.js';
 import { createTurnHost } from './fixtures/agy-turn-host.mjs';
 
@@ -121,6 +122,99 @@ test('Desktop V4: plugin followup keeps all ACP blocks, shares the owner session
   assert.deepEqual(history.slice(-2), [
     { role: 'plugin-reminder', text: body.map(block => block.text).join('\n') },
     { role: 'assistant', text: `Reply ${body[0].text}` },
+  ]);
+});
+
+for (const cold of [false, true]) test(`Desktop V4: harness-restart hands off once on ${cold ? 'cold' : 'same-process'} continuation`, { timeout: 15_000 }, async t => {
+  const ready = Promise.withResolvers();
+  const h = await fixture(t, { acpPrompt(turn) {
+    if (turn.params.prompt[0].text === 'interrupted task') ready.resolve(turn);
+    else finish(turn);
+  } });
+  const id = await root(h), agent = h.agent(id);
+  const wrapper = createUserMessage({ source: { kind: 'plugin:harness-restart' }, content: [text('resume after upgrade')] });
+  const cause = { kind: 'hook', reason: `harness-restart:${wrapper.id}` };
+  ok(await h.prompt(id, 'interrupted task'));
+  const turn = await live(h, id, ready);
+  if (!cold) {
+    const streamed = Promise.withResolvers();
+    const off = agent.ctx.on('agent/assistant-stream', ({ frame }) => {
+      if (frame.chunk?.type === 'text-delta') streamed.resolve();
+    });
+    try { turn.update('work in progress'); await live(h, id, streamed); }
+    finally { off(); }
+  }
+  agent.cancel(cause, { keepInbox: true });
+  await h.settled(id);
+  assert.deepEqual(end(h, id), { kind: 'aborted', reason: cause });
+  assert.equal(h.events(id).some(e => e.type === 'assistant/message' && e.data.interrupted), !cold);
+  assert.deepEqual(agent.inbox.nextTurn, []);
+  let target = h;
+  if (cold) {
+    await h.ctx.sessions.flush(agent.session);
+    await h.dispose();
+    target = await fixture(t, { root: h.root });
+    await target.ctx.sessionController.resolveAgent(id);
+  }
+  target.agent(id).followup(wrapper);
+  await target.settled(id);
+  assert.equal(end(target, id).kind, 'completed');
+  const { prompt } = prompts(target).at(-1);
+  assert.deepEqual(prompt.slice(0, -1), [text('[DSH: Plugin notice (plugin:harness-restart)]'), ...wrapper.content]);
+  const rows = JSON.parse(prompt.at(-1).text.split('\n').at(-1));
+  const expected = [{ role: 'user', text: 'interrupted task' }];
+  if (!cold) expected.push({ role: 'assistant', text: '[已中断，回复未完整]\nwork in progress' });
+  assert.deepEqual(rows.slice(2), expected);
+  ok(await target.prompt(id, 'next request')); await target.settled(id);
+  assert.deepEqual(prompts(target).at(-1).prompt, [text('next request')]);
+});
+
+for (const mode of ['direct', 'after tool', 'during tool', 'tool only']) test(`Desktop V4: consecutive Codex harness-restarts hand off to AGY (${mode})`, { timeout: 15_000 }, async t => {
+  const wrappers = [1, 2].map(n => createUserMessage({ source: { kind: 'plugin:harness-restart' }, content: [text(`wrapper${n}`)] }));
+  const cancel = wrapper => agent.cancel({ kind: 'hook', reason: `harness-restart:${wrapper.id}` }, { keepInbox: true });
+  const beforeTool = mode === 'after tool' || mode === 'during tool';
+  const h = await fixture(t, { toolStep() { if (mode === 'during tool') cancel(wrappers[1]); }, async *ordinaryStream(_, n) {
+    if (n === 2 && mode !== 'direct') {
+      if (beforeTool) {
+        yield { type: 'block-start', index: 0, blockType: 'text' };
+        yield { type: 'text-delta', index: 0, text: 'before_tool' };
+        yield { type: 'block-end', index: 0, block: text('before_tool') };
+      }
+      const index = beforeTool ? 1 : 0;
+      const block = { type: 'tool-call', id: 'restart-tool', name: 'fixture_counter', arguments: '{}' };
+      yield { type: 'block-start', index, blockType: 'tool-call' };
+      yield { type: 'tool-call-delta', index, id: block.id, name: block.name, argumentsDelta: '{}' };
+      yield { type: 'block-end', index, block };
+      yield { type: 'finish', reason: { kind: 'tool-calls' } };
+      return;
+    }
+    yield { type: 'block-start', index: 0, blockType: 'text' };
+    yield { type: 'text-delta', index: 0, text: n === 1 ? 'partial1' : 'partial2' };
+    cancel(wrappers[n === 1 ? 0 : 1]);
+  } });
+  const id = await h.create(), agent = h.agent(id);
+  ok(await h.prompt(id, 'task')); await h.settled(id);
+  agent.followup(wrappers[0]); await h.settled(id);
+  assert.equal(end(h, id).kind, 'aborted');
+  const interrupted = h.events(id).filter(e => e.type === 'assistant/message' && e.data.interrupted);
+  assert.deepEqual(interrupted.map(e => e.data.message.source.provider), mode === 'during tool' ? ['codex'] : ['codex', 'codex']);
+  if (mode !== 'direct') assert.ok(h.events(id).some(e => e.type === 'tool/result' && e.data.turn === 2 && e.data.step === 1));
+  const replies = [];
+  if (beforeTool) replies.push('before_tool');
+  if (mode !== 'during tool') replies.push('[已中断，回复未完整]\npartial2');
+  const archivePath = join(h.root, 'dsh-history-archive.md');
+  await prepareLocalHistory(agent.session, agent.session.seq, 0, { archivePath, prompt: [text('A'.repeat(HANDOFF_TEXT_BYTES))] });
+  const archive = await readFile(archivePath, 'utf8');
+  assert.match(archive, /## Turn 1.*\[已中断，回复未完整\]\npartial1.*## Turn 2/s);
+  assert.equal(archive.split('## Turn 2\n\n')[1].trim(), replies.map(body => `### Assistant\n\n${body}`).join('\n\n\n'));
+  assert.doesNotMatch(archive, /wrapper|Local plugin reminder|private tool result/);
+  ok(await h.select(id, google));
+  agent.followup(wrappers[1]); await h.settled(id);
+  assert.equal(end(h, id).kind, 'completed');
+  const { prompt } = prompts(h).at(-1);
+  assert.deepEqual(JSON.parse(prompt.at(-1).text.split('\n').at(-1)), [
+    { role: 'user', text: 'task' }, { role: 'assistant', text: '[已中断，回复未完整]\npartial1' },
+    ...replies.map(text => ({ role: 'assistant', text })),
   ]);
 });
 

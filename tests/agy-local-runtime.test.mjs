@@ -799,6 +799,163 @@ test('history keeps recent user/assistant body only, bounded independently from 
   assert.doesNotMatch(result, /old user|AUTOMA|interrupted user|INTERNAL|current prompt/);
 });
 
+const restartAbort = () => ({ kind: 'aborted', reason: { kind: 'hook', reason: `harness-restart:${randomUUID()}` } });
+
+function restartLog() {
+  const events = [];
+  const add = (type, data, surfaceOp) => events.push({ seq: events.length, type, data, surfaceOp }) - 1;
+  const session = { snapshotEvents: (from = 0) => events.slice(from) };
+  const begin = turn => add('turn/start', { turn });
+  const step = (turn, step) => add('step/start', { turn, step });
+  const input = (body, source = { kind: 'user' }) => add('user/message', { id: randomUUID(), source, content: [text(body)] }, 'append');
+  const reply = (turn, body, interrupted = false) => add('assistant/message', { turn, interrupted,
+    message: { source: { provider: 'antigravity' }, content: [{ type: 'reasoning', text: 'private' }, text(body)] } }, 'append');
+  const end = (turn, reason = restartAbort()) => add('turn/end', { turn, reason });
+  const rows = (afterTurn = 0, options) => JSON.parse(localHistory(session, events.length, afterTurn, options)?.split('\n').at(-1) ?? '[]');
+  return { events, session, add, begin, step, input, reply, end, rows };
+}
+
+test('harness-restart retains admitted owner and native inputs before any reply, never pending inbox or unanswered automation', async t => {
+  const { events, session, add, begin, step, input, end, rows } = restartLog();
+  begin(1); step(1, 1); input('owner only'); end(1);
+  begin(2); step(2, 1); input('worker only', { kind: 'subagent-settled' }); end(2);
+  begin(3); step(3, 1);
+  input('peer', { kind: 'user', rpcId: 'local-op:peer' });
+  input('relay', { kind: 'agent-message' });
+  input('guest', { kind: 'agent-message', principal: { kind: 'guest' } });
+  input('instructions', { kind: 'user', form: 'instructions' });
+  input('unanswered', { kind: 'plugin:harness-restart' });
+  input('goal', { kind: 'goal', goalId: 'g', revision: 1, round: 1 });
+  add('assistant/attempt', { turn: 3, step: 1, stream: [] }); end(3);
+  begin(4); add('agent/inbox/spliced', { inserted: [{ id: 'queued', source: { kind: 'user' }, content: [text('pending')] }] }); end(4);
+  begin(5); step(5, 1); input('pending'); end(5, { kind: 'completed' });
+  assert.deepEqual(rows(), [
+    { role: 'user', text: 'owner only' }, { role: 'subagent-settled', text: 'worker only' },
+    { role: 'local-collaboration', text: 'peer' }, { role: 'agent-message', text: 'relay' }, { role: 'user', text: 'pending' },
+  ]);
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-restart-input-')));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const archivePath = join(root, 'dsh-history-archive.md');
+  await prepareLocalHistory(session, events.length, 0, { archivePath, prompt: [text('A'.repeat(HANDOFF_TEXT_BYTES))] });
+  const archive = await readFile(archivePath, 'utf8');
+  assert.match(archive, /### User\n\nowner only.*### Subagent result\n\nworker only.*### Local AI collaboration\n\npeer.*### Agent message\n\nrelay/s);
+  assert.doesNotMatch(archive, /guest|instructions|unanswered|goal|## Turn 4/);
+});
+
+test('harness-restart labels only the unfinished step, respects checkpoints, carry exclusions and shadowed IDs', async t => {
+  const { events, session, add, begin, step, input, reply, end, rows } = restartLog();
+  begin(1); const first = step(1, 1); input('original'); reply(1, 'complete'); add('step/end', { turn: 1, step: 1 });
+  const second = step(1, 2); const user = input('steer'); input('unanswered plugin', { kind: 'plugin:test' });
+  const fragment = '半截开头' + '字'.repeat(9000) + '末尾';
+  reply(1, fragment, true); add('step/end', { turn: 1, step: 2 });
+  assert.deepEqual(rows(0, { excludeSteps: new Set([first, second]) }), [{ role: 'assistant', text: 'complete' }]);
+  end(1);
+  const history = rows();
+  assert.deepEqual(history.slice(0, -1), [{ role: 'user', text: 'original' }, { role: 'assistant', text: 'complete' }, { role: 'user', text: 'steer' }]);
+  assert.equal(history.at(-1).role, 'assistant');
+  assert.match(history.at(-1).text, /^\[已中断，回复未完整\]\n半截开头.*shortened.*末尾$/s);
+  assert.deepEqual(rows(1, { throughStep: first }), history.slice(2));
+  assert.deepEqual(rows(1, { throughStep: second }), []);
+  assert.deepEqual(rows(1), []);
+  add('compaction/summary', { summary: [text('summary')], shadowedSeqs: [user] });
+  begin(2); const carried = step(2, 1); input('already carried'); add('step/end', { turn: 2, step: 1 });
+  const archivePath = join(await realpath(await mkdtemp(join(tmpdir(), 'dsh-restart-history-'))), 'dsh-history-archive.md');
+  t.after(() => rm(dirname(archivePath), { recursive: true, force: true }));
+  const inline = await prepareLocalHistory(session, events.length, 0, { archivePath, excludeSteps: new Set([carried]) });
+  assert.deepEqual(JSON.parse(inline.split('\n').at(-1)), [{ role: 'summary', text: 'summary' }, ...history.slice(0, 2), history.at(-1)]);
+  const archive = await readFile(archivePath, 'utf8');
+  assert.ok(archive.includes(`### Assistant\n\n[已中断，回复未完整]\n${fragment}`));
+  assert.match(archive, /### Assistant\n\ncomplete.*### User\n\nsteer/s);
+  assert.doesNotMatch(archive, /private|unanswered plugin|already carried/);
+  end(2, { kind: 'completed' });
+  assert.deepEqual(rows(2, { throughStep: carried }), []);
+});
+
+test('only a restart hook admits interrupted text; completed and max-tokens keep their original semantics', () => {
+  const { begin, step, input, reply, end, rows } = restartLog();
+  const hook = restartAbort().reason;
+  const reasons = [{ kind: 'aborted' }, ...['user', 'parent', 'disposed'].map(kind => ({ kind: 'aborted', reason: { kind } })),
+    ...['other', 'harness-restart:', 'harness-restart:not-a-uuid', `harness-upgrade:${randomUUID()}`, `${hook.reason}:suffix`]
+      .map(reason => ({ kind: 'aborted', reason: { kind: 'hook', reason } })),
+    { kind: 'aborted', reason: hook.reason }, { kind: 'aborted', reason: { ...hook, kind: 'user' } }, { kind: 'error', reason: hook },
+    { kind: 'completed' }, { kind: 'max-tokens' }];
+  reasons.forEach((reason, i) => {
+    const turn = i + 1;
+    begin(turn); step(turn, 1); input(reason.kind); reply(turn, 'partial', true); end(turn, reason);
+  });
+  assert.deepEqual(rows(), [{ role: 'user', text: 'completed' }, { role: 'user', text: 'max-tokens' }]);
+});
+
+test('without a tool continuation only the same-step restart wrapper permits a non-AGY automation fragment', () => {
+  const { begin, step, input, add, end, rows } = restartLog();
+  const wrapper = { kind: 'plugin:harness-restart' };
+  function turn(turn, source, { laterStep, reason } = {}) {
+    begin(turn); step(turn, 1); input('notice', source);
+    if (laterStep) step(turn, 2);
+    add('assistant/message', { turn, interrupted: true, message: { source: { provider: 'codex' }, content: [text(`fragment${turn}`)] } }, 'append');
+    end(turn, reason);
+  }
+  turn(1, wrapper);
+  turn(2, { kind: 'plugin:dsh-event-reminder' });
+  turn(3, { kind: 'plugin:harness-restart-other' });
+  turn(4, { ...wrapper, principal: { kind: 'guest' } });
+  turn(5, { ...wrapper, form: 'instructions' });
+  turn(6, wrapper, { laterStep: true });
+  turn(7, wrapper, { reason: { kind: 'aborted', reason: { kind: 'user' } } });
+  turn(8, { kind: 'goal', goalId: 'g', revision: 1, round: 1 });
+  assert.deepEqual(rows(), [{ role: 'assistant', text: '[已中断，回复未完整]\nfragment1' }]);
+});
+
+test('restart tool chains keep only linked Codex steps across checkpoints and stop at new input', () => {
+  const { begin, step, input, add, end, rows } = restartLog();
+  function chain(turn, source, reason) {
+    begin(turn);
+    const assistant = (step, content, interrupted = false) => add('assistant/message', { turn, step, interrupted,
+      message: { source: { provider: 'codex' }, content } }, 'append');
+    const first = step(turn, 1); input('wrapper', { kind: 'plugin:harness-restart' });
+    for (const n of [1, 2]) {
+      if (n === 2) { step(turn, n); input('context', source); }
+      const call = { type: 'tool-call', id: `call-${n}`, name: 'fixture_counter', arguments: '{}' };
+      assistant(n, [text(`reply-${turn}-${n}`), call]);
+      add('tool/call', { turn, step: n, callId: call.id });
+      add('tool/result', { turn, step: n, message: { callId: call.id, content: [text('private')] } }, 'append');
+      add('step/end', { turn, step: n });
+    }
+    step(turn, 3); assistant(3, [text(`tail-${turn}`)], true); end(turn, reason);
+    return first;
+  }
+  const first = chain(1, { kind: 'runtime-context' });
+  const linked = ['reply-1-1', 'reply-1-2', '[已中断，回复未完整]\ntail-1'];
+  assert.deepEqual(rows().map(row => row.text), linked);
+  assert.deepEqual(rows(1, { throughStep: first }).map(row => row.text), linked.slice(1));
+  assert.deepEqual(rows(1), []);
+  chain(2, { kind: 'plugin:ordinary' });
+  chain(3, { kind: 'webhook' });
+  chain(4, { kind: 'runtime-context' }, { kind: 'completed' });
+  chain(5, { kind: 'runtime-context' }, { kind: 'aborted', reason: { kind: 'user' } });
+  assert.deepEqual(rows(1).map(row => row.text), ['reply-2-1', 'reply-3-1']);
+});
+
+test('restart automation needs a complete same-step AGY answer; fragments never supply replay evidence', () => {
+  const { begin, step, input, reply, add, end, rows } = restartLog();
+  const source = { kind: 'plugin:harness-restart' };
+  begin(1); step(1, 1); input('answered', source); reply(1, 'one'); end(1);
+  begin(2); step(2, 1); input('owner'); reply(2, 'two'); end(2, { kind: 'completed' });
+  begin(3); step(3, 1); input('unanswered', source); reply(3, 'three', true); end(3);
+  begin(4); step(4, 1); input('empty', source); reply(4, '  ', true); end(4);
+  begin(5); step(5, 1); input('repeat');
+  const blocks = ['one', 'two', 'three', 'new'];
+  add('assistant/message', { turn: 5, message: { source: { provider: 'antigravity' },
+    content: [{ type: 'reasoning', text: 'private' }, ...blocks.map(text)] },
+    stream: blocks.map((value, time0) => ({ type: 'text-chunks', time0, texts: [value] })) }, 'append');
+  end(5, { kind: 'completed' });
+  assert.deepEqual(rows(), [
+    { role: 'plugin-reminder', text: 'answered' }, { role: 'assistant', text: 'one' },
+    { role: 'user', text: 'owner' }, { role: 'assistant', text: 'two' },
+    { role: 'assistant', text: '[已中断，回复未完整]\nthree' }, { role: 'user', text: 'repeat' }, { role: 'assistant', text: blocks.join('\n') },
+  ]);
+});
+
 test('history respects shadowed compaction node IDs and registers only a truncated archive file', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-agy-history-')));
   t.after(() => rm(root, { recursive: true, force: true }));
