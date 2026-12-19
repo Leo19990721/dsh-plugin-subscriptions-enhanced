@@ -1,21 +1,15 @@
-const emptyAgyDockModel = { getSnapshot: () => undefined, subscribe: () => () => {} };
-
-function agyDockModelStore(models, sessionId) {
-  try { return models()?.directoryFor(sessionId).store ?? emptyAgyDockModel; }
-  catch { return emptyAgyDockModel; } // A composer without a retained model directory.
-}
-
 function agyDockRoute(model) {
   if (model?.current?.provider === 'antigravity') return model.routable === true ? 'antigravity' : 'hidden';
-  if (model && !model.current && ['idle', 'loading'].includes(model.status)) return 'hidden';
+  if (!model || (!model.current && ['idle', 'loading', 'error'].includes(model.status))) return 'hidden';
   return 'legacy';
 }
 
 // The original badge remembers its last subscription for unrecognized providers.
 // Do not mount it at all on Antigravity: no fallback Codex pill or legacy polling.
-function ComposerSubscriptionUsage({ rpc, remote, currentModel, t, agyT, quotaState, sessionId, remoteQuotaClient, useAgyDockModel }) {
+function ComposerSubscriptionUsage({ rpc, remote, composer, t, agyT, quotaState, sessionId, remoteQuotaClient, useAgyDockModel }) {
   const model = useAgyDockModel(readAgyDockModel);
-  const legacySelection = react.useState();
+  const [recent, remember] = react.useState();
+  const view = react.useSyncExternalStore(composer.subscribe, composer.getSnapshot);
   const ownership = react.useSyncExternalStore(remoteQuotaClient.subscribe, remoteQuotaClient.getSnapshot);
   const owner = remoteQuotaOwner(ownership, sessionId);
   if (!owner) return null;
@@ -29,7 +23,14 @@ function ComposerSubscriptionUsage({ rpc, remote, currentModel, t, agyT, quotaSt
   const route = agyDockRoute(model);
   if (route === 'hidden') return null;
   if (route === 'antigravity') return react.createElement(AgyUsageBadge, { key: sessionId, rpc, remote, t, agyT, quotaState });
-  return react.createElement(SubscriptionUsageBadge, { rpc, currentModel, t, legacySelection });
+  if (!view.active) return null;
+  const key = JSON.stringify([sessionId, owner.hostId, view.epoch]);
+  const legacySelection = [recent?.key === key ? recent.model : undefined, change => remember(previous => {
+    const old = previous?.key === key ? previous.model : undefined;
+    const next = typeof change === 'function' ? change(old) : change;
+    return next === old ? previous : { key, model: next };
+  })];
+  return react.createElement(SubscriptionUsageBadge, { key, rpc, selection: model?.current ?? undefined, t, legacySelection });
 }
 
 const readAgyDockModel = model => model;

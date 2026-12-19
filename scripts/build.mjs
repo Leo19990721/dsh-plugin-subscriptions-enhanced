@@ -7,6 +7,7 @@ import { patchAccountRefresh } from './account-refresh-patch.mjs';
 import { patchCatalogFreshness } from './catalog-freshness-patch.mjs';
 import { patchCodexCache } from './codex-cache-patch.mjs';
 import { patchCodexUltrafastClient, patchCodexUltrafastHost } from './codex-ultrafast-patch.mjs';
+import { patchComposerRefresh } from './composer-refresh-patch.mjs';
 import { patchModelsSettings } from './models-settings-patch.mjs';
 import { patchOutboundImages } from './outbound-images-patch.mjs';
 import { retireAntigravityClient, retireAntigravityHost } from './retire-antigravity.mjs';
@@ -98,19 +99,20 @@ for (const language of ['zh', 'en']) {
 }
 client = replaceOnce(client, `			currentModel: createCurrentModelReader(models, sessionId)
 		})
-	}, SubscriptionUsageBadge));`, `			currentModel: createCurrentModelReader(models, sessionId),
+	}, SubscriptionUsageBadge));`, `			composer,
 			sessionId, agyT, quotaState, remoteQuotaClient,
 			remote: ctx.get('remote'),
-			hooks: { agyDockModel: agyDockModelStore(models, sessionId) }
+			hooks: { agyDockModel: composer.directory(sessionId) }
 		})
 	}, ComposerSubscriptionUsage));`);
 // Retain the original badge's last non-Google selection across provider swaps,
 // without keeping its request effects mounted while Google is selected.
 client = replaceOnce(client, 'function SubscriptionUsageBadge({ rpc, currentModel, t }) {',
-  'function SubscriptionUsageBadge({ rpc, currentModel, t, legacySelection }) {');
+  'function SubscriptionUsageBadge({ rpc, selection, t, legacySelection }) {');
 client = replaceOnce(client, 'const [lastSubscription, setLastSubscription] = (0, react.useState)(void 0);',
   'const [lastSubscription, setLastSubscription] = legacySelection;');
-const clientSources = await Promise.all(['badge-compat.js', 'models-settings-ui.js', 'agy-client.js', 'agy-quota-state.js',
+client = patchComposerRefresh(client, replaceOnce);
+const clientSources = await Promise.all(['badge-compat.js', 'composer-refresh.js', 'models-settings-ui.js', 'agy-client.js', 'agy-quota-state.js',
   'agy-usage-dock.js', 'remote-quota-client.js', 'remote-quota-dock.js', 'agy-team-menu.js', 'agy-local-tool-data.js', 'agy-tool-cards-client.js'].map(async name =>
   (await readFile(join(root, 'src', name), 'utf8'))
     .replace(/^import \{[^\n]+\} from '\.\/agy-local-tool-data\.js';\r?\n/gm, '')

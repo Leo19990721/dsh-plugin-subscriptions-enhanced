@@ -9,18 +9,26 @@ const accountsSlot = 'subscriptions-enhanced-accounts';
 const footer = 'settings.models.footer';
 const nextTick = () => new Promise(resolve => setImmediate(resolve));
 
-function activate(lang, now = Date.now(), { stockStatus } = {}) {
+function activate(lang, now = Date.now(), { stockStatus, generation, intervals = false, bundle = source, directoryFor } = {}) {
   let module, nextTimer = 0, badgeMode, quotaMode, mountRemote;
+  let command;
+  const unload = [], loads = [], connections = new Set();
   const stockCalls = [];
   const timers = new Map();
-  const docEvents = new Map();
+  const docEvents = new Map(), visibility = new Set();
   const document = {
     body: {}, visibilityState: 'visible',
-    addEventListener(name, listener) { docEvents.set(name, listener); },
-    removeEventListener(name, listener) { if (docEvents.get(name) === listener) docEvents.delete(name); },
+    addEventListener(name, listener) {
+      if (name === 'visibilitychange') visibility.add(listener);
+      else docEvents.set(name, listener);
+    },
+    removeEventListener(name, listener) {
+      if (name === 'visibilitychange') visibility.delete(listener);
+      else if (docEvents.get(name) === listener) docEvents.delete(name);
+    },
   };
-  new Script(source).runInNewContext({
-    document,
+  new Script(bundle).runInNewContext({
+    document, queueMicrotask,
     AbortController,
     AbortSignal,
     DOMException,
@@ -34,8 +42,13 @@ function activate(lang, now = Date.now(), { stockStatus } = {}) {
       return id;
     },
     clearTimeout(id) { timers.delete(id); },
-    setInterval() {}, // Models has an unrelated display clock.
-    clearInterval() {},
+    setInterval(fn, ms) {
+      if (!intervals) return;
+      const id = ++nextTimer;
+      timers.set(id, { fn, at: now + ms, repeat: ms });
+      return id;
+    },
+    clearInterval(id) { timers.delete(id); },
     window: {
       localStorage: { getItem: key => key === 'dsh.subscriptions.usageBadgeMode' ? badgeMode : key === 'dsh.subscriptions.quotaDisplayMode' ? quotaMode : null, setItem() {} },
       addEventListener() {},
@@ -107,8 +120,11 @@ function activate(lang, now = Date.now(), { stockStatus } = {}) {
     calls.push({ args, ...reply });
     return reply.promise;
   } } };
-  const modelUpdates = new Set();
+  if (generation) connection.generation = { getSnapshot: () => generation,
+    subscribe(fn) { connections.add(fn); return () => connections.delete(fn); } };
+  const modelUpdates = new Set(), adapterUpdates = new Set();
   const remote = { $on(event, fn) {
+    if (event === 'llm/adapters-updated') { adapterUpdates.add(fn); return () => adapterUpdates.delete(fn); }
     assert.equal(event, 'llm/models-updated');
     modelUpdates.add(fn);
     return () => modelUpdates.delete(fn);
@@ -116,12 +132,16 @@ function activate(lang, now = Date.now(), { stockStatus } = {}) {
   exports.apply({
     get(name) {
       if (name === 'remote') return remote;
-      if (name === 'modelDirectories') return { directoryFor: id => ({ store: { getSnapshot: () => models.get(id) } }) };
+      if (name === 'modelDirectories') return { directoryFor: directoryFor ?? (id => ({ store: { getSnapshot: () => models.get(id) },
+        async load() { loads.push(id); return models.get(id); } })) };
       assert.equal(name, 'connection'); return connection;
     },
-    effect(factory) { factory(); },
+    effect(factory) { const off = factory(); if (typeof off === 'function') unload.push(off); },
     on(name, fn) { events.set(name, [...(events.get(name) ?? []), fn]); },
-    inject([name], fn) { if (name === 'remoteSubscriptionQuota') mountRemote = fn; },
+    inject([name], fn) {
+      if (name === 'remoteSubscriptionQuota') mountRemote = fn;
+      if (name === 'commandUi') fn({ get: () => ({ register(spec) { command = spec; } }), effect: create => create() });
+    },
     locale: { register(name, dictionary) { locales.set(name, dictionary); }, bind: ns => key => `${ns}:${key}` },
     slots: { inject(_slot, create) { return create(); }, register(definition, view) { slots.push({ ...definition, view }); return () => {}; } },
   });
@@ -155,7 +175,9 @@ function activate(lang, now = Date.now(), { stockStatus } = {}) {
     }) };
   }
   return {
-    slots, locales, calls, models, timers, events, docEvents, stockCalls,
+    slots, locales, calls, models, timers, events, docEvents, stockCalls, command, loads, visibility, adapterUpdates, connections,
+    unload() { for (const off of unload.reverse()) off(); },
+    connect(next) { generation = next; for (const fn of connections) fn(); },
     modelsUpdated(provider) { for (const fn of modelUpdates) fn(provider); },
     now: () => now,
     setBadgeMode(mode) { badgeMode = mode; },
@@ -167,19 +189,27 @@ function activate(lang, now = Date.now(), { stockStatus } = {}) {
     },
     setVisibility(state) {
       document.visibilityState = state;
-      docEvents.get('visibilitychange')?.();
+      for (const fn of [...visibility]) fn();
     },
     advance(ms) {
       const end = now + ms;
       for (;;) {
         const next = [...timers].filter(([, timer]) => timer.at <= end).sort((a, b) => a[1].at - b[1].at)[0];
         if (!next) break;
-        const [id, { at, fn }] = next;
+        const [id, { at, fn, repeat }] = next;
         now = at;
         timers.delete(id);
+        if (repeat) timers.set(id, { at: now + repeat, fn, repeat });
         fn();
       }
       now = end;
+    },
+    speed(id) {
+      const slot = slots.find(item => item.id === 'codex-speed');
+      const props = slot.inject(id);
+      renderStarted = true;
+      if (!props.hooks) return React.createElement(slot.view, props);
+      return slot.view({ ...props, useSpeedModel: select => select(props.hooks.speedModel.getSnapshot()) });
     },
     dock(id) {
       const dock = slots.find(item => item.id === 'subscription-usage');
@@ -233,6 +263,262 @@ const dockRefresh = tree => nodes(tree).find(n => n.props?.className === 'dsh-ag
 const selected = (provider = 'antigravity', routable = true) => ({ current: { provider }, routable });
 const localTime = (day, hour, minute, second = 0) => new Date(2026, 10, day, hour, minute, second).toISOString();
 const minute = 60_000;
+const codexSelection = (model = 'sol') => ({ current: { provider: 'codex', model }, routable: true, groups: [], status: 'ready' });
+const speedResponse = (tier = 'fast') => ({ ok: true, value: { fastModels: ['sol', 'other'], ultrafastModels: ['sol'], tier } });
+const emptyAccounts = { ok: true, value: { providers: {} } };
+const speedLabel = tree => nodes(tree).find(n => n.props?.['aria-haspopup'] === 'menu')?.props.title;
+const authCalls = (f, endpoint) => f.calls.filter(call => call.args[1] === `subscriptions-auth.${endpoint}`);
+
+// Distinct React roots, fake wall clock. A load() is a local directory sync, not an RPC.
+async function measureComposer(bundle, provider, hidden) {
+  let loads = 0, speed = 0, status = 0;
+  for (const slot of ['speed', 'dock']) {
+    const f = activate('en', 0, { intervals: true, bundle });
+    f.models.set('one', provider === 'codex' ? codexSelection() : selected(provider));
+    if (hidden) f.setVisibility('hidden');
+    f.renderBadge(f[slot]('one'));
+    const stop = f.mount();
+    let replies = 0;
+    for (let i = 0; i <= 200; ++i) {
+      if (i) f.advance(3000);
+      await nextTick();
+      while (replies < f.calls.length) {
+        const call = f.calls[replies++];
+        assert.ok(['subscriptions-auth.speed', 'subscriptions-auth.status'].includes(call.args[1]));
+        call.resolve(call.args[1] === 'subscriptions-auth.speed' ? speedResponse() : emptyAccounts);
+      }
+      await nextTick();
+    }
+    loads += f.loads.length;
+    speed += authCalls(f, 'speed').length;
+    status += authCalls(f, 'status').length;
+    stop(); f.unload();
+    assert.equal(f.timers.size, 0);
+    assert.equal(f.visibility.size, 0);
+  }
+  return { loads, speed, status };
+}
+
+test('composer ten-minute budget: no directory loads; speed only once per visible Codex minute', async t => {
+  const baseline = process.env.COMPARE_COMPOSER_BASELINE === '1'
+    ? (await import('node:child_process')).execFileSync('git', ['show', 'cdf70aa:lib/client.js'], { encoding: 'utf8' }) : undefined;
+  for (const [provider, hidden, expected] of [['codex', false, 11], ['claude', false, 0], ['codex', true, 0]]) {
+    const before = baseline && await measureComposer(baseline, provider, hidden);
+    const after = await measureComposer(source, provider, hidden);
+    t.diagnostic(JSON.stringify({ provider, hidden, before, after }));
+    if (baseline) assert.deepEqual(before, { loads: 603, speed: 201, status: 1 });
+    assert.deepEqual(after, { loads: 0, speed: expected, status: Number(!hidden) });
+  }
+});
+
+test('both composer slots share a single lazy directory subscription and back off on errors and missing scopes', async () => {
+  let directory, state, calls = 0;
+  const subscribers = new Set();
+  const f = activate('en', 0, { directoryFor() {
+    if (!directory) throw new Error('scope pending');
+    return directory;
+  } });
+  const select = (id, hook) => f.slots.find(slot => slot.id === id).inject('one').hooks[hook];
+  const speed = select('codex-speed', 'speedModel'), dock = select('subscription-usage', 'agyDockModel');
+  const seen = [[], []];
+  const stopSpeed = speed.subscribe(() => seen[0].push(speed.getSnapshot()?.status));
+  const stopDock = dock.subscribe(() => seen[1].push(dock.getSnapshot()?.status));
+  assert.equal(f.timers.size, 1);
+  assert.equal(f.dock('one'), null);
+  function publish(model) { state = model; for (const fn of subscribers) fn(); }
+  const err = { ...codexSelection(), status: 'error' };
+  const response = Promise.withResolvers();
+  directory = { store: { getSnapshot: () => state, subscribe(fn) { subscribers.add(fn); return () => subscribers.delete(fn); } },
+    async load() {
+      calls++;
+      publish({ ...err, status: 'loading' });
+      if (calls === 1) { publish(err); throw new Error('offline'); }
+      await response.promise;
+      publish(codexSelection());
+    } };
+  publish({ current: null, status: 'idle' });
+  f.advance(minute); await nextTick();
+  assert.equal(subscribers.size, 1);
+  assert.equal(calls, 1); assert.equal(f.speed('one'), null);
+  for (let i = 0; i < 40; i++) publish(err);
+  assert.equal(f.timers.size, 1, 'no retry loop on loading/error emissions');
+  f.setVisibility('hidden'); f.advance(4 * minute);
+  assert.equal(calls, 1); assert.equal(f.timers.size, 0);
+  f.setVisibility('visible'); f.advance(3 * minute);
+  assert.equal(calls, 2, 'in-flight load is shared');
+  response.resolve(); await nextTick();
+  assert.equal(f.speed('one').type.name, 'SpeedSelect');
+  assert.equal(f.timers.size, 0);
+  assert.deepEqual(seen[0], seen[1]);
+  stopSpeed(); assert.equal(subscribers.size, 1);
+  publish(err);
+  stopDock(); assert.equal(subscribers.size, 0);
+  assert.equal(f.timers.size, 0);
+  f.unload();
+});
+
+test('federated or unresolved owner cannot recover through a local directory or submit local speed', async () => {
+  const f = activate('en', 0);
+  let owner, changed;
+  const off = f.attachRemote({ ownerOf: () => owner, subscribe(fn) { changed = fn; return () => {}; } });
+  const props = f.slots.find(slot => slot.id === 'codex-speed').inject('one');
+  f.models.set('one', { status: 'error', current: null });
+  const stop = props.hooks.speedModel.subscribe(() => {});
+  f.advance(2 * minute);
+  assert.equal(f.speed('one'), null);
+  owner = { isRemote: true, hostId: 'remote' }; changed(); f.advance(2 * minute);
+  assert.equal(f.loads.length, 0);
+  f.models.set('one', codexSelection());
+  assert.equal(f.speed('one'), null);
+  assert.equal(await props.composer.setter('one')('fast', 'sol'), false);
+  assert.equal(f.calls.length, 0);
+  owner = { isRemote: false, hostId: 'local' }; changed();
+  assert.equal(f.speed('one').type.name, 'SpeedSelect');
+  stop(); off(); f.unload();
+});
+
+test('hiding during an account read cancels fan-out; stale responses cannot block a fresh foreground query', async () => {
+  const f = activate('en', 0, { intervals: true });
+  const accounts = { ok: true, value: { providers: { codex: { accounts: [{ key: 'mock' }] } } } };
+  f.models.set('one', codexSelection());
+  const render = () => f.renderBadge(f.dock('one'));
+  render(); const stop = f.mount();
+  const first = f.calls[0];
+  f.setVisibility('hidden'); render();
+  assert.equal(first.args[3].aborted, true);
+  f.setVisibility('visible'); render();
+  assert.equal(f.calls.length, 2);
+  first.resolve(accounts); await nextTick();
+  assert.equal(f.calls.length, 2);
+  f.calls[1].resolve(accounts); await nextTick();
+  const usage = f.calls[2];
+  assert.equal(usage.args[1], 'subscriptions-auth.usage');
+  f.setVisibility('hidden'); render();
+  assert.equal(usage.args[3].aborted, true);
+  usage.resolve({ ok: true, value: { windows: [] } }); await nextTick();
+  f.advance(20 * minute);
+  assert.equal(f.calls.length, 3);
+  f.setVisibility('visible'); render(); assert.equal(f.calls.length, 4);
+  stop(); f.unload(); assert.equal(f.timers.size, 0);
+});
+
+test('speed follows committed selection, rejects stale reads, rechecks catalog, retries failure and cleans up', async () => {
+  const f = activate('en', 0, { generation: { id: 1 } });
+  const initial = codexSelection();
+  f.models.set('one', initial);
+  const render = () => f.renderBadge(f.speed('one'));
+  assert.equal(render(), null);
+  const stop = f.mount();
+  const first = f.calls[0];
+  assert.deepEqual({ ...first.args[2] }, { sessionId: 'one', model: 'sol' });
+  f.models.set('one', { ...initial, current: { ...initial.current, reasoningEffort: 'high' } });
+  render(); render();
+  assert.equal(f.calls.length, 1, 'no RPC for repeated projections or reasoning-only changes');
+  f.models.set('one', { ...initial, pending: { provider: 'codex', model: 'other' } });
+  assert.equal(render(), null);
+  assert.equal(first.args[3].aborted, true);
+  f.models.set('one', codexSelection('other'));
+  render();
+  assert.equal(f.calls[1].args[2].model, 'other');
+  f.calls[1].resolve(speedResponse('standard')); await nextTick();
+  first.resolve(speedResponse('ultrafast')); await nextTick();
+  assert.match(speedLabel(render()), /Standard/);
+  f.models.set('one', codexSelection('other')); render();
+  assert.equal(f.calls.length, 3, 'replaced catalog, same model');
+  f.calls[2].reject(new Error('offline')); await nextTick();
+  assert.match(speedLabel(render()), /Standard/);
+  f.advance(10_000);
+  const timedOut = f.calls[3];
+  f.advance(25_000);
+  assert.equal(timedOut.args[3].aborted, true);
+  f.calls[4].resolve(speedResponse()); await nextTick();
+  timedOut.resolve(speedResponse('standard')); await nextTick();
+  assert.match(speedLabel(render()), /Fast/);
+  f.setVisibility('hidden'); assert.equal(render(), null); f.advance(5 * minute);
+  assert.equal(f.calls.length, 5);
+  f.setVisibility('visible'); render();
+  assert.equal(f.calls.length, 6);
+  const oldKey = f.speed('one').props.key;
+  f.connect(undefined); assert.equal(render(), null);
+  assert.equal(f.calls[5].args[3].aborted, true);
+  f.connect({ id: 2 }); render();
+  assert.notEqual(f.speed('one').props.key, oldKey);
+  assert.equal(f.calls.length, 7);
+  f.unload(); stop();
+  assert.equal(f.calls[6].args[3].aborted, true);
+  f.calls[6].resolve(speedResponse()); await nextTick();
+  for (const collection of [f.timers, f.visibility, f.connections, f.adapterUpdates]) assert.equal(collection.size, 0);
+});
+
+test('stock owner probe: no speed until confirmed, HTTP 404 enables local, remote switch blocks stale /fast', async () => {
+  let remote = false;
+  const f = activate('en', 0, { stockStatus() {
+    if (!remote) throw new Error('HTTP 404');
+    return { ok: true, value: { mode: 'remote', target: { deviceId: 'B' } } };
+  } });
+  const session = { sessionId: 'one' };
+  for (const id of ['one', 'two', 'dsh-peer:test']) f.models.set(id, codexSelection());
+  assert.equal(f.speed('one'), null);
+  await nextTick();
+  assert.equal(f.speed('dsh-peer:test'), null);
+  assert.notEqual(f.speed('one').props.key, f.speed('two').props.key);
+  const render = () => f.renderBadge(f.speed('one'));
+  render(); const stop = f.mount();
+  f.calls[0].resolve(speedResponse()); await nextTick();
+  const choose = f.command.ui;
+  const list = choose.options(session);
+  f.calls.at(-1).resolve(speedResponse());
+  const options = await list;
+  assert.deepEqual(Array.from(options, option => option.id), ['standard', 'fast', 'ultrafast']);
+  const save = choose.onSelect(options[2], session);
+  assert.deepEqual({ ...f.calls.at(-1).args[2] }, { sessionId: 'one', model: 'sol', tier: 'ultrafast' });
+  f.calls.at(-1).resolve({ ok: true }); await save;
+  assert.equal(f.calls.length, 4);
+  f.calls.at(-1).resolve(speedResponse('ultrafast')); await nextTick();
+  assert.match(speedLabel(render()), /Ultrafast/);
+  const executed = id => { for (const fn of f.events.get('command/executed')) fn(id, 'speed', { kind: 'success' }); };
+  executed('two'); assert.equal(f.calls.length, 4);
+  executed('one'); assert.equal(f.calls.length, 5);
+  f.models.set('one', codexSelection('other'));
+  await assert.rejects(choose.onSelect(options[0], session));
+  f.models.set('one', codexSelection());
+  const reset = () => { for (const fn of f.events.get('connection/reset')) fn(); };
+  remote = true; reset(); assert.equal(render(), null); await nextTick();
+  assert.equal(f.speed('one'), null);
+  await assert.rejects(choose.options(session));
+  await assert.rejects(choose.onSelect(options[0], session));
+  assert.equal(f.calls.length, 5);
+  remote = false; reset(); await nextTick(); render();
+  assert.equal(f.calls.length, 6, 'local speed resumes after leaving Remote');
+  await assert.rejects(choose.onSelect(options[0], session), 'a previous Host generation cannot write');
+  assert.equal(authCalls(f, 'setSpeed').length, 1);
+  stop(); f.unload();
+});
+
+test('legacy selection is session-local; account replacement invalidates previous status and hidden usage polls', async () => {
+  const f = activate('en', 0, { intervals: true });
+  f.models.set('one', codexSelection()); f.models.set('two', selected('deepseek'));
+  const render = () => f.renderBadge(f.dock('one'));
+  const key = f.dock('one').props.key;
+  render(); const stop = f.mount();
+  const status = f.calls[0];
+  assert.equal(f.dock('two').props.legacySelection[0], undefined);
+  f.models.set('one', selected('deepseek')); render();
+  assert.equal(f.dock('one').props.legacySelection[0].provider, 'codex');
+  assert.equal(f.calls.length, 1, 'model changes do not reread accounts');
+  for (const fn of f.adapterUpdates) { fn(); fn(); }
+  await nextTick();
+  assert.notEqual(f.dock('one').props.key, key);
+  assert.equal(f.dock('one').props.legacySelection[0], undefined);
+  stop();
+  status.resolve({ ok: true, value: { providers: { codex: { accounts: [{ key: 'old' }] } } } }); await nextTick();
+  assert.equal(authCalls(f, 'usage').length, 0);
+  f.setVisibility('hidden'); render(); const unmount = f.mount(); f.advance(31 * minute);
+  assert.equal(f.calls.length, 1);
+  f.setVisibility('visible'); render(); assert.equal(f.calls.length, 2);
+  f.calls[1].resolve(emptyAccounts); await nextTick();
+  unmount(); f.unload(); assert.equal(f.timers.size, 0);
+});
 const quotaFixture = (weekly = 63, fetchedAt = localTime(22, 13, 40, 9), resetAt = localTime(22, 17, 20)) => ({ ok: true, value: {
   windows: [
     { group: 'Claude and GPT models', label: 'Weekly Limit', remainingPercent: 12, resetAt: localTime(28, 15, 50) },
@@ -251,7 +537,7 @@ test('the single dock entry swaps out the original badge only for Antigravity; u
     f.models.set('s', selected(provider));
     const entry = f.dock('s');
     assert.equal(entry.type.name, 'SubscriptionUsageBadge');
-    assert.deepEqual(Object.keys(entry.props), ['rpc', 'currentModel', 't', 'legacySelection']);
+    assert.equal(entry.props.selection.provider, provider);
   }
   f.models.set('s', { ...selected('codex'), pending: { provider: 'antigravity' } });
   assert.equal(f.dock('s').type.name, 'SubscriptionUsageBadge');
@@ -299,9 +585,11 @@ test('Antigravity loads on mount, reuses fresh cache, and refreshes when opened 
   assert.equal(dockRefresh(tree).props['aria-disabled'], false);
   f.docEvents.get('keydown')({ key: 'Escape' });
   assert.equal(dockDialog(render()), undefined);
-  assert.deepEqual([...f.docEvents.keys()], ['visibilitychange'], 'closing the panel leaves only the foreground refresh watcher');
+  assert.equal(f.docEvents.size, 0);
+  assert.equal(f.visibility.size, 2, 'composer and Antigravity each have a foreground watcher');
   unmount();
   assert.equal(f.docEvents.size, 0);
+  assert.equal(f.visibility.size, 1, 'only the shared composer watcher remains');
   assert.equal(f.timers.size, 0);
   f.advance(5 * minute - 1);
   render('two');
