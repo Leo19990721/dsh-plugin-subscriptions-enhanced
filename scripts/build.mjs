@@ -86,6 +86,10 @@ for (const suffix of ['is not an object', 'is missing accessToken', 'has no usab
 // Distinguish a failed status read from a confirmed empty account list.
 host = replaceOnce(host, '\t\t\t\tbusy: false,\n\t\t\t\taccounts: [],\n\t\t\t\tdetail:', '\t\t\t\tbusy: false,\n\t\t\t\taccounts: [],\n\t\t\t\tstatusUnavailable: true,\n\t\t\t\tdetail:');
 client = replaceOnce(client, 'id: "dsh-plugin-subscriptions", factory:', `id: ${JSON.stringify(packageName)}, factory:`);
+// Only the chat loader knows which Host owns an attachment. A rejection must
+// reach the gallery's retry button, not fall through to the local image store.
+client = replaceOnce(client, 'function ImageGenerateToolview(props) {\n\tconst { block, load } = props;',
+  'function ImageGenerateToolview(props) {\n\tconst { block } = props;\n\tconst load = typeof props.loadImage === "function" ? props.loadImage : props.load;');
 client = replaceOnce(client, '(0, __deepseek_ai_dsh_client_ui_primitives.useAnchoredPosition)', 'enhancedAnchoredPosition');
 client = replaceOnce(client, '(0, __deepseek_ai_dsh_client_ui_primitives.useDismissOnOutsidePointer)', 'enhancedDismissOutside');
 // Only update the destination named in auth/quota help text on the Host.
@@ -128,5 +132,5 @@ for (const name of ['subscription-quota.js', 'remote-quota-host.js', 'codex-tast
   await copyFile(join(root, 'src', name), join(root, 'lib', name));
 }
 await copyFile(join(upstream, 'LICENSE'), join(root, 'LICENSE'));
-await writeFile(join(root, 'lib/upstream.json'), JSON.stringify({ name: manifest.name, version: manifest.version, hostSha256, clientSha256, patches: ['Remove legacy Antigravity transport and sign-in', 'Route the Google subscription to local official ACP', 'Codex ultrafast service_tier and /speed command', 'Codex prompt caching via in-input developer messages and in-history system updates', 'Codex zstd requests and bounded SSE completion for HTTP reuse', 'Hourly CLI version cache invalidation, updated Codex fallback floor, and hiddenModels blacklist', 'Native subagent MCP tools for Gemini', 'Host-only writing policy for ordinary DSH models', 'DSH quota badge positioning compatibility', 'Native Models footer for subscription management', 'local package identity'] }, null, 2) + '\n');
+await writeFile(join(root, 'lib/upstream.json'), JSON.stringify({ name: manifest.name, version: manifest.version, hostSha256, clientSha256, patches: ['Remove legacy Antigravity transport and sign-in', 'Route the Google subscription to local official ACP', 'Codex ultrafast service_tier and /speed command', 'Codex prompt caching via in-input developer messages and in-history system updates', 'Codex zstd requests and bounded SSE completion for HTTP reuse', 'Hourly CLI version cache invalidation, updated Codex fallback floor, and hiddenModels blacklist', 'Native subagent MCP tools for Gemini', 'Host-only writing policy for ordinary DSH models', 'DSH quota badge positioning compatibility', 'Native Models footer for subscription management', 'Use the owning Session loader for generated images', 'local package identity'] }, null, 2) + '\n');
 console.log(`Built from ${manifest.name}@${manifest.version}; Google subscription uses official agy ACP.`);

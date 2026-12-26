@@ -11,6 +11,41 @@ import { registerAgyTeamMenu } from '../src/agy-team-menu.js';
 const modelSlot = 'settings.models.footer';
 const status = (busy, accounts = []) => ({ busy, accounts });
 
+test('image_generate hands the gallery its owning chat loader, including retry and old messages', async () => {
+  const source = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8');
+  const start = source.indexOf('//#region src/client/ImageGenerateToolview.tsx');
+  const end = source.indexOf('//#endregion', start);
+  assert.ok(start > 0 && end > start);
+  const jsx = (type, props) => ({ type, props });
+  function ImageGallery() {}
+  const render = new Script(source.slice(start, end) + '\nImageGenerateToolview').runInNewContext({
+    enhancedSparkleIcon() {}, ImageGallery, react_jsx_runtime: { jsx, jsxs: jsx },
+  }, { timeout: 1000 });
+  const a = Object.freeze({ attachmentId: 'first', mediaType: 'image/png', bytes: 2103477, width: 1774, height: 887 });
+  const b = Object.freeze({ ...a, attachmentId: 'second' });
+  const block = { kind: 'result', content: [{ type: 'text', text: 'saved' }, ...[a, b].map(attachment => ({ type: 'image', attachment }))] };
+  let legacyCalls = 0, reads = 0;
+  const load = async () => { legacyCalls++; return 'data:image/png;base64,AQ=='; };
+  const loadImage = async ref => {
+    assert.equal(ref, a);
+    if (++reads === 1) throw new Error('denied');
+    return 'blob:owning-session';
+  };
+  const gallery = props => render({ block, t: key => key, load, ...props }).props.children.find(child => child?.type === ImageGallery)?.props;
+  const remote = gallery({ loadImage });
+  assert.equal(remote.images[0].attachment, a);
+  assert.equal(remote.images[1].attachment, b);
+  await assert.rejects(remote.load(a), /denied/);
+  assert.equal(await remote.load(a), 'blob:owning-session');
+  assert.equal(legacyCalls, 0, 'a failed read must not consult the viewing computer');
+  const local = async () => 'blob:local';
+  assert.equal(gallery({ loadImage: local }).load, local);
+  assert.equal(gallery({ loadImage }).load, loadImage);
+  assert.equal(gallery({}).load, load, 'older tool slots without a chat loader retain their original behavior');
+  assert.equal(gallery({ block: { argsRaw: '{}' }, loadImage }), undefined);
+  assert.equal(gallery({ block: { ...block, isError: true }, loadImage }), undefined);
+});
+
 test('built browser contributes a Models footer and scopes teamwork to its native menu row', async () => {
   const source = await readFile(new URL('../lib/client.js', import.meta.url), 'utf8');
   // Check the shipped loader and application wiring without rendering React or a browser page.
