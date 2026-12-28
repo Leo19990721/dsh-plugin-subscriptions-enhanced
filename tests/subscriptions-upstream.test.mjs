@@ -287,7 +287,7 @@ test('Codex reuses a finished HTTP stream across sessions and preserves the full
   assert.equal(requests.length, 6, 'no replay after a terminal response');
 });
 
-test('built codex adapter downscales oversized outbound images and triggers IMAGE_OFFLOAD_REQUIRED over budget', async (t) => {
+test('Codex sends more than 20 MiB, scales single images, and offloads history only on HTTP 413', async (t) => {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'subscriptions-img-fixture-')));
   const previousHome = process.env.DSH_HOME;
   process.env.DSH_HOME = home;
@@ -305,10 +305,16 @@ test('built codex adapter downscales oversized outbound images and triggers IMAG
 
     const resizeTargets = [];
     let fetchCalls = 0;
-    t.mock.method(globalThis, 'fetch', async (input) => {
+    let status = 200, imageCount, imageBytes;
+    t.mock.method(globalThis, 'fetch', async (input, init) => {
       fetchCalls++;
       const path = new URL(input).pathname;
       assert.equal(path, '/backend-api/codex/responses');
+      const body = JSON.parse(zstdDecompressSync(init.body).toString());
+      const images = body.input.flatMap(item => item.content ?? []).filter(b => b.type === 'input_image');
+      imageCount = images.length;
+      imageBytes = images.reduce((n, b) => n + b.image_url.split(',')[1].length, 0);
+      if (status !== 200) return new Response('request error', { status });
       const events = [
         { type: 'response.output_text.delta', item_id: 'm1', delta: 'ok' },
         { type: 'response.completed' },
@@ -321,10 +327,9 @@ test('built codex adapter downscales oversized outbound images and triggers IMAG
     const attachments = {
       async readImageRequest(ref, target) {
         resizeTargets.push({ ref, target });
-        if (ref.attachmentId === 'huge') return { data: Buffer.alloc(16 * 1024 * 1024, 1), mediaType: 'image/png', attachment: ref };
         return { data: Buffer.from([1, 2, 3, 4]), mediaType: 'image/webp', attachment: ref };
       },
-      async readImage(ref) { return { data: Buffer.from([1, 2, 3]), ref }; },
+      async readImage(ref) { return { data: Buffer.alloc(ref.bytes, 1), ref }; },
     };
     base = ctx.plugin({ apply(scope) {
       new LlmRuntime(scope);
@@ -368,19 +373,36 @@ test('built codex adapter downscales oversized outbound images and triggers IMAG
     });
     assert.equal(fetchCalls, 2);
 
-    // 2) Inline base64 exceeding 20 MiB budget fails with IMAGE_OFFLOAD_REQUIRED before HTTP fetch
-    const refHuge = { attachmentId: 'huge', mediaType: 'image/png', width: 4000, height: 2000, bytes: 16 * 1024 * 1024 };
-    const chunks = [];
-    for await (const chunk of ctx.llm.stream({
-      provider, model, system: 'sys',
-      messages: [{ role: 'user', content: [{ type: 'image', attachment: refHuge }] }],
-    })) chunks.push(chunk);
-    const finish = chunks.at(-1);
-    assert.equal(finish?.type, 'finish');
-    assert.equal(finish?.reason?.kind, 'error');
-    assert.equal(finish?.reason?.failure?.code, 'IMAGE_OFFLOAD_REQUIRED');
-    assert.equal(finish?.reason?.failure?.offloadImages, 1);
-    assert.equal(fetchCalls, 2, 'must fail before network request');
+    const image = (id, bytes = 8) => ({ type: 'image', attachment: { attachmentId: id, mediaType: 'image/png', width: 1024, height: 1024, bytes } });
+    const user = (...content) => ({ role: 'user', source: { kind: 'user' }, content });
+    const run = async messages => {
+      let finish;
+      for await (const chunk of ctx.llm.stream({ provider, model, system: 'sys', messages })) finish = chunk;
+      assert.equal(finish.type, 'finish');
+      return finish.reason;
+    };
+    const big = Array.from({ length: 8 }, (_, i) => image(`img-${i}`, 2 * 1024 * 1024));
+    assert.equal((await run([user(...big)])).kind, 'stop');
+    assert.equal(fetchCalls, 3);
+    assert.equal(imageCount, 8);
+    assert.ok(imageBytes > 20 * 1024 * 1024);
+    const history = [user(image('old')), { role: 'tool', toolCallId: 'call_1', content: [image('tool')] }];
+    const current = [user(image('new')), { role: 'user', source: { kind: 'time-context' }, content: [{ type: 'text', text: 'now' }] }];
+    status = 413;
+    const rejected = await run([...history, ...current]);
+    assert.equal(rejected.failure.code, 'IMAGE_OFFLOAD_REQUIRED');
+    assert.equal(rejected.failure.offloadImages, 2);
+    assert.equal(imageCount, 3);
+    assert.equal((await run(current)).failure.code, 'HTTP_413');
+    const caption = user({ type: 'text', text: 'describe the picture' });
+    assert.equal((await run([...current, caption])).failure.code, 'HTTP_413');
+    assert.equal((await run([...history, ...current, caption])).failure.offloadImages, 2);
+    const reply = { role: 'assistant', source: { kind: 'model', provider, model }, content: [{ type: 'text', text: 'ok' }] };
+    assert.equal((await run([caption, reply, ...current])).failure.code, 'HTTP_413');
+    assert.equal((await run([caption])).failure.code, 'HTTP_413');
+    status = 400;
+    assert.equal((await run([...history, ...current])).failure.code, 'HTTP_400');
+    assert.equal(fetchCalls, 10);
   } finally {
     await plugin?.dispose();
     await base?.dispose();

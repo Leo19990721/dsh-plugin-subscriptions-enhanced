@@ -1,8 +1,8 @@
-// Align Codex, Grok, and Copilot outbound image handling with Claude:
+// Share per-image projection across Codex, Grok, and Copilot:
 // downscale oversized images via CLAUDE_IMAGE_LIMIT, carry both legacy
 // (`maxPixels`/`maxBytes`) and DSH 0.3.0 (`maxImageBytes`/`imageTargetBytes`)
-// request target fields, trigger host image offload when inline base64 exceeds
-// CLAUDE_REQUEST_IMAGE_BUDGET, and scan tool-result blocks recursively when
+// request target fields. Only Grok and Copilot inherit Claude's aggregate
+// budget here. Scan tool-result blocks recursively when
 // computing Copilot's copilot-vision-request header.
 export function patchOutboundImages(host, replace) {
   host = replace(
@@ -75,11 +75,7 @@ export function patchOutboundImages(host, replace) {
   host = replace(
     host,
     '\t\tconst messages = await resolveImages(projectCodexMessages(options.messages), this.options.resolveAttachments?.(), signal);',
-    `\t\tconst messages = await resolveImages(projectCodexMessages(options.messages), this.options.resolveAttachments?.(), signal, CLAUDE_IMAGE_LIMIT);
-\t\tif (hostSupportsImageOffload()) {
-\t\t\tconst offloadImages = requiredImageOffloadCount(messages, CLAUDE_REQUEST_IMAGE_BUDGET);
-\t\t\tif (offloadImages > 0) throw new LlmError(\`codex request images exceed the \${CLAUDE_REQUEST_IMAGE_BUDGET}-byte base64 budget; \${offloadImages} more oldest image(s) must be offloaded\`, IMAGE_OFFLOAD_REQUIRED, { offloadImages });
-\t\t}`,
+    '\t\tconst messages = await resolveImages(projectCodexMessages(options.messages), this.options.resolveAttachments?.(), signal, CLAUDE_IMAGE_LIMIT);',
   );
   host = replace(
     host,

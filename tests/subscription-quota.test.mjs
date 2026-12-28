@@ -297,10 +297,10 @@ test('built usage tracker shares a refresh flight, respects cooldown, and ignore
   assert.equal(tracker.refreshIfDue('codex', 'local', unexpected, reset), undefined);
 });
 
-test('outbound image patch adds image scaling/offload to codex, grok, copilot and safe recursive hasVision to copilot', async () => {
+test('Codex keeps per-image scaling but no Claude aggregate preflight; Grok and Copilot retain theirs', async () => {
   const built = await readFile(new URL('../lib/index.js', import.meta.url), 'utf8');
   assert.match(built, /resolveImages\(projectCodexMessages\(options\.messages\), this\.options\.resolveAttachments\?\.\(\), signal, CLAUDE_IMAGE_LIMIT\)/u);
-  assert.match(built, /codex request images exceed the /u);
+  assert.doesNotMatch(built.slice(built.indexOf('var CodexAdapter ='), built.indexOf('const CODEX_VERSION_URL')), /CLAUDE_REQUEST_IMAGE_BUDGET/u);
   assert.match(built, /grok request images exceed the /u);
   assert.match(built, /copilot request images exceed the /u);
   assert.match(built, /const hasImageBlock = \(block, depth = 0\) => block !== null && typeof block === "object" && \(\(block\.type === "image" && "dataBase64" in block\) \|\| \(block\.type === "tool-result" && depth < 8 && Array\.isArray\(block\.content\)/u);
