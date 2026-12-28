@@ -20,6 +20,65 @@ import { verifiedAgyExecutable } from '../src/agy-launch.js';
 const signal = new AbortController().signal;
 const text = text => ({ type: 'text', text });
 
+test('ACP transport 404 requires a matching fresh executor log and a terminal warning', async t => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-agy-transport-')));
+  const line = 'E1228 18:39:24.943491    1201 errorreport.go:287] agent executor error: generating and executing: transport error (NotFound, HTTP 404): Requested entity was not found.\n';
+  const start = 'I1228 18:39:07.924346    1240 server.go:239] ACP Request received: session/prompt\n';
+  const warning = '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n';
+  let sample;
+  const rt = createLocalAgy({ dataDir: root }, {
+    parentEnv: { DSH_HOME: root, SystemRoot: process.env.SystemRoot ?? root },
+    verify: () => process.execPath, resolveProxy: () => ({}), makeTransport(options) {
+      const dir = join(dirname(options.cwd), 'home', '.gemini', 'antigravity-cli', 'log');
+      const path = join(dir, 'acp-server-20261228_183812-12345.log');
+      const sessionId = randomUUID();
+      return {
+        async start() {
+          await mkdir(dir, { recursive: true }); await writeFile(path, start + line);
+          options.onSpawn(12345); return {};
+        },
+        async close() { options.onExit(); },
+        async request(method, params, control) {
+          if (method !== 'session/prompt') return { sessionId, configOptions: [{ id: 'model', type: 'select', name: 'Model',
+            category: 'model', currentValue: 'fixture', options: [{ value: 'fixture', name: 'Fixture' }] }] };
+          control.beforeWrite(); control.onWriteStarted();
+          await writeFile(path, sample.log, { flag: 'a' });
+          for (const value of [sample.text.slice(0, 12), sample.text.slice(12)]) options.onUpdate({ sessionId,
+            update: { sessionUpdate: 'agent_message_chunk', content: text(value) } });
+          control.onResponse(); return { stopReason: sample.stop ?? 'end_turn' };
+        },
+      };
+    },
+  });
+  t.after(async () => { await rt.dispose(); await rm(root, { recursive: true, force: true }); });
+  const session = await rt.open(t.signal, { ephemeral: true });
+  for (sample of [
+    { log: start, text: warning }, { log: start + line, text: 'ordinary answer' },
+    { log: start + line, text: warning, status: 404, only: true },
+    { log: start + 'noise\n'.repeat(12000) + line, text: warning, status: 404, only: true },
+    { log: start + line, text: 'checking' + warning, status: 404, only: false },
+    { log: start + line + start, text: warning }, { log: start + line, text: warning + 'quoted' },
+    { log: start + line, text: warning, stop: 'max_tokens' },
+  ]) {
+    await session.prepare({ model: 'fixture' }, t.signal);
+    const result = await session.runTurn('diagnostic', { signal: t.signal, onDelta() {} });
+    assert.equal(result.transportStatus, sample.status);
+    assert.equal(result.alertOnly, sample.only);
+  }
+});
+
+test('ACP transport 404 preserves a check-first marker, not an automated instruction', () => {
+  const events = [
+    { type: 'turn/start', data: { turn: 1 } },
+    { type: 'step/start', data: { turn: 1, step: 1 } },
+    { type: 'user/message', surfaceOp: 'append', data: { source: { kind: 'tool-jobs', form: 'notice', summary: 'private notice' }, content: [] } },
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'error', error: { code: 'AGY_GENERATION_AFTER_TOOL' } } } },
+  ].map((event, seq) => ({ ...event, seq }));
+  const history = localHistory({ snapshotEvents: () => events }, events.length, 0);
+  assert.match(history, /核对实际进度/);
+  assert.doesNotMatch(history, /private notice/);
+});
+
 test('catalog probing and Google auth share one checkout across runtime replacement', async t => {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'dsh-agy-catalog-')));
   const calls = [];

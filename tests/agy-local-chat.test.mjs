@@ -30,7 +30,7 @@ const handoff = prompt => prompt.find(block => block.type === 'text' && block.te
 const end = (h, id) => h.events(id).findLast(e => e.type === 'turn/end')?.data.reason;
 
 async function fixture(t, options) {
-  const { bindings = new Map(), opened = [], catalogProbe, beforeOpen, workspaceFingerprint, proxyFingerprint, recoveryFingerprint, archive, skillMirrorAccess, rawConfig, ...settings } = options;
+  const { bindings = new Map(), opened = [], catalogProbe, beforeOpen, workspaceFingerprint, proxyFingerprint, recoveryFingerprint, archive, skillMirrorAccess, rawConfig, observeResult, ...settings } = options;
   let google;
   const h = await createTurnHost(t, { releasedReader: true, withCompaction: true, withRetry: true, desktopRequests: true,
     ...settings, async mountSubscription({ scope, makeSession, root }) {
@@ -49,7 +49,8 @@ async function fixture(t, options) {
           catch (error) { await session.close(); throw error; }
           sessions.add(session);
           return { id: session.id, get options() { return session.options; }, get capabilities() { return session.capabilities; },
-            skillMirrorAccess, prepare: session.prepare, runTurn: session.runTurn,
+            skillMirrorAccess, prepare: session.prepare, runTurn: observeResult
+              ? (...args) => session.runTurn(...args).then(observeResult) : session.runTurn,
             async close() { try { await session.close(); } finally { sessions.delete(session); } } };
         },
         readBinding: id => bindings.get(id),
@@ -737,6 +738,104 @@ for (const [name, finish, code, message] of [
   assert.doesNotMatch(handoff(sent[2].prompt), /unconfirmed turn/);
   assert.equal(bindings.get(id).officialId, sent[2].sessionId);
   assert.equal(bindings.get(id).invalid, undefined);
+});
+
+const notFound = '\n⚠ NOT_FOUND (code 404): Requested entity was not found.\n';
+for (const scenario of ['recovered', 'persistent', 'tool', 'partial', 'quoted', 'retry-tool', 'malformed']) {
+  test(`ACP transport 404: ${scenario}`, { timeout: 12000 }, async t => {
+    const bindings = new Map();
+    let attempts = 0, edits = 0, confirmed = false, alertOnly = false;
+    const h = await fixture(t, { bindings, observeResult: r => confirmed ? { ...r, transportStatus: 404, alertOnly } : r,
+      acpPrompt(turn) {
+        attempts++;
+        const tool = scenario === 'malformed' || scenario === 'tool' || scenario === 'retry-tool' && attempts === 2;
+        confirmed = turn.params.prompt[0].text !== 'follow up' && scenario !== 'quoted' && !(scenario === 'recovered' && attempts === 2);
+        alertOnly = scenario !== 'partial';
+        if (tool) {
+          edits++;
+          turn.delta({ sessionUpdate: 'tool_call', toolCallId: scenario === 'malformed' ? '' : 'write', kind: 'edit', title: 'Write output', status: 'completed' });
+        }
+        if (!alertOnly) turn.update('Partial answer');
+        if (confirmed || scenario === 'quoted') { turn.update(notFound.slice(0, 12)); turn.update(notFound.slice(12)); }
+        else turn.update('Confirmed answer');
+        turn.reply();
+      } });
+    const id = await h.create();
+    ok(await h.select(id, selection));
+    ok(await h.prompt(id, 'original user request')); await h.idle(id);
+    const twice = ['recovered', 'persistent', 'retry-tool'].includes(scenario);
+    assert.equal(attempts, twice ? 2 : 1, JSON.stringify(end(h, id)));
+    if (twice) assert.notEqual(calls(h)[0].params.sessionId, calls(h)[1].params.sessionId);
+    if (['recovered', 'quoted'].includes(scenario)) {
+      assert.equal(end(h, id).kind, 'completed');
+      const message = h.events(id).findLast(e => e.type === 'assistant/message').data.message;
+      assert.equal(message.content.filter(b => b.type === 'text').map(b => b.text).join('').trim(),
+        scenario === 'quoted' ? notFound.trim() : 'Confirmed answer');
+      return;
+    }
+    assert.equal(end(h, id).kind, 'error');
+    const afterTool = ['tool', 'retry-tool', 'malformed'].includes(scenario);
+    assert.equal(edits, afterTool ? 1 : 0);
+    assert.equal(end(h, id).error.code, afterTool ? 'AGY_GENERATION_AFTER_TOOL' : 'AGY_GENERATION_FAILED');
+    assert.equal(bindings.get(id).invalid, true);
+    if (afterTool && scenario !== 'malformed') assert.match(end(h, id).error.message, /已完成 1 项.*未重放/);
+    ok(await h.prompt(id, 'follow up')); await h.idle(id);
+    assert.equal(end(h, id).kind, 'completed');
+    const context = handoff(calls(h).at(-1).params.prompt);
+    assert.match(context, /original user request/);
+    assert.match(context, afterTool ? /核对实际进度/ : /生成中断/);
+    assert.doesNotMatch(context, /Write output|NOT_FOUND/);
+  });
+}
+
+test('ACP transport 404: permission without a tool card still prevents replay', { timeout: 12000 }, async t => {
+  let active;
+  const h = await fixture(t, { observeResult: r => ({ ...r, transportStatus: 404, alertOnly: true }),
+    apis: { onPermissionReply() { active.update(notFound); active.reply(); } },
+    acpPrompt(turn) { active = turn; turn.ask('request', { toolCallId: 'read', kind: 'read', title: 'Read file' }); } });
+  const id = await h.create();
+  ok(await h.select(id, selection)); ok(await h.prompt(id, 'check')); await h.idle(id);
+  assert.equal(calls(h).length, 1);
+  assert.equal(end(h, id).error?.code, 'AGY_GENERATION_AFTER_TOOL');
+});
+
+test('ACP transport 404: a completed MCP call with no ACP card prevents replay', { timeout: 12000 }, async t => {
+  const prompt = Promise.withResolvers();
+  let executed = 0;
+  const h = await fixture(t, { acpPrompt: prompt.resolve, observeResult: r => ({ ...r, transportStatus: 404, alertOnly: true }),
+    async mountTools({ ctx }) {
+      ctx.tools.register(defineTool({ name: 'mcp__fixture__mark', description: 'Synthetic marker', parameters: {},
+        output: { schema: { type: 'string' }, render: (_a, value) => [{ type: 'text', text: value }] },
+        async execute() { executed++; return 'marker'; },
+      }));
+    } });
+  const id = await h.create();
+  ok(await h.select(id, selection)); ok(await h.prompt(id, 'check'));
+  const turn = await prompt.promise, server = turn.mcpServers[0];
+  const result = await fetch(server.url, { method: 'POST', signal: t.signal, headers: { authorization: server.headers[0].value },
+    body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'tool_call',
+      arguments: { name: 'mcp__fixture__mark', arguments_json: '{}' } } }) });
+  assert.equal((await result.json()).result.content[0].text, 'marker');
+  turn.update(notFound); turn.reply(); await h.idle(id);
+  assert.equal(executed, 1); assert.equal(calls(h).length, 1);
+  assert.equal(end(h, id).error?.code, 'AGY_GENERATION_AFTER_TOOL');
+});
+
+test('ACP transport 404: steer during terminal verification cannot commit or reuse failed ACP', { timeout: 12000 }, async t => {
+  const pending = Promise.withResolvers(), release = Promise.withResolvers();
+  let count = 0;
+  const h = await fixture(t, { async observeResult(r) {
+    if (count > 1) return r;
+    pending.resolve(); await release.promise; return { ...r, transportStatus: 404, alertOnly: true };
+  }, acpPrompt(turn) { turn.update(++count === 1 ? notFound : 'ok'); turn.reply(); } });
+  const id = await h.create();
+  ok(await h.select(id, selection)); ok(await h.prompt(id, 'first'));
+  await pending.promise;
+  try { ok(await h.prompt(id, 'second', { mode: 'steer' })); } finally { release.resolve(); }
+  await h.idle(id);
+  const sent = calls(h).map(x => x.params);
+  assert.deepEqual(sent.map(x => x.prompt[0].text), ['first', 'second']);
+  assert.notEqual(sent[0].sessionId, sent[1].sessionId);
 });
 
 test('the terminal ACP quota alert fails without replay while quoted text remains a reply', { timeout: 12_000 }, async t => {

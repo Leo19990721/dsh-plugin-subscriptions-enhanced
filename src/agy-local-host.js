@@ -163,6 +163,12 @@ const quotaExhausted = (reset, tools) => new LlmError(
   `Google Antigravity 个人额度已用完，${reset} 后重置。${tools ? `工具报告：${tools}。` : ''}如已调用工具，请核实实际改动或外部操作，再从确认的位置继续。DSH 没有重发。`,
   'AGY_QUOTA_EXHAUSTED',
 );
+const generationFailed = (retried, touched, summary) => new LlmError(
+  `Google Antigravity 生成中断（HTTP 404）。${retried ? '已重试一次。' : ''}`
+  + (touched ? `检测到工具活动${summary ? `：${summary}` : ''}。未重放操作，续办前请先核对实际进度。`
+    : '本轮未完成，请稍后继续。'),
+  touched ? 'AGY_GENERATION_AFTER_TOOL' : 'AGY_GENERATION_FAILED',
+);
 
 function asLocalError(error) {
   if (error instanceof LlmError) return error;
@@ -620,6 +626,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
         captureFileLease,
         async checkFileAccess(paths, read, signal, fileLease) {
           const access = fileLease && typeof fileLease === 'object' ? fileLease : captureFileLease();
+          if (access?.epoch === epoch) access.noteActivity?.();
           const live = () => Boolean(access && captureFileLease() === access);
           return Boolean(live() && await permitsAgyPaths(paths, { cwd: access.cwd, workspaceRoot: access.workspaceRoot,
             additionalWritableRoots: access.additionalWritableRoots }, access.refs, read, signal) && live());
@@ -1264,6 +1271,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
           signal.throwIfAborted();
           if (failure) throw failure;
           if (outcome?.status === 'interrupted') throw new LlmError('Google Antigravity 中止了这轮回复。', 'AGY_INTERRUPTED');
+          if (outcome?.transportStatus === 404) throw generationFailed(false, false);
           const reset = agyQuotaReset(answer, outcome?.stopReason);
           if (reset) throw quotaExhausted(reset);
           if (!answer.trim()) throw new LlmError('Google Antigravity 没有返回正文。', 'AGY_EMPTY_RESPONSE');
@@ -1469,7 +1477,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
         // old child must be reaped before a later DSH step can reopen it.
         await task;
         signal.throwIfAborted();
-        if (failure || !chat.session?.options) {
+        if (failure || outcome?.transportStatus === 404 || !chat.session?.options) {
           if (exposedBinding) chat.binding = { ...exposedBinding, invalid: true };
           await closeChat(chat, true);
           signal.throwIfAborted();
@@ -1598,12 +1606,11 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
         const terminalTools = agyMcpTerminalTools(tools);
         const declarations = agyMcpDeclarations(tools, terminalTools);
         const directTools = new Map(declarations.map(({ name }) => [name, tools.get(name)]));
-        let wireOpen = false, setPromptBusy;
-        const lease = new AbortController();
-        const mcpTurn = { agent, servers: allowedMcp, modelSelection, allowSubagents: Boolean(subagents), mode, directTools,
-          signal: AbortSignal.any([acpSignal, lease.signal]),
-          onMcpCount: count => setPromptBusy?.(count > 0),
-          canCall: () => wireOpen && sameOwner(chat) && samePolicy() };
+        let touched = false, retried = false, retryEpoch;
+        const canRetryHere = () => !chat.draining && !pluginLifetime.signal.aborted && !authBusy()
+          && chats.get(id) === chat && agents?.get(id) === agent && chat.agent === agent && chat.state === 'attached'
+          && agent.model.current()?.provider === GOOGLE && agent.model.current()?.model === request.model
+          && !agent.inbox.nextStep.some(pendingSteer) && samePolicy();
         const [workspaceFingerprint, proxyFingerprint] = await Promise.all([
           runtime.workspaceFingerprint?.(cwd, turnSignal), runtime.proxyFingerprint?.(turnSignal),
         ]);
@@ -1765,7 +1772,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
             let throughTurn = 0, throughStep;
             openMode = 'new';
             resumeFallback = false;
-            if (!fresh && binding?.officialId && binding.persona === persona && sameAgyPath(binding.cwd, cwd)) {
+            if (!retried && !fresh && binding?.officialId && binding.persona === persona && sameAgyPath(binding.cwd, cwd)) {
               try {
                 chat.session = await open(binding.officialId);
                 throughTurn = binding.throughTurn;
@@ -1854,9 +1861,23 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
             await writeCheckpoint(chat, diskBinding, turnSignal);
           }
           turnSignal.throwIfAborted();
-          task = chat.session.runTurn(prompt, { signal: acpSignal, onDelta: value => { answer += value; push('text', value); },
+          let wireOpen = false, setPromptBusy, deferred = '';
+          const noteActivity = () => { touched = true; };
+          const lease = new AbortController();
+          const mcpTurn = { agent, servers: allowedMcp, modelSelection, allowSubagents: Boolean(subagents), mode, directTools,
+            signal: AbortSignal.any([acpSignal, lease.signal]),
+            onMcpCount(count) { if (count > 0) touched = true; setPromptBusy?.(count > 0); },
+            canCall: () => wireOpen && sameOwner(chat) && samePolicy() };
+          task = chat.session.runTurn(prompt, { signal: acpSignal, noteActivity, onDelta(value) {
+            answer += value;
+            // Hold only a possible leading CLI alert until the terminal frame.
+            // Ordinary answers (including quotations) are not error evidence.
+            if (answer.length <= 256 && /^\s*(?:⚠|$)/u.test(answer)) { deferred += value; return; }
+            push('text', deferred + value); deferred = '';
+          },
             beforeDispatch() {
               collision = Boolean(chat.bg);
+              if (retried && (owner.authEpoch !== retryEpoch || !canRetryHere())) throw generationFailed(false, touched);
               if (authBusy()) throw new LlmError('Google 登录或退出操作正在进行中，请稍候。', 'AGY_AUTH_BUSY');
               if (!enabled()) throw new LlmError('Antigravity 自动续跑已关闭。', 'AGY_CHAT_ONLY');
               if (collision || chat.claimingInvalidated || chat.authEpoch !== owner.authEpoch || !samePolicy()) {
@@ -1884,14 +1905,17 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
               chat.epoch.directTools = directTools;
               chat.activeTools ??= new Set();
               chat.policy = samePolicy; chat.refs = readOnlyAccess;
-              chat.activeAccess = { epoch: chat.epoch, refs: readOnlyAccess, policy: samePolicy, cwd, workspaceRoot, additionalWritableRoots, agent };
-              foregroundPermission = chat.foregroundPermission = (params, control, bridge) => samePolicy()
-                ? agyLocalPermission(ctx, agent, params, control, readOnlyAccess, bridge) : cancelledPermission;
+              chat.activeAccess = { epoch: chat.epoch, refs: readOnlyAccess, policy: samePolicy, cwd, workspaceRoot, additionalWritableRoots, agent,
+                noteActivity };
+              foregroundPermission = chat.foregroundPermission = (params, control, bridge) => {
+                touched = true;
+                return samePolicy() ? agyLocalPermission(ctx, agent, params, control, readOnlyAccess, bridge) : cancelledPermission;
+              };
               chat.bridge?.setTurn(mcpTurn);
             },
             onTerminal() { wireOpen = false; setPromptBusy = undefined; lease.abort(); chat.bridge?.clearTurn(mcpTurn); },
-            onToolActivity: value => { if (chat.activeTools) trackAgyTool(chat.activeTools, value); },
-            onThought: value => push('thought', value), onTool: value => push('tool', value),
+            onToolActivity: value => { touched = true; if (chat.activeTools) trackAgyTool(chat.activeTools, value); },
+            onThought: value => push('thought', value), onTool: value => { touched = true; push('tool', value); },
           }).then(value => { outcome = value; }, error => { failure = error; }).finally(() => {
             if (wireOpen) {
               wireOpen = false;
@@ -1902,8 +1926,7 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
             finished = true;
             pulse.resolve();
           });
-          // A previous HTTP permission reply may have occupied the pipe. Only
-          // retry a rejected pre-write guard, never an attempted prompt write.
+          // A previous HTTP permission reply may have occupied the pipe.
           await Promise.race([writeStarted.promise, task]);
           if (collision && !dispatched) {
             await task;
@@ -1911,16 +1934,35 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
             finished = false; failure = undefined;
             continue;
           }
-          break;
-        }
-        while (!finished || chunks.length) {
+          while (!finished || chunks.length) {
+            acpSignal.throwIfAborted();
+            if (!chunks.length) { await pulse.promise; pulse = Promise.withResolvers(); continue; }
+            yield* progress.push(chunks.shift());
+          }
           acpSignal.throwIfAborted();
-          if (!chunks.length) { await pulse.promise; pulse = Promise.withResolvers(); continue; }
-          yield* progress.push(chunks.shift());
+          if (failure) throw failure;
+          if (outcome?.status === 'interrupted') throw new LlmError('Google Antigravity 中止了这轮回复。', 'AGY_INTERRUPTED');
+          if (outcome?.transportStatus !== 404) {
+            if (deferred) yield* progress.push({ kind: 'text', value: deferred });
+            break;
+          }
+          touched ||= Boolean(chat.bg || chat.activeTools?.size || chat.epoch?.approvals || chat.bridge?.totalInFlight);
+          // Only one confirmed no-output, no-action failure can start fresh.
+          // Never retry ambiguous transport failures, partial replies or automation.
+          if (retried || touched || progress.hasAnswer || !dispatched || !outcome.alertOnly
+            || scheduled || goal || pluginReminder || isSubagent
+            || ![...carried.inputs, ...inputs].every(m => m.source?.kind === 'user' && !isLocalCollaboration(m.source))
+            || !canRetryHere() || chat.authEpoch !== owner.authEpoch) throw generationFailed(retried, touched, progress.toolSummary());
+          retried = true;
+          retryEpoch = owner.authEpoch;
+          finished = false;
+          await closeChat(chat, true, 'transport-retry');
+          acpSignal.throwIfAborted();
+          if (retryEpoch !== owner.authEpoch || !canRetryHere()) throw generationFailed(false, false);
+          yield* progress.close();
+          progress = createProgress(progress.nextIndex, ++phase);
+          answer = ''; outcome = undefined; exposedBinding = undefined;
         }
-        acpSignal.throwIfAborted();
-        if (failure) throw failure;
-        if (outcome?.status === 'interrupted') throw new LlmError('Google Antigravity 中止了这轮回复。', 'AGY_INTERRUPTED');
         const reset = agyQuotaReset(answer, outcome?.stopReason);
         if (reset) throw quotaExhausted(reset, progress.toolSummary());
         if (!progress.hasAnswer) {

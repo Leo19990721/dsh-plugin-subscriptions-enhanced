@@ -117,6 +117,10 @@ export function createAgyTurnSession({ cwd, makeClient, timeLimits, mcpServers, 
     transport = makeClient({
       onUpdate(params) {
         observe(params);
+        // Even a malformed tool card can represent a real operation. Record
+        // activity before display validation, truncation or ID filtering.
+        if (current?.kind === 'turn' && own(params, 'sessionId') === session.id
+          && ['tool_call', 'tool_call_update'].includes(own(own(params, 'update'), 'sessionUpdate'))) current.noteActivity?.();
         // The wire response seals a prompt synchronously, before runTurn's
         // finally clears #turn. Route either side of that microtask identically.
         hooks.onUpdate(params, outsidePrompt(params));
@@ -125,6 +129,7 @@ export function createAgyTurnSession({ cwd, makeClient, timeLimits, mcpServers, 
         const turn = current;
         if (!live() || !dispatched || !session.usable || own(params, 'sessionId') !== session.id) return CANCELLED_PERMISSION;
         if (turn?.kind === 'turn' && turn.writing && !turn.terminalArrived) {
+          turn.noteActivity?.();
           return !turn.signal.aborted && onPermission ? onPermission(params, turn.signal) : CANCELLED_PERMISSION;
         }
         return onBackgroundPermission?.(params) ?? CANCELLED_PERMISSION;
@@ -227,11 +232,11 @@ export function createAgyTurnSession({ cwd, makeClient, timeLimits, mcpServers, 
     },
 
     // beforeDispatch may deny the prompt. onDispatch only marks the write attempt.
-    async runTurn(input, { contextText, signal, onDelta, onThought, onTool, onToolActivity, beforeDispatch, onDispatch, onTerminal, onIdleControl } = {}) {
+    async runTurn(input, { contextText, signal, onDelta, onThought, onTool, onToolActivity, noteActivity, beforeDispatch, onDispatch, onTerminal, onIdleControl } = {}) {
       if (!live() || !session.usable || current || !prepared || prepared !== options) throw fail('turn-unavailable');
       if (!(typeof input === 'string' ? input.trim() !== '' : Array.isArray(input) && input.length > 0)
         || (contextText !== undefined && typeof contextText !== 'string')
-        || typeof onDelta !== 'function' || [onThought, onTool, onToolActivity, beforeDispatch, onDispatch, onTerminal, onIdleControl]
+        || typeof onDelta !== 'function' || [onThought, onTool, onToolActivity, noteActivity, beforeDispatch, onDispatch, onTerminal, onIdleControl]
           .some(fn => fn !== undefined && typeof fn !== 'function')) {
         throw fail('turn-unavailable');
       }
@@ -245,6 +250,7 @@ export function createAgyTurnSession({ cwd, makeClient, timeLimits, mcpServers, 
       turn.onDispatch = onDispatch;
       turn.onTerminal = onTerminal;
       turn.onIdleControl = onIdleControl;
+      turn.noteActivity = noteActivity;
       turn.signal = signal;
       try {
         const result = await session.runTurn(input, { signal, onDelta, onThought, onTool, onToolActivity,

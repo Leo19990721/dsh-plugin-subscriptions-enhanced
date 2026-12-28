@@ -1,14 +1,14 @@
 import { execFile } from 'node:child_process';
 import { createHmac, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual, promisify } from 'node:util';
-import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, open as openFile, readdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { delimiter, join, resolve, win32 } from 'node:path';
 import { AgyAcpClient, AgyAcpError, AgyAcpErrorCode as ACP } from './agy-acp-client.js';
 import { agyPathKey, agyWindowsEnv, discoverAgyExecutable, isLocalAgyPath, sameAgyPath, verifiedAgyExecutable } from './agy-launch.js';
 import { LOCAL_FRAME_BYTES } from './agy-local-context.js';
 import { agyProxyEnv, agyProxySnapshot, agyRecoveryFingerprint } from './agy-local-proxy.js';
 import { agentsHomePath, agentsSkillsPath, agyBrainMediaAccess, agySkillMirrorAccess, AGY_RULE_CHUNK_BYTES, computeAgyWorkspaceContentFingerprint, dshHomePath, ensureAgyDirectory, inventoryAgyWorkspace, loadAgyMcpNamespaceKey,
-  ordinaryAgyDirectory, readAgyRulesWithContent, retireAgyLegacyBrowserCaches, syncAgyRules, syncAgySkills, withinAgyWritableRoots } from './agy-local-storage.js';
+  ordinaryAgyDirectory, ordinaryAgyFile, readAgyRulesWithContent, retireAgyLegacyBrowserCaches, syncAgyRules, syncAgySkills, withinAgyWritableRoots } from './agy-local-storage.js';
 import { openAgyFileHook } from './agy-local-file-hook.js';
 import { agySubagentHookConfig } from './agy-local-subagent-hook.js';
 import { agyStateKey, createAgyStorageLifecycle } from './agy-local-lifecycle.js';
@@ -271,6 +271,41 @@ async function actualDirectory(cwd) {
     }
   } catch { /* report a stable error instead of a host path */ }
   throw fault('workspace-unavailable');
+}
+
+// ACP can encode an executor failure as normal assistant text + end_turn.
+// Corroborate it against this child and this prompt, never a previous log or
+// a quoted error in the model's answer. No log contents leave this function.
+async function agyTransportProbe(dir, pid) {
+  if (!Number.isSafeInteger(pid) || pid <= 0 || !await ordinaryAgyDirectory(dir)) return;
+  const names = (await readdir(dir)).filter(name => /^acp-server-\d{8}_\d{6}-\d+\.log$/u.test(name)
+    && name.endsWith(`-${pid}.log`)).sort();
+  if (!names.length) return;
+  const path = join(dir, names.at(-1));
+  if (!await ordinaryAgyFile(path)) return;
+  const initial = await stat(path, { bigint: true });
+  return async () => {
+    if (!await ordinaryAgyFile(path)) return false;
+    const file = await openFile(path, 'r');
+    try {
+      const current = await file.stat({ bigint: true });
+      if (current.ino !== initial.ino || current.dev !== initial.dev || current.size <= initial.size) return false;
+      const bytes = Number(current.size - initial.size);
+      const length = Math.min(65536, bytes);
+      const data = Buffer.alloc(length);
+      const { bytesRead } = await file.read(data, 0, length, Number(current.size) - length);
+      const tail = data.toString('utf8', 0, bytesRead);
+      const marker = '] ACP Request received: session/prompt';
+      const start = tail.lastIndexOf(marker);
+      if (start === -1) {
+        if (bytes <= length) return false;
+        const head = Buffer.alloc(4096);
+        const read = await file.read(head, 0, head.length, Number(initial.size));
+        if (!head.toString('utf8', 0, read.bytesRead).includes(marker)) return false;
+      }
+      return /^E\d{4} [\d:.]+\s+\d+ errorreport\.go:\d+\] agent executor error: generating and executing: transport error \(NotFound, HTTP 404\):/mu.test(tail.slice(Math.max(0, start)));
+    } finally { await file.close(); }
+  };
 }
 
 /** Each DSH conversation owns a stable CLI home, separate from the standalone agy settings. */
@@ -562,10 +597,11 @@ export function createLocalAgy({ executable, proxy, dataDir, agentsFile } = {}, 
       signal.throwIfAborted();
       if (disposed) throw fault('closed');
       reaper = processReaper(releaseProcessStorage(lease, releaseCatalog, ownsAuxiliaryRoot ? root : undefined, auxLease), logger);
+      let childPid;
       const session = createAgyTurnSession({ cwd, mcpServers, onPermission, onBackgroundUpdate, onBackgroundPermission, onDisconnect, captureHistory: false,
         timeLimits, ignoreUnchangedConfigNotices: true, ...(catalog ? { configTimeoutMs: 2_000 } : {}), makeClient(hooks) {
         transport = makeTransport({ ...hooks, executable: binary, cwd, env, timeoutMs,
-          onSpawn: pid => { if (pid) activeLease?.child(pid); }, onExit: reaper.onExit,
+          onSpawn: pid => { childPid = pid; if (pid) activeLease?.child(pid); }, onExit: reaper.onExit,
           permissionMode: !ephemeral && (mode === 'full' || mode === 'review') ? mode : 'sandbox', allowMcpServers: mcpServers.length > 0,
           maxFrameBytes: LOCAL_FRAME_BYTES,
         });
@@ -617,7 +653,21 @@ export function createLocalAgy({ executable, proxy, dataDir, agentsFile } = {}, 
           skillMirrorAccess: (value, from, read) => agySkillMirrorAccess(settingsDir, value, from, read),
           brainMediaAccess: (value, from, read) => agyBrainMediaAccess(settingsDir, value, from, read),
         }),
-        prepare: session.prepare, runTurn: session.runTurn, cancelBackground: session.cancelBackground,
+        prepare: session.prepare, cancelBackground: session.cancelBackground,
+        async runTurn(input, options) {
+          const confirm = await agyTransportProbe(join(settingsDir, 'log'), childPid).catch(() => undefined);
+          let tail = '', length = 0;
+          const result = await session.runTurn(input, { ...options, onDelta(value) {
+            length += value.length;
+            tail = (tail + value).slice(-256);
+            options.onDelta(value);
+          } });
+          const alert = /(?:^|\n)⚠\uFE0F? NOT_FOUND \(code 404\): Requested entity was not found\.\s*$/u.exec(tail);
+          if (result.stopReason === 'end_turn' && alert && confirm && await confirm().catch(() => false)) {
+            return { ...result, transportStatus: 404, alertOnly: length === tail.length && !tail.slice(0, alert.index).trim() };
+          }
+          return result;
+        },
         terminate: cancelOpen, close };
     } catch (error) {
       if (close) await close();
