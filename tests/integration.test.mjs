@@ -17,6 +17,62 @@ const exports = '\nexport { listen, classifyPoolFailure, LlmError, PoolHealthReg
 const built = await import(`data:text/javascript;base64,${Buffer.from(probe + exports).toString('base64')}`);
 const { classifyPoolFailure, LlmError, PoolHealthRegistry } = built;
 
+test('Grok and both Copilot protocols send above 20 MiB and only retire prior images on 413', async t => {
+  // Intercept before the proxy can select its own undici dispatcher.
+  const transport = 'async function proxiedFetch(input, init = {}) {';
+  assert.equal(probe.split(transport).length, 2);
+  const isolated = probe.replace(transport, `${transport} return globalThis.fetch(input, init);`)
+    + '\nexport { GrokAdapter, CopilotAdapter };';
+  const { GrokAdapter, CopilotAdapter } = await import(`data:text/javascript;base64,${Buffer.from(isolated).toString('base64')}`);
+  let status = 200, calls = 0, wireBytes, vision, target;
+  t.mock.method(globalThis, 'fetch', async (_url, init) => {
+    calls++;
+    wireBytes = init.body.length;
+    vision = init.headers['copilot-vision-request'];
+    return new Response('fixture', { status });
+  });
+  const image = (id, bytes = 12) => ({ type: 'image', attachment: {
+    attachmentId: id, width: 1024, height: 1024, bytes, mediaType: 'image/png',
+  } });
+  const user = (...content) => ({ role: 'user', source: { kind: 'user' }, content });
+  const reply = { role: 'assistant', content: [{ type: 'text', text: 'ok' }] };
+  const old = user(image('old'));
+  const batch = user(...Array.from({ length: 8 }, (_, i) => image(String(i), 2 * 1024 * 1024)));
+  const current = user(image('new'));
+  const caption = user({ type: 'text', text: 'explain' });
+  const adapter = { options: {
+    resolveAttachments: () => ({
+      readImage: async ref => ({ data: Buffer.alloc(ref.bytes, 1), ref }),
+      readImageRequest: async (ref, size) => {
+        target = size;
+        return { data: Buffer.alloc(8), attachment: ref, mediaType: 'image/jpeg' };
+      },
+    }),
+    fetchFn: async () => Response.json(['1.110.0']),
+  } };
+  for (const [Adapter, wire] of [[GrokAdapter], [CopilotAdapter, 'responses'], [CopilotAdapter, 'chat']]) {
+    const request = messages => Adapter.prototype.request.call(adapter, { model: 'fixture', messages }, { accessToken: 'fixture' }, undefined, wire);
+    status = 200;
+    const before = calls;
+    assert.equal((await request([old, reply, batch])).status, 200);
+    assert.ok(wireBytes > 20 * 1024 * 1024);
+    if (wire) assert.equal(vision, 'true');
+    target = undefined;
+    const large = image('wide');
+    large.attachment.width = 4096;
+    assert.equal((await request([user(large)])).status, 200);
+    assert.deepEqual(target, { width: 2000, height: 500, maxPixels: 1_000_000,
+      maxBytes: 3_750_000, maxImageBytes: 3_750_000, imageTargetBytes: 3_750_000 });
+    status = 413;
+    await assert.rejects(request([old, reply, current, caption]), err =>
+      err.failure?.code === 'IMAGE_OFFLOAD_REQUIRED' && err.failure.offloadImages === 1);
+    assert.equal((await request([current, caption])).status, 413);
+    status = 429;
+    assert.equal((await request([old, reply, current])).status, 429);
+    assert.equal(calls - before, 5);
+  }
+});
+
 test('MCP, file hook and OAuth never publish blocked ephemeral HTTP ports', async t => {
   const { Server } = await import('node:http');
   const { openAgyMcp } = await import('../lib/agy-local-mcp.js');

@@ -1,9 +1,5 @@
-// Share per-image projection across Codex, Grok, and Copilot:
-// downscale oversized images via CLAUDE_IMAGE_LIMIT, carry both legacy
-// (`maxPixels`/`maxBytes`) and DSH 0.3.0 (`maxImageBytes`/`imageTargetBytes`)
-// request target fields. Only Grok and Copilot inherit Claude's aggregate
-// budget here. Scan tool-result blocks recursively when
-// computing Copilot's copilot-vision-request header.
+// Codex uses the host's stored image. Keep the existing per-image projection
+// for other adapters, but leave Claude's aggregate preflight to Claude alone.
 export function patchOutboundImages(host, replace) {
   host = replace(
     host,
@@ -72,31 +68,46 @@ export function patchOutboundImages(host, replace) {
 \t\t\tif (signal?.aborted) throw error;
 \t\t}`,
   );
-  host = replace(
-    host,
-    '\t\tconst messages = await resolveImages(projectCodexMessages(options.messages), this.options.resolveAttachments?.(), signal);',
-    '\t\tconst messages = await resolveImages(projectCodexMessages(options.messages), this.options.resolveAttachments?.(), signal, CLAUDE_IMAGE_LIMIT);',
-  );
+  const seam = '/**\n* The request projection for one oversized image, or undefined when it fits.';
+  host = replace(host, seam, `// The host persists the oldest N image occurrences. Only a real HTTP 413 on
+// a normal request can retire history, never the current batch or a summary.
+async function handleImageResponse(response, provider, options, messages, signal) {
+\tif (response.status !== 413 || options.purpose !== void 0 || !hostSupportsImageOffload()) return response;
+\tlet start = -1;
+\tfor (let i = options.messages.length - 1; i >= 0; i--) {
+\t\tconst m = options.messages[i];
+\t\tif (start !== -1 && (m.role === "assistant" || m.role === "tool" || m.source?.kind === "tool")) break;
+\t\tif (m.role === "user" && (!m.source || m.source.kind === "user")) start = i;
+\t}
+\tconst offloadImages = start > 0 ? requiredImageOffloadCount(messages.slice(0, start), 0) : 0;
+\tif (!offloadImages) return response;
+\tawait response.body?.cancel().catch(() => {});
+\tsignal?.throwIfAborted();
+\tthrow new LlmError(provider + " API rejected request size (HTTP 413); offload prior images", IMAGE_OFFLOAD_REQUIRED, { offloadImages });
+}
+${seam}`);
   host = replace(
     host,
     '\t\tconst body = grokRequestBody(options, toResponsesInput(await resolveImages(options.messages, this.options.resolveAttachments?.(), signal), options.system));',
     `\t\tconst messages = await resolveImages(options.messages, this.options.resolveAttachments?.(), signal, CLAUDE_IMAGE_LIMIT);
-\t\tif (hostSupportsImageOffload()) {
-\t\t\tconst offloadImages = requiredImageOffloadCount(messages, CLAUDE_REQUEST_IMAGE_BUDGET);
-\t\t\tif (offloadImages > 0) throw new LlmError(\`grok request images exceed the \${CLAUDE_REQUEST_IMAGE_BUDGET}-byte base64 budget; \${offloadImages} more oldest image(s) must be offloaded\`, IMAGE_OFFLOAD_REQUIRED, { offloadImages });
-\t\t}
 \t\tconst body = grokRequestBody(options, toResponsesInput(messages, options.system));`,
   );
   host = replace(
     host,
     '\t\tconst messages = await resolveImages(options.messages, this.options.resolveAttachments?.(), signal);\n\t\tconst hasVision = messages.some((message) => message.content.some((block) => block.type === "image"));',
     `\t\tconst messages = await resolveImages(options.messages, this.options.resolveAttachments?.(), signal, CLAUDE_IMAGE_LIMIT);
-\t\tif (hostSupportsImageOffload()) {
-\t\t\tconst offloadImages = requiredImageOffloadCount(messages, CLAUDE_REQUEST_IMAGE_BUDGET);
-\t\t\tif (offloadImages > 0) throw new LlmError(\`copilot request images exceed the \${CLAUDE_REQUEST_IMAGE_BUDGET}-byte base64 budget; \${offloadImages} more oldest image(s) must be offloaded\`, IMAGE_OFFLOAD_REQUIRED, { offloadImages });
-\t\t}
 \t\tconst hasImageBlock = (block, depth = 0) => block !== null && typeof block === "object" && ((block.type === "image" && "dataBase64" in block) || (block.type === "tool-result" && depth < 8 && Array.isArray(block.content) && block.content.some((part) => hasImageBlock(part, depth + 1))));
 \t\tconst hasVision = messages.some((message) => Array.isArray(message.content) && message.content.some((block) => hasImageBlock(block, 0)));`,
   );
+  for (const [provider, endpoint] of [['grok', 'GROK_API_URL'], ['copilot', 'wire === "responses" ? COPILOT_RESPONSES_URL : COPILOT_API_URL']]) {
+    const call = `return proxiedFetch(${endpoint}, {`;
+    const end = '\n\t\t});';
+    const start = host.indexOf(call);
+    const stop = host.indexOf(end, start);
+    if (start < 0 || stop < 0) throw new Error(`Missing ${provider} image request`);
+    const send = host.slice(start, stop + end.length);
+    host = replace(host, send, send.replace('return proxiedFetch', 'const response = await proxiedFetch')
+      + `\n\t\treturn handleImageResponse(response, "${provider}", options, messages, signal);`);
+  }
   return host;
 }

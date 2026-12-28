@@ -185,26 +185,7 @@ export function patchCodexCache(host, replaceOnce) {
 \t\t\t\tresponse = await send(codexProjectedBody(options, messages, speedTier, true));
 \t\t\t}
 \t\t}
-\t\t// Codex accepts payloads above Claude's local image budget. Only react
-\t\t// to a real 413. Let the host retire images preceding the current user
-\t\t// turn once; never strip the input being answered or loop on text size.
-\t\tif (response.status === 413 && hostSupportsImageOffload()) {
-\t\t\t// Consecutive user submissions (including a picture followed by a
-\t\t\t// caption) may be claimed together, with injected context between them.
-\t\t\tlet start = -1;
-\t\t\tfor (let i = options.messages.length - 1; i >= 0; i--) {
-\t\t\t\tconst m = options.messages[i];
-\t\t\t\tif (start !== -1 && (m.role === "assistant" || m.role === "tool" || m.source?.kind === "tool")) break;
-\t\t\t\tif (m.role === "user" && (!m.source || m.source.kind === "user")) start = i;
-\t\t\t}
-\t\t\tconst offloadImages = start > 0 ? requiredImageOffloadCount(messages.slice(0, start), 0) : 0;
-\t\t\tif (offloadImages > 0) {
-\t\t\t\tawait response.body?.cancel().catch(() => {});
-\t\t\t\tsignal?.throwIfAborted();
-\t\t\t\tthrow new LlmError("codex API rejected request size (HTTP 413); offload prior images", IMAGE_OFFLOAD_REQUIRED, { offloadImages });
-\t\t\t}
-\t\t}
-\t\treturn response;`
+\t\treturn handleImageResponse(response, "codex", options, messages, signal);`
   );
 
   // 3. Advertise in-history system updates on Codex models and unanimous pools.

@@ -287,7 +287,7 @@ test('Codex reuses a finished HTTP stream across sessions and preserves the full
   assert.equal(requests.length, 6, 'no replay after a terminal response');
 });
 
-test('Codex sends more than 20 MiB, scales single images, and offloads history only on HTTP 413', async (t) => {
+test('Codex sends host image bytes above old size limits and offloads history only on HTTP 413', async (t) => {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'subscriptions-img-fixture-')));
   const previousHome = process.env.DSH_HOME;
   process.env.DSH_HOME = home;
@@ -341,43 +341,34 @@ test('Codex sends more than 20 MiB, scales single images, and offloads history o
     const subscriptions = await import('../lib/index.js');
     plugin = ctx.plugin(subscriptions, {
       providers: [provider], models: { codex: [{ id: model, inputModalities: ['text', 'image'] }] },
-      codexClientVersion: '0.153.4', pool: { enabled: false },
+      codexClientVersion: '0.153.4', pool: { enabled: false }, remoteQuotaPort: 0,
     });
     while (plugin.inertia) await plugin.inertia;
 
-    // 1) Oversized edge triggers readImageRequest with maxEdge=2000 and both legacy & DSH 0.3.0 byte limit fields
+    // Edge and byte limits from another provider must not alter a stored image.
     const refLarge = { attachmentId: 'large-1', mediaType: 'image/png', width: 4000, height: 2000, bytes: 1_000_000 };
     for await (const _chunk of ctx.llm.stream({
       provider, model, system: 'sys',
       messages: [{ role: 'user', content: [{ type: 'image', attachment: refLarge }] }],
     })) {}
-    assert.equal(resizeTargets.length, 1);
-    assert.equal(resizeTargets[0].target.width, 2000);
-    assert.equal(resizeTargets[0].target.height, 1000);
-    assert.equal(resizeTargets[0].target.maxPixels, 2_000_000);
-    assert.equal(resizeTargets[0].target.maxBytes, 3_750_000);
-    assert.equal(resizeTargets[0].target.maxImageBytes, 3_750_000);
-    assert.equal(resizeTargets[0].target.imageTargetBytes, 3_750_000);
+    assert.equal(resizeTargets.length, 0);
+    assert.equal(imageBytes, 4 * Math.ceil(refLarge.bytes / 3));
     assert.equal(fetchCalls, 1);
 
-    // 1b) Within-edge image exceeding byte limit also triggers readImageRequest without enlarging
     const refHeavy = { attachmentId: 'heavy-1', mediaType: 'image/png', width: 1920, height: 1080, bytes: 4_500_000 };
     for await (const _chunk of ctx.llm.stream({
       provider, model, system: 'sys',
       messages: [{ role: 'user', content: [{ type: 'image', attachment: refHeavy }] }],
     })) {}
-    assert.equal(resizeTargets.length, 2);
-    assert.deepEqual(resizeTargets[1].target, {
-      width: 1920, height: 1080, maxPixels: 1920 * 1080,
-      maxBytes: 3_750_000, maxImageBytes: 3_750_000, imageTargetBytes: 3_750_000,
-    });
+    assert.equal(resizeTargets.length, 0);
+    assert.equal(imageBytes, 4 * Math.ceil(refHeavy.bytes / 3));
     assert.equal(fetchCalls, 2);
 
     const image = (id, bytes = 8) => ({ type: 'image', attachment: { attachmentId: id, mediaType: 'image/png', width: 1024, height: 1024, bytes } });
     const user = (...content) => ({ role: 'user', source: { kind: 'user' }, content });
-    const run = async messages => {
+    const run = async (messages, purpose) => {
       let finish;
-      for await (const chunk of ctx.llm.stream({ provider, model, system: 'sys', messages })) finish = chunk;
+      for await (const chunk of ctx.llm.stream({ provider, model, system: 'sys', messages, purpose })) finish = chunk;
       assert.equal(finish.type, 'finish');
       return finish.reason;
     };
@@ -400,9 +391,10 @@ test('Codex sends more than 20 MiB, scales single images, and offloads history o
     const reply = { role: 'assistant', source: { kind: 'model', provider, model }, content: [{ type: 'text', text: 'ok' }] };
     assert.equal((await run([caption, reply, ...current])).failure.code, 'HTTP_413');
     assert.equal((await run([caption])).failure.code, 'HTTP_413');
+    assert.equal((await run([...history, ...current], 'compaction')).failure.code, 'HTTP_413');
     status = 400;
     assert.equal((await run([...history, ...current])).failure.code, 'HTTP_400');
-    assert.equal(fetchCalls, 10);
+    assert.equal(fetchCalls, 11);
   } finally {
     await plugin?.dispose();
     await base?.dispose();
@@ -412,7 +404,7 @@ test('Codex sends more than 20 MiB, scales single images, and offloads history o
   }
 });
 
-test('outbound image resolution downscales 2560x1600 PNG through the real installed DSH LocalAttachmentStore', async t => {
+test('Codex preserves a 2560x1600 PNG from the installed DSH LocalAttachmentStore byte for byte', async t => {
   const { default: LocalAttachmentStore } = await import('@deepseek-ai/dsh-attachment-local');
   const home = await mkdtemp(join(tmpdir(), 'dsh-subs-real-img-'));
   const previousHome = process.env.DSH_HOME;
@@ -455,7 +447,7 @@ test('outbound image resolution downscales 2560x1600 PNG through the real instal
     const subscriptions = await import('../lib/index.js');
     plugin = ctx.plugin(subscriptions, {
       providers: [provider], models: { codex: [{ id: model, inputModalities: ['text', 'image'] }] },
-      codexClientVersion: '0.153.4', pool: { enabled: false },
+      codexClientVersion: '0.153.4', pool: { enabled: false }, remoteQuotaPort: 0,
     });
     while (plugin.inertia) await plugin.inertia;
 
@@ -494,26 +486,9 @@ test('outbound image resolution downscales 2560x1600 PNG through the real instal
     })) chunks.push(chunk);
     const finish = chunks.at(-1);
     assert.equal(finish?.reason?.kind, 'stop', `expected clean stream stop, got ${JSON.stringify(finish)}`);
-    assert.match(sentImageUrl, /^data:image\/(?:jpeg|webp);base64,/u, `expected downscaled JPEG/WebP from LocalAttachmentStore, got prefix: ${sentImageUrl.slice(0, 40)}`);
+    assert.match(sentImageUrl, /^data:image\/png;base64,/u);
     const decoded = Buffer.from(sentImageUrl.slice(sentImageUrl.indexOf(',') + 1), 'base64');
-    let outDims;
-    if (decoded[0] === 0xff && decoded[1] === 0xd8) {
-      for (let i = 2; i + 9 < decoded.length;) {
-        if (decoded[i] !== 0xff) { i++; continue; }
-        const m = decoded[i + 1];
-        if (m === 0xc0 || m === 0xc2) { outDims = { width: decoded.readUInt16BE(i + 7), height: decoded.readUInt16BE(i + 5) }; break; }
-        if (m === 0xd9 || m === 0xda) break;
-        const len = decoded.readUInt16BE(i + 2);
-        if (len < 2) break;
-        i += 2 + len;
-      }
-    } else if (decoded.subarray(8, 12).toString('ascii') === 'WEBP') {
-      const f = decoded.subarray(12, 16).toString('ascii');
-      if (f === 'VP8X') outDims = { width: 1 + (decoded[24] | (decoded[25] << 8) | (decoded[26] << 16)), height: 1 + (decoded[27] | (decoded[28] << 8) | (decoded[29] << 16)) };
-      else if (f === 'VP8 ') outDims = { width: decoded.readUInt16LE(26) & 0x3fff, height: decoded.readUInt16LE(28) & 0x3fff };
-      else if (f === 'VP8L') { const bits = decoded.readUInt32LE(21); outDims = { width: (bits & 0x3fff) + 1, height: ((bits >>> 14) & 0x3fff) + 1 }; }
-    }
-    assert.deepEqual(outDims, { width: 2000, height: 1250 });
+    assert.ok(decoded.equals(png));
   } finally {
     await plugin?.dispose();
     await base?.dispose();
