@@ -4,7 +4,6 @@ import { createHash, randomBytes } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import * as plugin from '../lib/agy-local-plugin.js';
-import * as writing from '../lib/writing-host.js';
 import { createTurnHost, ORDINARY_SELECTION } from './fixtures/agy-turn-host.mjs';
 
 // Explicit opt-in. Synthetic data only; use the credential already managed by official agy.
@@ -56,9 +55,6 @@ test('the built bundle streams local file tools and restores the official conver
 }, async t => {
   const file = marker(), recall = marker(), global = marker(), attached = marker(), edited = marker(), history = marker(), mcp = marker();
   const h = await createTurnHost(t, { ...options, localMcpMarker: mcp });
-  const fiber = h.ctx.plugin(writing, { localGoogle: true });
-  await fiber.await();
-  assert.equal(fiber.state, 2);
   const working = join(h.cwd, '实际目录');
   await mkdir(working);
   h.apis.workingDirectory = working;
@@ -96,7 +92,6 @@ test('the built bundle streams local file tools and restores the official conver
   const saved = JSON.parse(await readFile(bindingFile, 'utf8'));
   assert.ok(saved.officialId);
   assert.equal(saved.throughTurn, 3);
-  await fiber.dispose();
   await h.dispose();
 
   const reopened = await createTurnHost(t, { ...options, root: h.root, localMcpMarker: mcp });

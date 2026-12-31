@@ -352,7 +352,11 @@ test('Parking safety installed: unsolicited parked background permission/update,
   ok(await h.prompt(rootId, 'Resume child 3'));
   await h.settled(rootId);
   assert.equal(h.opened.size, 1);
-  await h.ctx.parallel('workspace/session-stop', { sessionId: rootId });
+  const stop = id => h.ctx.parallel('workspace/session-stop', h.ctx.workspaceRegistry.deleteSession
+    ? { sessionIds: ['unrelated', id] } : { sessionId: id });
+  await stop('another-session');
+  assert.equal(h.opened.size, 1, 'unrelated stops leave the parked child usable');
+  await stop(rootId);
   await new Promise(resolve => setTimeout(resolve, 100));
   assert.equal(h.opened.size, 0, 'parent stop evicted parked subagent');
   assert.ok(h.diagLines.some(row => row.event === 'close' && row.closeReason === 'ancestor-stop'));
@@ -733,7 +737,7 @@ test('V8 closure isolation installed: parked subagent does not retain disposed f
     emit: (n, ...a) => root.emit(n, ...a),
     effect: fn => fn?.() ?? (() => {}),
   };
-  const savedHooks = [];
+  const savedHooks = [], closedChats = [];
   const bindings = new Map();
   const runtime = {
     async open(_sig, opts = {}) {
@@ -756,7 +760,7 @@ test('V8 closure isolation installed: parked subagent does not retain disposed f
           onTerminal?.();
           return { status: 'completed', stopReason: 'end_turn', usage: { inputTokens: 10, cachedReadTokens: 0, outputTokens: 2 } };
         },
-        async close() {},
+        async close() { if (opts.id) closedChats.push(opts.id); },
       };
     },
     readBinding: id => bindings.get(id),
@@ -806,6 +810,10 @@ test('V8 closure isolation installed: parked subagent does not retain disposed f
   }
   assert.equal(weakAgent.deref(), undefined, 'disposed first-turn Agent must be GCed while ACP session stays parked');
   assert.equal(weakSession.deref(), undefined, 'disposed first-turn Session must be GCed while ACP session stays parked');
+  assert.deepEqual(closedChats, []);
+  root.emit('workspace/session-stop', { sessionId: 'root-gc' });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(closedChats, ['child-gc'], 'legacy single-session stop still evicts the parked child');
 
   // Also prove real installAgyLineage + missing subagent/end never retains disposed child Agent!
   const { installAgyLineage } = await import('../lib/agy-local-lineage.js');

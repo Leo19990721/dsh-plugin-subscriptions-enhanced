@@ -77,10 +77,7 @@ async function attachCarrier(f, HostConnectionService) {
     scope.provide('webServer', { host: '127.0.0.1', protocol: 'http:', register: () => () => {} });
     scope.provide('agents', { get: () => undefined });
     scope.provide('tools', {});
-    scope.provide('agentPresets', { async register(definition) {
-      assert.equal(definition.id, 'writing');
-      return () => {};
-    } });
+    scope.provide('agentPresets', { register() { assert.fail('subscription bundles must not register presets'); } });
     new HostConnectionService(scope, [], {
       isAuthenticated: req => users.get(req) === 'browser',
       authenticateApi: req => users.get(req) === 'other-owner' ? otherOwner : undefined,

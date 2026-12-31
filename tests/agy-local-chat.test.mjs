@@ -16,7 +16,6 @@ import { agySkillMirrorAccess, inventoryAgyWorkspace, syncAgySkills } from '../s
 import { openAgyMcp } from '../src/agy-local-mcp.js';
 import { Config } from '../lib/index.js';
 import { apply as applyGoogle } from '../lib/agy-local-plugin.js';
-import * as writing from '../lib/writing-host.js';
 import * as codexTaste from '../lib/codex-taste-host.js';
 import { createTurnHost, ORDINARY_SELECTION } from './fixtures/agy-turn-host.mjs';
 
@@ -61,10 +60,6 @@ async function fixture(t, options) {
       else google = mountLocalGoogle(scope, {}, runtime);
     },
   });
-  const fiber = h.ctx.plugin(writing, { localGoogle: true });
-  await fiber.await();
-  assert.equal(fiber.state, 2);
-  t.after(() => fiber.dispose());
   return Object.assign(h, { google });
 }
 
@@ -1317,17 +1312,6 @@ test('installed Antigravity catalog, standard Claude selection and thought-level
   }
   assert.deepEqual(h.acpCalls.filter(row => row.method === 'session/set_config_option').map(row => row.params.value), [opus.model, sonnet.model]);
   assert.equal(calls(h).length, 0, 'catalog capability probes do not send a prompt');
-  const writingId = await h.create({ agentPreset: 'writing' });
-  assert.equal(h.agent(writingId).model.current().model, selection.model);
-  const prior = h.agent(writingId).model.current();
-  const defaults = [...h.selects];
-  const rejected = await h.select(writingId, opus);
-  assert.equal(rejected.ok, false);
-  assert.equal(rejected.error.code, 'session/model-unavailable');
-  if (h.ctx.get('modelController')) assert.equal(rejected.error.message, 'one or more listeners of event "internal/dispatch" failed');
-  else assert.match(rejected.error.message, /写作模式只能选择 Gemini/u);
-  assert.deepEqual(h.agent(writingId).model.current(), prior);
-  assert.deepEqual(h.selects, defaults);
 
   const chosen = { ...opus, reasoningEffort: 'medium' };
   assert.deepEqual(ok(await h.select(id, chosen)), { selected: chosen });
@@ -1371,20 +1355,23 @@ test('installed Claude auxiliary stream selects the model before reading its tho
     .map(row => [row.params.configId, row.params.value]), [['model', sonnet.model], ['thought_level', 'medium']]);
 });
 
-test('writing mode passes a Chinese writing persona only to its local Gemini session', async t => {
+test('standard mode keeps its preset when switching to Gemini and back after a turn', async t => {
   const opened = [];
   const h = await fixture(t, { opened });
-  const writingId = await h.create({ agentPreset: 'writing' });
-  assert.equal(h.agent(writingId).model.current()?.provider, 'antigravity');
-  ok(await h.prompt(writingId, '起草一段文字'));
-  await h.idle(writingId);
-  assert.deepEqual(end(h, writingId), { kind: 'completed' });
-  const ordinaryId = await h.create();
-  ok(await h.select(ordinaryId, selection));
-  ok(await h.prompt(ordinaryId, '用普通模式继续'));
-  await h.idle(ordinaryId);
-  assert.deepEqual(end(h, ordinaryId), { kind: 'completed' });
-  assert.deepEqual(opened.filter(row => row.mode).map(row => row.persona), ['你是一名中文写作助手，帮助用户起草、修改和整理文字材料。', undefined]);
+  const unregister = await h.ctx.agentPresets.register({ id: 'standard', plugins: [] });
+  t.after(unregister);
+  const id = await h.create({ agentPreset: 'standard' });
+  assert.equal(h.events(id).some(row => row.type === 'model/selection'), false);
+  for (const choice of [selection, ORDINARY_SELECTION]) {
+    ok(await h.select(id, choice));
+    ok(await h.prompt(id, '用普通模式继续'));
+    await h.idle(id);
+    assert.deepEqual(end(h, id), { kind: 'completed' });
+    assert.equal(h.ctx.agentPresets.composedPreset(h.agent(id).ctx), 'standard');
+    assert.equal(h.events(id).findLast(row => row.type === 'assistant/message').data.message.source.model, choice.model);
+  }
+  assert.equal(h.events(id).some(row => row.type === 'agent-preset/selected'), false);
+  assert.deepEqual(opened.filter(row => row.mode).map(row => row.persona), [undefined]);
 });
 
 test('a fresh AGY session gets the complete current request before bounded history from 145 Chinese turns', { timeout: 25_000 }, async t => {

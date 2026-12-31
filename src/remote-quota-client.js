@@ -145,7 +145,7 @@ export function remoteQuotaOwner(state, sessionId) {
 
 export function installRemoteQuotaClient(ctx, connection) {
   const cache = createRemoteQuotaCache();
-  let state = {}, stopped = false, stockRequest;
+  let state = {}, stopped = false, stockRequest, hadRemoteService = false;
   const listeners = new Set();
   const publish = next => {
     if (stopped) return;
@@ -167,7 +167,13 @@ export function installRemoteQuotaClient(ctx, connection) {
         publish({ stockOwner: { isRemote: true, hostId: status.target?.deviceId ?? status.connectedTargetDeviceId ?? '', hostName: status.target?.name } });
       } else if (status?.mode === 'local') publish({ stockOwner: localQuotaOwner });
     } catch (error) {
-      if (!controller.signal.aborted && /\bHTTP 404\b/u.test(error?.message ?? '')) publish({ stockOwner: localQuotaOwner });
+      if (controller.signal.aborted || state.service) return;
+      // Without Remote, frontend-static answers an unmatched POST with 405.
+      // RPC omits Allow. Only accept its exact local route error; a 405 during
+      // a Remote reset or service unload is not evidence of a switch to local.
+      const localStaticFallback = connection.isLoopback === true && !hadRemoteService && !state.stockOwner?.isRemote
+        && error?.message === 'transport failure for /ds-harness-remote/status: HTTP 405';
+      if (localStaticFallback || /\bHTTP 404\b/u.test(error?.message ?? '')) publish({ stockOwner: localQuotaOwner });
     } finally {
       if (stockRequest === controller) stockRequest = undefined;
     }
@@ -177,6 +183,7 @@ export function installRemoteQuotaClient(ctx, connection) {
     const service = scope.get('remoteSubscriptionQuota');
     scope.effect(() => {
       stockRequest?.abort();
+      hadRemoteService = true;
       publish({ service });
       const off = service.subscribe(() => publish({}));
       return () => {

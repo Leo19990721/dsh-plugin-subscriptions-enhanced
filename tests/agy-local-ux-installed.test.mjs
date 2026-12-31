@@ -135,7 +135,8 @@ test('installed Desktop persists and follows one lifecycle card, pages it after 
   // while Session Query/SQLite and SessionController provide the public page.
   const cold = await createTurnHost(t, { root: h.root, releasedReader: true });
   assert.equal(cold.agent(id), undefined, 'run a cold public history read, not a live in-memory snapshot');
-  const wire = (await cold.invoke('session', 'page', { request: { address: address(id), maxMessages: 20 } })).records;
+  const method = typeof cold.ctx.sessionController.events === 'function' ? 'events' : 'page';
+  const wire = (await cold.invoke('session', method, { request: { address: address(id), maxMessages: 20 } })).records;
   const replay = wire.filter(e => e.event.type === AGY_TOOL_RECORD).map(e => e.event);
   assert.deepEqual(replay.map(e => e.data.status), ['in_progress', 'completed']);
   assert.equal(replay[0].data.id, replay[1].data.id);

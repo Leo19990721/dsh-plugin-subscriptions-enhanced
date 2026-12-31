@@ -341,7 +341,7 @@ integration('a live Gemini fixture enters the ordinary catalog, pin and archive 
   assert.deepEqual(await workspaceFile(), initial);
 
   const fixture = await publishAgyAgent(h.owner, {
-    id, cwd: workspace.path, title: 'Synthetic Gemini',
+    id, cwd: registry.environments?.mainDirectory(workspace.defaultEnvironmentId) ?? workspace.path, title: 'Synthetic Gemini',
     authorizePrompt: () => false,
     runTurn: () => assert.fail('Workspace operations must not send an ACP prompt'),
   });

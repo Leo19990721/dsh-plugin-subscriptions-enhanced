@@ -21,7 +21,6 @@ import { AGY_TOOL_RECORD, rememberAgyTool } from './agy-local-tool-data.js';
 import { AgyAcpError, AgyAcpErrorCode as ACP } from './agy-acp-client.js';
 import { createLocalAgy } from './agy-local-runtime.js';
 import { agyPathKey, isLocalAgyPath, sameAgyPath } from './agy-launch.js';
-import { WRITING_PRESET } from './writing-policy.js';
 
 export const GOOGLE = 'antigravity';
 const NO_RETRY = resolveRetryPolicy({ mode: 'normal', maxRetries: 0 }, 'Google subscription');
@@ -89,7 +88,6 @@ async function resolveSubagentDiagnostics(root, messages, signal) {
   }
   return extra;
 }
-const WRITING_PERSONA = '你是一名中文写作助手，帮助用户起草、修改和整理文字材料。';
 const effortOrder = ['low', 'medium', 'high', 'xhigh'];
 const effortNames = ['Low', 'Medium', 'High', 'Extra'];
 const fallbackCounts = new Map([
@@ -1566,15 +1564,14 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
           }
         };
         const preset = composedPreset(agent);
-        const currentPersona = selectedPreset => resolveAgyPresetPersona(agent.ctx, { provider: GOOGLE, model: request.model })
-          ?? (selectedPreset === WRITING_PRESET ? WRITING_PERSONA : undefined);
-        const persona = currentPersona(preset);
+        const currentPersona = () => resolveAgyPresetPersona(agent.ctx, { provider: GOOGLE, model: request.model });
+        const persona = currentPersona();
         if (!isLocalAgyPath(cwd) || !(await stat(cwd).catch(() => undefined))?.isDirectory()) throw Object.assign(new Error('Invalid cwd'), { code: 'workspace-unavailable' });
         const samePolicy = () => {
           const current = executionPolicy(agent, ctx);
           return enabled() && current.mode === mode && current.approvalPolicy === approvalPolicy && current.workspaceRoot === workspaceRoot
             && JSON.stringify(current.additionalWritableRoots) === JSON.stringify(additionalWritableRoots)
-            && current.cwd === cwd && composedPreset(agent) === preset && currentPersona(preset) === persona;
+            && current.cwd === cwd && composedPreset(agent) === preset && currentPersona() === persona;
         };
         const undispatchedSteps = new Set(readUndispatched(id, turn, createdAt)?.steps ?? []);
         const currentInputIds = new Set(inputs.map(message => message.id).filter(value => typeof value === 'string'));
@@ -2220,15 +2217,18 @@ export function mountLocalGoogle(ctx, config = {}, runtime = createLocalAgy(conf
         void evictChat(chat, 'session-archived');
       }
     }, { global: true }),
-    root.on('workspace/session-stop', ({ sessionId } = {}) => {
-      if (!sessionId) return;
-      evictParkedSubtree(sessionId, 'ancestor-stop');
-      const chat = chats.get(sessionId);
-      if (chat?.state === 'claiming') {
-        chat.claimingInvalidated = true;
-        void disposeChatEntry(chat, 'session-stop');
-      } else if (chat && (chat.state === 'pendingPark' || chat.state === 'parked')) {
-        void evictChat(chat, 'session-stop');
+    root.on('workspace/session-stop', ({ sessionId, sessionIds = [sessionId] } = {}) => {
+      // Current Hosts stop a deletion set together; earlier Hosts sent one ID.
+      for (const id of sessionIds) {
+        if (!id) continue;
+        evictParkedSubtree(id, 'ancestor-stop');
+        const chat = chats.get(id);
+        if (chat?.state === 'claiming') {
+          chat.claimingInvalidated = true;
+          void disposeChatEntry(chat, 'session-stop');
+        } else if (chat && (chat.state === 'pendingPark' || chat.state === 'parked')) {
+          void evictChat(chat, 'session-stop');
+        }
       }
     }, { global: true }),
   );

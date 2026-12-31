@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -43,11 +43,13 @@ const systemOf = request => request.messages.filter(m => m.role === 'system')
   .flatMap(m => m.content.filter(block => block.type === 'text').map(block => block.text)).join('\n\n');
 const tastings = events => events.filter(e => e.type === 'user/message' && e.data.source.kind === sourceKind);
 
-async function fixture(t) {
+async function fixture(t, office = false) {
   const home = await realpath(await mkdtemp(join(tmpdir(), 'dsh-codex-taste-')));
   const previousHome = process.env.DSH_HOME;
   process.env.DSH_HOME = home;
   const ctx = new Context();
+  if (office) await writeFile(join(home, 'office-profile.json'), '{"office":true}');
+  ctx.provide('profileContext', { dir: home });
   const requests = [], errors = [], handles = [], fibers = [];
   t.after(async () => {
     try {
@@ -185,6 +187,15 @@ test('installed Desktop: the real Host config defaults to disabled and accepts o
   assert.equal(validate({ codexTaste: { rootRole: 'independent' } }).value.codexTaste.rootRole.get(), 'independent');
   assert.ok(validate({ codexTaste: { enabled: 'true' } }).issues?.length);
   assert.ok(validate({ codexTaste: { rootRole: 'sub' } }).issues?.length);
+});
+
+for (const office of [true, false]) test(`installed Desktop: omitted taste stays off until explicitly enabled (office=${office})`, async t => {
+  const h = await fixture(t, office);
+  await h.mountTaste(null);
+  const root = await h.newAgent('codex-taste-default', sol);
+  await h.checkPrompt(root, '');
+  await h.updateTaste({ enabled: true });
+  await h.checkPrompt(root, texts.main);
 });
 
 test('installed Desktop: the mixed batch keeps V4 attribution, child diagnostics and cached history after resume', { timeout: 15_000 }, async t => {

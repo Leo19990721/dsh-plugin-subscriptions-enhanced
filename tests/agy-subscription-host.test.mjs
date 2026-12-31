@@ -98,7 +98,27 @@ test('native same-Session dispatch without switch compaction sends one literal p
   assert.equal(prompts(h).length, 1);
   assert.equal(h.agent(id), original);
   ok(await h.post('workspace', 'pinSession', { request: { sessionId: id } }));
-  assert.ok(ok(await h.post('session', 'search', { request: { query: '合成 Antigravity 回复' } })).items.some(item => item.sessionId === id));
+  const request = { query: '合成 Antigravity 回复' };
+  let items;
+  if (typeof h.ctx.sessionController.search === 'function') {
+    items = ok(await h.post('session', 'search', { request })).items;
+  } else {
+    // New Hosts split search out of Session Query and return hits as a stream.
+    await h.ctx.sessionPersistence.flush();
+    const { SqliteSessionSearch } = await import('@deepseek-ai/dsh-session-search-sqlite');
+    const search = h.ctx.plugin(SqliteSessionSearch, { indexPath: ':memory:', warmup: false });
+    try {
+      await search.inertia;
+      const frames = await h.ctx.typertGateway.wireStream.open('session/searchStream', { args: { request } },
+        (async function* () {})(), h.ctx.connection.browserPeer, t.signal);
+      items = [];
+      for await (const frame of frames) {
+        if (frame.type === 'matches') items.push(...frame.items);
+        else assert.equal(frame.available, true);
+      }
+    } finally { await search.dispose(); }
+  }
+  assert.ok(items.some(item => item.sessionId === id));
   ok(await h.post('workspace', 'archiveSession', { request: { sessionId: id } }));
   ok(await h.post('workspace', 'unarchiveSession', { request: { sessionId: id } }));
 });

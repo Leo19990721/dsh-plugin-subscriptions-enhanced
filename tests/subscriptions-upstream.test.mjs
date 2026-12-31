@@ -30,16 +30,15 @@ test('installed Models settings exposes the subscription footer after its add-pr
   assert.ok(section.indexOf("renderSlot('settings.models.footer', {})") > add, 'subscription footer follows the native control');
 });
 
-test('installed DSH composes the renamed Enhanced bundle with the original row and preset IDs', async () => {
+test('installed DSH composes only the Enhanced provider, leaving native presets untouched', async () => {
   const { name } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
   const patch = fileURLToPath(new URL('../cordis.patch.yml', import.meta.url));
   const enhanced = loadOverlayPatches('subscriptions-fixture', patch);
   const stock = [{ insert: [{ id: 'llm-subscriptions', name: 'dsh-plugin-subscriptions' }] }];
   const warnings = [];
   const alone = composeEntries([enhanced], warning => warnings.push(warning));
-  assert.deepEqual(alone.map(({ id }) => id), ['llm-subscriptions-enhanced', 'preset-writing']);
+  assert.deepEqual(alone.map(({ id }) => id), ['llm-subscriptions-enhanced']);
   assert.equal(alone[0].name, name, 'loader resolves the new package under the existing row ID');
-  assert.equal(alone[1].config.id, 'writing');
   assert.ok(warnings.every(warning => warning === 'patch: entry "llm-subscriptions" not found'));
   const replaced = composeEntries([stock, enhanced], warning => assert.fail(warning));
   assert.equal(replaced.find(row => row.id === 'llm-subscriptions').disabled, true);

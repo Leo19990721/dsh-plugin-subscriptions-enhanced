@@ -441,8 +441,6 @@ export async function createTurnHost(t, {
       scope.systemPrompt.section({ name: 'fixture', order: 0, text: 'Synthetic private DSH system text' });
       const off = await scope.agentPresets.register({ id: 'fixture', plugins: [] });
       scope.effect(() => off);
-      const writing = await scope.agentPresets.register({ id: 'writing', plugins: [] });
-      scope.effect(() => writing);
     } });
     if (withJobs) {
       await mount((await import('@deepseek-ai/dsh-jobs-local')).LocalJobRegistry);

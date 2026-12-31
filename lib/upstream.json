@@ -11,7 +11,7 @@
     "Codex zstd requests and bounded SSE completion for HTTP reuse",
     "Hourly CLI version cache invalidation, updated Codex fallback floor, and hiddenModels blacklist",
     "Native subagent MCP tools for Gemini",
-    "Host-only writing policy for ordinary DSH models",
+    "Profile-scoped account, quota and image routing defaults",
     "DSH quota badge positioning compatibility",
     "Native Models footer for subscription management",
     "Use the owning Session loader for generated images",

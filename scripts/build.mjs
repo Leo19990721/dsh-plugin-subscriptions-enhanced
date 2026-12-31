@@ -10,6 +10,7 @@ import { patchCodexUltrafastClient, patchCodexUltrafastHost } from './codex-ultr
 import { patchComposerRefresh } from './composer-refresh-patch.mjs';
 import { patchModelsSettings } from './models-settings-patch.mjs';
 import { patchOutboundImages } from './outbound-images-patch.mjs';
+import { patchOfficeHost, patchOfficeClient } from './office-patch.mjs';
 import { retireAntigravityClient, retireAntigravityHost } from './retire-antigravity.mjs';
 import { patchSubscriptionQuota } from './subscription-quota-patch.mjs';
 import { patchTransport } from './transport-patch.mjs';
@@ -33,14 +34,16 @@ host = retireAntigravityHost(host);
 host = patchTransport(host, replaceOnce);
 host = patchAccountRefresh(host, replaceOnce);
 host = patchCodexCache(patchCatalogFreshness(patchOutboundImages(patchSubscriptionQuota(patchCodexUltrafastHost(host, replaceOnce), replaceOnce), replaceOnce), replaceOnce), replaceOnce);
-host = 'import * as writing from "./writing-host.js";\nimport * as agy from "./agy-local-plugin.js";\nimport * as codexTaste from "./codex-taste-host.js";\n' + host;
+host = 'import { subscriptionPolicy } from "./office-policy.js";\nimport * as retiredPreset from "./retired-preset.js";\nimport * as agy from "./agy-local-plugin.js";\nimport * as codexTaste from "./codex-taste-host.js";\n' + host;
 host = replaceOnce(host, 'const Config = z.object({', `const Config = z.object({
 	codexTaste: z.object({
 		enabled: z.boolean().default(false).volatile().description("Apply GPT with Taste only to Codex and public OpenAI GPT/o-series models."),
 		rootRole: z.union([z.const("main"), z.const("independent")]).default("main").volatile()
 	}).default({}),
-	remoteQuotaPort: z.union([z.const(0), z.number().step(1).min(1024).max(65535)]).default(REMOTE_QUOTA_DEFAULT_PORT)
-		.description("Localhost-only subscription quota port for Remote; 0 disables it."),
+	remoteQuotaPort: z.union([z.const(0), z.number().step(1).min(1024).max(65535)])
+		.description("仅监听本机的 Remote 额度端口。0 关闭；办公默认关闭，其他默认 48619。"),
+	imageAccountPool: z.boolean().description("允许图片请求在同一服务商的多个账号间切换。办公默认关闭。"),
+	allowCodexCredits: z.boolean().description("允许 Codex 在套餐额度用完后继续使用已有 credits。办公默认关闭，独立于账号池。"),
 	google: z.object({
 		executable: z.string().description("Absolute path to Google agy.exe; empty uses the standard install location."),
 		proxy: z.string().default("auto").description("auto: use the enabled subscription proxy, then environment or Windows system proxy; direct or empty: no proxy; otherwise a proxy URL."),
@@ -52,7 +55,14 @@ host = replaceOnce(host, 'const Config = z.object({', `const Config = z.object({
 		defaultEfforts: z.dict(z.union(["low", "medium", "high", "xhigh"])).default({ "gemini-4-neon": "xhigh" }).description("Google Antigravity 模型默认推理档位覆盖；未列出的模型沿用官方默认。"),
 		mcp: z.array(z.string().pattern(/^(?:[*]|[A-Za-z0-9_-]{1,32})$/)).default(["*"]).description("* discovers enabled DSH tools; explicit names restrict the bridge to those MCP servers (remote includes native Remote tools), [] disables their bridge.")
 	}),`);
-host = replaceOnce(host, 'function apply(ctx, config) {', 'function apply(ctx, config) {\n\tctx.plugin(codexTaste, config.codexTaste);\n\tctx.plugin(writing, { localGoogle: true });\n\tconst google = ctx.plugin(agy, { ...config.google, configOwner: ctx });\n\tctx.on("loader/volatile-update", (paths) => {\n\t\tif (paths?.some((path) => path[0] === "google") ?? true) google.ctx.emit("subscriptions-enhanced/schedule-config");\n\t});');
+host = replaceOnce(host, 'function apply(ctx, config) {', `function apply(ctx, config) {
+	const policy = subscriptionPolicy(ctx.get("profileContext")?.dir, config, REMOTE_QUOTA_DEFAULT_PORT);
+	ctx.plugin(codexTaste, { enabled: false, ...config.codexTaste });
+	ctx.plugin(retiredPreset);
+	const google = ctx.plugin(agy, { ...config.google, configOwner: ctx });
+	ctx.on("loader/volatile-update", (paths) => {
+		if (paths?.some((path) => path[0] === "google") ?? true) google.ctx.emit("subscriptions-enhanced/schedule-config");
+	});`);
 host = replaceOnce(host, 'const name = "dsh-plugin-subscriptions";', `const name = ${JSON.stringify(packageName)};`);
 // A retained provider call may publish discovery/auth changes after HMR removed
 // its registration. Drop only its publication handles, not the live adapter.
@@ -116,6 +126,8 @@ client = replaceOnce(client, 'function SubscriptionUsageBadge({ rpc, currentMode
 client = replaceOnce(client, 'const [lastSubscription, setLastSubscription] = (0, react.useState)(void 0);',
   'const [lastSubscription, setLastSubscription] = legacySelection;');
 client = patchComposerRefresh(client, replaceOnce);
+host = patchOfficeHost(host, replaceOnce);
+client = patchOfficeClient(client, replaceOnce);
 const clientSources = await Promise.all(['badge-compat.js', 'composer-refresh.js', 'models-settings-ui.js', 'agy-client.js', 'agy-quota-state.js',
   'agy-usage-dock.js', 'remote-quota-client.js', 'remote-quota-dock.js', 'agy-team-menu.js', 'agy-local-tool-data.js', 'agy-tool-cards-client.js'].map(async name =>
   (await readFile(join(root, 'src', name), 'utf8'))
@@ -126,11 +138,11 @@ client = client.replace('//# sourceMappingURL=client.js.map', '');
 await mkdir(join(root, 'lib'), { recursive: true });
 await writeFile(join(root, 'lib/index.js'), host);
 await writeFile(join(root, 'lib/client.js'), client);
-for (const name of ['subscription-quota.js', 'remote-quota-host.js', 'codex-taste-host.js', 'codex-taste-texts.json', 'writing-policy.js', 'writing-host.js', 'agy-local-plugin.js', 'agy-local-host.js', 'agy-local-runtime.js', 'agy-local-lifecycle.js',
+for (const name of ['subscription-quota.js', 'remote-quota-host.js', 'codex-taste-host.js', 'codex-taste-texts.json', 'office-policy.js', 'retired-preset.js', 'agy-local-plugin.js', 'agy-local-host.js', 'agy-local-runtime.js', 'agy-local-lifecycle.js',
   'agy-local-http.js', 'agy-local-background.js', 'agy-local-context.js', 'agy-local-diagnostics.js', 'agy-local-progress.js', 'agy-local-tool-data.js', 'agy-local-proxy.js', 'agy-local-mcp.js', 'agy-local-lineage.js', 'agy-local-schedule.js', 'agy-local-storage.js', 'agy-local-persona.js', 'agy-local-file-hook.js', 'agy-local-subagent-hook.js',
   'agy-local-remote-auth.js', 'agy-ingress.js', 'agy-identity.js', 'agy-launch.js', 'agy-acp-client.js', 'agy-session.js', 'agy-turn-session.js', 'agy-turn-options.js']) {
   await copyFile(join(root, 'src', name), join(root, 'lib', name));
 }
 await copyFile(join(upstream, 'LICENSE'), join(root, 'LICENSE'));
-await writeFile(join(root, 'lib/upstream.json'), JSON.stringify({ name: manifest.name, version: manifest.version, hostSha256, clientSha256, patches: ['Remove legacy Antigravity transport and sign-in', 'Route the Google subscription to local official ACP', 'Codex ultrafast service_tier and /speed command', 'Codex prompt caching via in-input developer messages and in-history system updates', 'Codex zstd requests and bounded SSE completion for HTTP reuse', 'Hourly CLI version cache invalidation, updated Codex fallback floor, and hiddenModels blacklist', 'Native subagent MCP tools for Gemini', 'Host-only writing policy for ordinary DSH models', 'DSH quota badge positioning compatibility', 'Native Models footer for subscription management', 'Use the owning Session loader for generated images', 'local package identity'] }, null, 2) + '\n');
+await writeFile(join(root, 'lib/upstream.json'), JSON.stringify({ name: manifest.name, version: manifest.version, hostSha256, clientSha256, patches: ['Remove legacy Antigravity transport and sign-in', 'Route the Google subscription to local official ACP', 'Codex ultrafast service_tier and /speed command', 'Codex prompt caching via in-input developer messages and in-history system updates', 'Codex zstd requests and bounded SSE completion for HTTP reuse', 'Hourly CLI version cache invalidation, updated Codex fallback floor, and hiddenModels blacklist', 'Native subagent MCP tools for Gemini', 'Profile-scoped account, quota and image routing defaults', 'DSH quota badge positioning compatibility', 'Native Models footer for subscription management', 'Use the owning Session loader for generated images', 'local package identity'] }, null, 2) + '\n');
 console.log(`Built from ${manifest.name}@${manifest.version}; Google subscription uses official agy ACP.`);

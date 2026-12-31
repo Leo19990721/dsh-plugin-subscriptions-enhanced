@@ -88,7 +88,12 @@ export async function mountAgySubscription(ctx, { cli, blockedPaths = [] }) {
       || !isLocalAgyPath(cwd) || !isLocalAgyPath(effective) || !sameAgyPath(cwd, effective)
       || sameAgyPath(cwd, path.parse(cwd).root) || ctx.workspaceRegistry.archivedSessionIds.includes(agent.id)
       || protectedPaths.some(item => inside(item, cwd) || inside(cwd, item))) return;
-    const workspace = ctx.workspaceRegistry.list().find(item => sameAgyPath(item.path, cwd) && item.sessionIds.includes(agent.id));
+    const registry = ctx.workspaceRegistry;
+    const workspace = registry.list().find(item => {
+      if (!item.sessionIds.includes(agent.id)) return false;
+      const directory = registry.environments?.mainDirectory(item.defaultEnvironmentId) ?? item.path;
+      return isLocalAgyPath(directory) && sameAgyPath(directory, cwd);
+    });
     if (!workspace) return;
     try {
       if (!sameAgyPath(realpathSync.native(cwd), cwd)) return;

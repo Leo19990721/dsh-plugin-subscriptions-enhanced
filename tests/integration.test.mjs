@@ -11,7 +11,7 @@ import LlmRuntime from '@deepseek-ai/dsh-llm';
 
 // Check the generated Host, not a copy of the source patch.
 const source = await readFile(new URL('../lib/index.js', import.meta.url), 'utf8');
-const probe = source.replace(/"\.\/(?:writing-host|agy-local-plugin|codex-taste-host|subscription-quota|remote-quota-host|agy-local-http)\.js"/g, match =>
+const probe = source.replace(/"\.\/(?:office-policy|retired-preset|agy-local-plugin|codex-taste-host|subscription-quota|remote-quota-host|agy-local-http)\.js"/g, match =>
   JSON.stringify(new URL(`../lib/${JSON.parse(match).slice(2)}`, import.meta.url).href));
 const exports = '\nexport { listen, classifyPoolFailure, LlmError, PoolHealthRegistry, PoolAdapter, memberLabel, AccountTokenManager, AccountPreferencesAdapter, authFilePath, saveAccountSession, deleteAccountSession };\n';
 const built = await import(`data:text/javascript;base64,${Buffer.from(probe + exports).toString('base64')}`);
@@ -348,7 +348,8 @@ test('generated subscription pool retains upstream classifications on remaining 
 });
 
 test('build mounts Google ACP and retains other subscriptions without old Google endpoints', () => {
-  assert.match(source, /ctx\.plugin\(writing, \{ localGoogle: true \}\);\s*const google = ctx\.plugin\(agy, \{ \.\.\.config\.google, configOwner: ctx \}\);/);
+  assert.match(source, /const google = ctx\.plugin\(agy, \{ \.\.\.config\.google, configOwner: ctx \}\);/);
+  assert.doesNotMatch(source, /ctx\.plugin\(writing|writing-host\.js/);
   assert.doesNotMatch(source, /agentPresets\.select\(|AntigravityAdapter|cloudcode-pa|googleusercontent\.com|accounts\.google\.com|generateContent|enhancedRetryPolicy|geminiSystemPrompt|node:tls|proxy-account\.json/);
   assert.match(source, /new AccountTokenManager/);
 });
@@ -390,7 +391,7 @@ test('mounted Desktop Host refresh reads real tracker, honors cooldown, and neve
       } } });
     } });
     while (core.inertia) await core.inertia;
-    assert.equal(built.Config['~standard'].validate({}).value.remoteQuotaPort, 48619);
+    assert.equal(built.Config['~standard'].validate({}).value.remoteQuotaPort, undefined, 'profile decides the default at mount');
     for (const value of [0, 1024, 65535]) assert.equal(built.Config['~standard'].validate({ remoteQuotaPort: value }).value.remoteQuotaPort, value);
     for (const value of [-1, 1, 1023, 48619.5, 65536, '48619']) assert.ok(built.Config['~standard'].validate({ remoteQuotaPort: value }).issues?.length, String(value));
     plugin = ctx.plugin(built, { remoteQuotaPort: port, providers: ['codex'], models: { codex: [{ id: 'gpt-fixture', inputModalities: ['text'] }] } });

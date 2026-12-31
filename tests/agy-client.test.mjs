@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rmdir } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { Script } from 'node:vm';
 
@@ -9,7 +11,7 @@ const accountsSlot = 'subscriptions-enhanced-accounts';
 const footer = 'settings.models.footer';
 const nextTick = () => new Promise(resolve => setImmediate(resolve));
 
-function activate(lang, now = Date.now(), { stockStatus, generation, intervals = false, bundle = source, directoryFor } = {}) {
+function activate(lang, now = Date.now(), { stockStatus, isLoopback = true, generation, intervals = false, bundle = source, directoryFor } = {}) {
   let module, nextTimer = 0, badgeMode, quotaMode, mountRemote;
   let command;
   const unload = [], loads = [], connections = new Set();
@@ -113,8 +115,8 @@ function activate(lang, now = Date.now(), { stockStatus, generation, intervals =
     assert.equal(target, document.body);
     return element;
   } } : {});
-  const connection = { ...(stockStatus ? { isLoopback: true } : {}), rpc: { call(...args) {
-    if (args[0] === '/ds-harness-remote') { stockCalls.push(args); return Promise.resolve().then(stockStatus); }
+  const connection = { ...(stockStatus ? { isLoopback } : {}), rpc: { call(...args) {
+    if (args[0] === '/ds-harness-remote') { stockCalls.push(args); return Promise.resolve().then(() => stockStatus(...args)); }
     assert.ok(renderStarted, 'registration must not issue requests');
     const reply = Promise.withResolvers();
     calls.push({ args, ...reply });
@@ -448,6 +450,166 @@ test('speed follows committed selection, rejects stale reads, rechecks catalog, 
   assert.equal(f.calls[6].args[3].aborted, true);
   f.calls[6].resolve(speedResponse()); await nextTick();
   for (const collection of [f.timers, f.visibility, f.connections, f.adapterUpdates]) assert.equal(collection.size, 0);
+});
+
+const missingStockRoute = 'transport failure for /ds-harness-remote/status: HTTP 405';
+
+test('installed WebServer: a missing Remote POST through frontend-static keeps the local composer usable', {
+  skip: !process.versions.electron || !process.env.DSH_INSTALL_DIR || !process.env.DSH_PROFILE_DIR,
+  timeout: 10_000,
+}, async t => {
+  const [{ Context }, { WebServer }, frontend, { installConnection }] = await Promise.all([
+    import('@deepseek-ai/cordis'), import('@deepseek-ai/dsh-host-webserver'),
+    import('@deepseek-ai/dsh-host-frontend-static'), import('@deepseek-ai/dsh-client-connection/client'),
+  ]);
+  const root = await mkdtemp(join(tmpdir(), 'subscriptions-static-'));
+  const host = new Context(), client = new Context();
+  t.after(async () => {
+    await Promise.all([host.fiber.dispose(), client.fiber.dispose()]);
+    await rmdir(root);
+  });
+  await host.plugin(WebServer, { host: '127.0.0.1', port: 0, compression: 'none' });
+  const origin = `http://127.0.0.1:${host.webServer.port}`;
+  const responses = [];
+  // Supply only the HTTP carrier: installConnection builds the actual createWebConnectionRpc caller.
+  installConnection(client, { location: new URL(origin), transport: { async fetch(path, init) {
+    assert.equal(path, 'ds-harness-remote/status'); assert.equal(init.method, 'POST');
+    const response = await fetch(`${origin}/${path}`, { ...init, redirect: 'error', headers: { ...init.headers, Origin: origin } });
+    responses.push([response.status, response.headers.get('allow')]);
+    return response;
+  } } });
+  assert.equal(client.connection.isLoopback, true);
+  for (const status of [404, 405]) {
+    if (status === 405) frontend.apply(host, { distIndex: join(root, 'index.html') });
+    const done = Promise.withResolvers();
+    const f = activate('en', 0, { isLoopback: client.connection.isLoopback,
+      stockStatus: (...args) => client.connection.rpc.call(...args).finally(done.resolve) });
+    try {
+      f.models.set('one', codexSelection());
+      await done.promise; await nextTick();
+      assert.deepEqual(responses.shift(), [status, status === 405 ? 'GET, HEAD' : null]);
+      assert.equal(f.dock('one')?.type.name, 'SubscriptionUsageBadge');
+      assert.equal(f.speed('one')?.type.name, 'SpeedSelect');
+      assert.equal(f.stockCalls.length, 1); assert.equal(f.calls.length, 0);
+    } finally { f.unload(); }
+  }
+});
+
+test('stock owner probe: local static fallback restores the subscription pill, speed and /fast without Remote', async () => {
+  const stockStatus = () => { throw new Error(missingStockRoute); };
+  for (const feature of ['dock', 'speed']) {
+    const f = activate('en', 0, { stockStatus });
+    f.models.set('one', codexSelection());
+    f.models.set(peer('one'), codexSelection());
+    assert.equal(f[feature]('one'), null);
+    await nextTick();
+    assert.equal(f[feature](peer('one')), null);
+    assert.equal(f[feature]('unregistered'), null);
+    await assert.rejects(f.command.ui.options({ sessionId: peer('one') }));
+    assert.equal(f.calls.length, 0);
+    assert.ok(f[feature]('one'), `local ${feature} should mount after frontend-static 405`);
+    const render = () => f.renderBadge(f[feature]('one'));
+    render(); const stop = f.mount();
+    if (feature === 'dock') {
+      authCalls(f, 'status')[0].resolve({ ok: true, value: { providers: { codex: { accounts: [{ key: 'fixture', isDefault: true }] } } } });
+      await nextTick();
+      authCalls(f, 'usage')[0].resolve({ ok: true, value: { windows: [{ kind: 'session', usedPercent: 12 }] } });
+      await nextTick();
+      assert.match(dockPill(render()).props['aria-label'], /Codex.*12%/);
+      f.setBadgeMode('hidden'); assert.equal(dockPill(render()), undefined);
+      f.setBadgeMode('recent'); assert.ok(dockPill(render()));
+    } else {
+      authCalls(f, 'speed')[0].resolve(speedResponse()); await nextTick();
+      assert.match(speedLabel(render()), /Fast/);
+      const list = f.command.ui.options({ sessionId: 'one' });
+      authCalls(f, 'speed')[1].resolve(speedResponse());
+      assert.deepEqual(Array.from(await list, option => option.id), ['standard', 'fast', 'ultrafast']);
+    }
+    assert.equal(f.stockCalls.length, 1);
+    stop(); f.unload();
+  }
+});
+
+test('a remaining account without a default keeps a clickable star, not a synthetic default', async () => {
+  const f = activate();
+  f.render(); const stop = f.mount();
+  try {
+    await nextTick();
+    const codex = { accounts: [{ key: 'other', isDefault: false }], busy: false };
+    authCalls(f, 'status')[0].resolve({ ok: true, value: { providers: { codex } } });
+    await nextTick();
+    const row = () => nodes(f.render()).find(n => n.props?.['data-subscription-provider'] === 'codex');
+    nodes(row()).find(n => n.props?.id?.endsWith('-manage')).props.onClick();
+    // React flattens arrays nested in the account manager's children.
+    const nested = item => Array.isArray(item) ? item.flatMap(nested) : item?.type ? [item, ...nested(item.children ?? [])] : [];
+    const star = nested(row()).find(n => n.type === 'button' && n.props?.title === 'setDefault');
+    assert.ok(star?.children.includes('☆'));
+    assert.equal(authCalls(f, 'setDefault').length, 0);
+    star.props.onClick(); await nextTick();
+    assert.deepEqual(JSON.parse(JSON.stringify(authCalls(f, 'setDefault')[0].args[2])), { provider: 'codex', account: 'other' });
+  } finally { stop(); f.unload(); }
+});
+
+test('the local badge distinguishes included-only policy from an authorized credits fallback', async () => {
+  for (const creditsBlocked of [true, false]) {
+    const f = activate('zh', 0, { stockStatus() { throw new Error(missingStockRoute); } });
+    f.models.set('one', codexSelection());
+    f.dock('one'); await nextTick();
+    const render = () => f.renderBadge(f.dock('one'));
+    render(); const stop = f.mount();
+    try {
+      const codex = { creditsBlocked, accounts: [{ key: 'fixture', isDefault: true }] };
+      authCalls(f, 'status')[0].resolve({ ok: true, value: { providers: { codex } } }); await nextTick();
+      authCalls(f, 'usage')[0].resolve({ ok: true, value: { windows: [{ kind: 'session', usedPercent: 100 }], credits: { balance: '12' } } });
+      await nextTick();
+      dockPill(render()).props.onClick();
+      const text = nodes(render()).flatMap(n => n.children.filter(c => typeof c === 'string')).join(' ');
+      assert.match(text, creditsBlocked ? /未允许使用额外 credits/ : /将消耗这些 credits/);
+      if (creditsBlocked) assert.doesNotMatch(text, /将消耗这些 credits/);
+    } finally { stop(); f.unload(); }
+  }
+});
+
+test('stock owner probe: unrelated failures and non-loopback 405 never expose local controls', async () => {
+  for (const [message, isLoopback] of [[missingStockRoute, false], ['HTTP 405', true], ['network failure', true],
+    ...[401, 403, 500].map(status => [missingStockRoute.replace('405', status), true])]) {
+    const f = activate('en', 0, { isLoopback, stockStatus() { throw new Error(message); } });
+    f.models.set('one', codexSelection()); await nextTick();
+    assert.equal(f.dock('one'), null); assert.equal(f.speed('one'), null);
+    await assert.rejects(f.command.ui.options({ sessionId: 'one' }));
+    assert.equal(f.calls.length, 0); f.unload();
+  }
+});
+
+test('stock owner probe: a 405 cannot reclassify a known remote session as local', async () => {
+  let connected = true;
+  const f = activate('en', 0, { stockStatus() {
+    if (connected) return { ok: true, value: { mode: 'remote', connectedTargetDeviceId: 'B' } };
+    throw new Error(missingStockRoute);
+  } });
+  f.models.set('one', codexSelection()); await nextTick();
+  connected = false;
+  for (const reset of f.events.get('connection/reset')) reset();
+  await nextTick();
+  assert.equal(f.dock('one').type.name, 'RemoteQuotaDock'); assert.equal(f.speed('one'), null);
+  await assert.rejects(f.command.ui.options({ sessionId: 'one' }));
+  assert.equal(f.calls.length, 0); f.unload();
+});
+
+test('stock owner probe: service takeover, unknown owner and unload cannot fall back through a stale 405', async () => {
+  const pending = Promise.withResolvers();
+  const f = activate('en', 0, { stockStatus: () => pending.promise });
+  f.models.set('one', codexSelection());
+  const detach = f.attachRemote({ ownerOf: id => id === 'one' ? { isRemote: true, hostId: 'B' } : undefined, subscribe: () => () => {} });
+  pending.reject(new Error(missingStockRoute)); await nextTick();
+  assert.equal(f.dock('one').type.name, 'RemoteQuotaDock');
+  f.models.set('unknown', codexSelection());
+  assert.equal(f.dock('unknown'), null); assert.equal(f.speed('unknown'), null);
+  detach(); await nextTick();
+  assert.equal(f.stockCalls.length, 2);
+  assert.equal(f.dock('one'), null); assert.equal(f.speed('one'), null);
+  await assert.rejects(f.command.ui.options({ sessionId: 'one' }));
+  assert.equal(f.calls.length, 0); f.unload();
 });
 
 test('stock owner probe: no speed until confirmed, HTTP 404 enables local, remote switch blocks stale /fast', async () => {
