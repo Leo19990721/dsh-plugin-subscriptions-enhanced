@@ -127,6 +127,16 @@ client = replaceOnce(client, 'const [lastSubscription, setLastSubscription] = (0
   'const [lastSubscription, setLastSubscription] = legacySelection;');
 client = patchComposerRefresh(client, replaceOnce);
 host = patchOfficeHost(host, replaceOnce);
+host = 'import { sessionWindows } from "./session-window.js";\n' + host;
+host = replaceOnce(host, 'const preferences = new ProviderSettingsStore();', `const preferences = new ProviderSettingsStore();
+\tconst windows = sessionWindows(ctx, id => parseAccountModelId(id)?.model ?? id, policy.pool);`);
+host = replaceOnce(host, 'this.options.contextWindowOf?.(model) ?? limits.default',
+  'this.options.contextWindowOf?.(model, limits.max) ?? limits.default');
+host = replaceOnce(host, 'contextWindowOf: (model) => preferences.contextWindow(model),',
+  'contextWindowOf: (model, max) => windows.resolve(model, max) ?? preferences.contextWindow(model),');
+host = replaceOnce(host, 'const tierLabels = { standard:', 'commandsCtx.commands.register(windows.command);\n\t\t\tconst tierLabels = { standard:');
+host = replaceOnce(host, 'registerSubscriptionQuota(toolsCtx.tools, quota.peek);',
+  'registerSubscriptionQuota(toolsCtx.tools, quota.peek);\n\t\tif (codexTokens !== void 0) toolsCtx.tools.register(windows.tool);');
 client = patchOfficeClient(client, replaceOnce);
 const clientSources = await Promise.all(['badge-compat.js', 'composer-refresh.js', 'models-settings-ui.js', 'agy-client.js', 'agy-quota-state.js',
   'agy-usage-dock.js', 'remote-quota-client.js', 'remote-quota-dock.js', 'agy-team-menu.js', 'agy-local-tool-data.js', 'agy-tool-cards-client.js'].map(async name =>
@@ -138,7 +148,7 @@ client = client.replace('//# sourceMappingURL=client.js.map', '');
 await mkdir(join(root, 'lib'), { recursive: true });
 await writeFile(join(root, 'lib/index.js'), host);
 await writeFile(join(root, 'lib/client.js'), client);
-for (const name of ['subscription-quota.js', 'remote-quota-host.js', 'codex-taste-host.js', 'codex-taste-texts.json', 'office-policy.js', 'retired-preset.js', 'agy-local-plugin.js', 'agy-local-host.js', 'agy-local-runtime.js', 'agy-local-lifecycle.js',
+for (const name of ['session-window.js', 'subscription-quota.js', 'remote-quota-host.js', 'codex-taste-host.js', 'codex-taste-texts.json', 'office-policy.js', 'retired-preset.js', 'agy-local-plugin.js', 'agy-local-host.js', 'agy-local-runtime.js', 'agy-local-lifecycle.js',
   'agy-local-http.js', 'agy-local-background.js', 'agy-local-context.js', 'agy-local-diagnostics.js', 'agy-local-progress.js', 'agy-local-tool-data.js', 'agy-local-proxy.js', 'agy-local-mcp.js', 'agy-local-lineage.js', 'agy-local-schedule.js', 'agy-local-storage.js', 'agy-local-persona.js', 'agy-local-file-hook.js', 'agy-local-subagent-hook.js',
   'agy-local-remote-auth.js', 'agy-ingress.js', 'agy-identity.js', 'agy-launch.js', 'agy-acp-client.js', 'agy-session.js', 'agy-turn-session.js', 'agy-turn-options.js']) {
   await copyFile(join(root, 'src', name), join(root, 'lib', name));

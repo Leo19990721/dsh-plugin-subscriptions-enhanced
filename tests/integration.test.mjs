@@ -11,7 +11,7 @@ import LlmRuntime from '@deepseek-ai/dsh-llm';
 
 // Check the generated Host, not a copy of the source patch.
 const source = await readFile(new URL('../lib/index.js', import.meta.url), 'utf8');
-const probe = source.replace(/"\.\/(?:office-policy|retired-preset|agy-local-plugin|codex-taste-host|subscription-quota|remote-quota-host|agy-local-http)\.js"/g, match =>
+const probe = source.replace(/"\.\/(?:session-window|office-policy|retired-preset|agy-local-plugin|codex-taste-host|subscription-quota|remote-quota-host|agy-local-http)\.js"/g, match =>
   JSON.stringify(new URL(`../lib/${JSON.parse(match).slice(2)}`, import.meta.url).href));
 const exports = '\nexport { listen, classifyPoolFailure, LlmError, PoolHealthRegistry, PoolAdapter, memberLabel, AccountTokenManager, AccountPreferencesAdapter, authFilePath, saveAccountSession, deleteAccountSession };\n';
 const built = await import(`data:text/javascript;base64,${Buffer.from(probe + exports).toString('base64')}`);

@@ -2,6 +2,12 @@
 
 基于 [V1ki/dsh-plugin-subscriptions 0.9.13](https://github.com/V1ki/dsh-plugin-subscriptions) 的 MIT 增强版。
 
+## Codex 会话上下文
+
+在目标会话输入 `/window` 查当前模型的会话设置和最近一次实际窗口。`/window max` 跟随账号可用上限，`/window 500k` 指定 500000 tokens，`/window reset` 恢复跟随模型设置。适用于直接选择的 Codex 模型，账号池取可用成员共同支持的容量。窗口是本地请求预算，并不保证上游接受等长的输入。自动压缩预留输出空间，因此会提前触发。
+
+设置按本机 profile、会话和基础模型独立保存，从下一个模型步骤生效，重启保留。新会话、分支和子代理不继承。模型设置页依然只改共享值。无会话驱动的调用（包括独立手动压缩）使用模型设置。代理可用 `codex_session_window` 在当前会话查询或按本人要求调整。
+
 ## Codex 工具缓存
 
 `0.4.48` 起，Astra、Sol 使用 DSH 的 `addition-only` 工具历史。ToolSearch 新增的工具通过 Responses `additional_tools` 在历史中激活，之前的工具声明保持不变。移除工具、替换定义或历史不完整时由宿主重建声明；服务明确拒收增量协议时退回完整声明。仅改变出站格式，工具授权和执行仍由 DSH 管理。缓存能否命中以服务端用量回执为准。
